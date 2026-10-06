@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import io
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -29,8 +30,10 @@ pytest.importorskip("megatron.energon")
 
 pytestmark = pytest.mark.mcore
 
+
 from nemo_rl.algorithms.sft import prepare_sft_batch  # noqa: E402
 from nemo_rl.data.collate_fn import rl_collate_fn  # noqa: E402
+from nemo_rl.data.energon import sft_dataloader  # noqa: E402
 from nemo_rl.data.energon.config import (  # noqa: E402
     EnergonLoaderConfig,
     EnergonSourceConfig,
@@ -51,6 +54,7 @@ from nemo_rl.data.energon.sft_dataloader import (  # noqa: E402
     _identity_fingerprint,
     _loader_config,
     _loader_identity,
+    _set_nvdataset_cache_dir,
     build_energon_sft_loader,
 )
 from nemo_rl.data.interfaces import TaskDataSpec  # noqa: E402
