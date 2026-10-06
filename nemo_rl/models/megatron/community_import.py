@@ -24,7 +24,7 @@ import torch
 from megatron.bridge import AutoBridge
 from megatron.core.transformer import ModuleSpec
 
-from nemo_rl.models.policy import MegatronConfig
+from nemo_rl.models.policy import MegatronConfig, provider_override_allowed
 
 
 def iter_vlm_config_overrides(
@@ -84,10 +84,11 @@ def megatron_conversion_is_complete(pretrained_path: str) -> bool:
     storage_data = getattr(metadata, "storage_data", None)
     if not storage_data:
         return False
+    relative_paths = {item.relative_path for item in storage_data.values()}
     return all(
-        os.path.isfile(os.path.join(iteration_path, item.relative_path))
-        and os.path.getsize(os.path.join(iteration_path, item.relative_path)) > 0
-        for item in storage_data.values()
+        os.path.isfile(path := os.path.join(iteration_path, relative_path))
+        and os.path.getsize(path) > 0
+        for relative_path in relative_paths
     )
 
 
@@ -192,6 +193,8 @@ def import_model_from_hf_name(
 
     if megatron_config is not None:
         for key, value in iter_vlm_config_overrides(megatron_config):
+            if not provider_override_allowed(megatron_config, key):
+                continue
             # Match the import-time behaviour in megatron/setup.py: a key the
             # recipe set explicitly must not be dropped just because this
             # provider lacks the field, or a frozen tower silently trains.

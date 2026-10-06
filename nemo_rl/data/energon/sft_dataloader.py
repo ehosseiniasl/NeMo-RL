@@ -15,13 +15,14 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
 import traceback
 import urllib.parse
 from collections.abc import Callable
-from functools import partial
+from functools import partial, update_wrapper
 from typing import Any, Iterator, Literal, Mapping, Protocol, cast
 
 import torch
@@ -233,11 +234,6 @@ def _loader_config(value: Any) -> EnergonLoaderConfig:
         )
     if not config.cookers:
         raise ValueError("At least one Energon cooker must be configured.")
-    if any(
-        cooker.name == "generic_conversation" and cooker.options
-        for cooker in config.cookers
-    ):
-        raise ValueError("The generic conversation cooker has no options.")
     fallback_cookers = [
         index
         for index, cooker in enumerate(config.cookers)
@@ -258,18 +254,21 @@ def _loader_config(value: Any) -> EnergonLoaderConfig:
     if any(current in filters[:index] for index, current in enumerate(filters)):
         raise ValueError("Energon cooker has_subflavors filters must be unique.")
     TASK_ENCODER_REGISTRY.resolve_configured_for_model_family(
-        name=config.task_encoder.name,
-        python_file=config.task_encoder.python_file,
-        object_name=config.task_encoder.object,
+        config.task_encoder,
         model_family=config.model_family,
     )
     for cooker in config.cookers:
-        COOKER_REGISTRY.resolve_configured_for_model_family(
-            name=cooker.name,
-            python_file=cooker.python_file,
-            object_name=cooker.object,
+        cooker_fn = COOKER_REGISTRY.resolve_configured_for_model_family(
+            cooker,
             model_family=config.model_family,
         )
+        try:
+            inspect.signature(cooker_fn).bind_partial(None, **cooker.options)
+        except TypeError as error:
+            label = cooker.name or f"{cooker.python_file}:{cooker.object_name}"
+            raise ValueError(
+                f"Invalid options for Energon cooker {label!r}: {error}"
+            ) from error
     return config
 
 
@@ -367,6 +366,7 @@ def _task_encoder(
     adapter: Any,
     include_source_ids: bool,
     max_sequence_length: int,
+    sequence_length_pad_multiple: int,
     tokenizer: Any,
     only_unmask_final: bool,
 ) -> BaseSFTTaskEncoder:
@@ -375,13 +375,13 @@ def _task_encoder(
         cooker_function = cast(
             Callable[[CrudeSample], CanonicalSFTSample],
             COOKER_REGISTRY.resolve_configured(
-                name=cooker_config.name,
-                python_file=cooker_config.python_file,
-                object_name=cooker_config.object,
+                cooker_config,
             ),
         )
         if cooker_config.options:
-            cooker_function = partial(cooker_function, **cooker_config.options)
+            cooker_function = update_wrapper(
+                partial(cooker_function, **cooker_config.options), cooker_function
+            )
         cooker_functions.append(
             Cooker(
                 cooker_function,
@@ -391,33 +391,19 @@ def _task_encoder(
     encoder_type = cast(
         Any,
         TASK_ENCODER_REGISTRY.resolve_configured(
-            name=loader_config.task_encoder.name,
-            python_file=loader_config.task_encoder.python_file,
-            object_name=loader_config.task_encoder.object,
+            loader_config.task_encoder,
         ),
     )
     encoder_options = loader_config.task_encoder.options
     packing = loader_config.task_encoder.packing
-    if (
-        packing is not None
-        and packing.options.max_sequence_length != max_sequence_length
-    ):
-        raise ValueError(
-            "Energon pack capacity must match the SFT maximum sequence length."
-        )
     packer = None
-    sequence_length_pad_multiple = 1
     if packing is not None:
-        if packing.options.balanced_knapsack_delta is not None:
-            raise ValueError(
-                "balanced_knapsack_delta is not supported by the sequence packer."
-            )
         packer = get_packer(
             packing.name,
-            packing.options.max_sequence_length,
+            max_sequence_length,
             max_sequences_per_bin=packing.options.max_sequences_per_bin,
+            balanced_knapsack_delta=packing.options.balanced_knapsack_delta,
         )
-        sequence_length_pad_multiple = packing.options.sequence_length_pad_multiple
     return cast(
         BaseSFTTaskEncoder,
         encoder_type(
@@ -440,6 +426,7 @@ def build_energon_sft_loader(
     processor: Any,
     batch_size: int,
     max_sequence_length: int,
+    sequence_length_pad_multiple: int,
     split_role: Literal["train", "validation"],
     logical_rank: int,
     logical_world_size: int,
@@ -474,6 +461,7 @@ def build_energon_sft_loader(
         adapter=adapter,
         include_source_ids=True,
         max_sequence_length=max_sequence_length,
+        sequence_length_pad_multiple=sequence_length_pad_multiple,
         tokenizer=processor.tokenizer,
         only_unmask_final=only_unmask_final,
     )
@@ -516,10 +504,9 @@ def build_energon_sft_loader(
             task_encoder=task_encoder,
         )
 
-    cache_pool_kwargs: dict[str, Any] = {
-        "method": "raw",
-        "num_workers": loader_config.cache_pool_num_workers,
-    }
+    cache_pool_kwargs: dict[str, Any] = {"method": "raw"}
+    if loader_config.cache_pool_num_workers is not None:
+        cache_pool_kwargs["num_workers"] = loader_config.cache_pool_num_workers
     if loader_config.cache_pool_max_gbytes is not None:
         cache_pool_kwargs["max_cache_size_gbytes"] = loader_config.cache_pool_max_gbytes
     cache_pool = (
@@ -527,14 +514,19 @@ def build_energon_sft_loader(
         if any(cooker.need_cache for cooker in task_encoder.cookers)
         else None
     )
+    loader_kwargs: dict[str, Any] = {}
+    if loader_config.gc_collect_every_n_steps is not None:
+        loader_kwargs["gc_collect_every_n_steps"] = (
+            loader_config.gc_collect_every_n_steps
+        )
     loader = get_savable_loader(
         dataset,
         cache_pool=cache_pool,
         checkpoint_every_sec=loader_config.checkpoint_every_sec,
         prefetch_factor=loader_config.prefetch_factor,
         watchdog_timeout_seconds=loader_config.watchdog_timeout_seconds,
-        gc_collect_every_n_steps=loader_config.gc_collect_every_n_steps,
         fail_on_timeout=True,
+        **loader_kwargs,
     )
     return EnergonSFTDataLoader(
         loader,
@@ -555,9 +547,7 @@ def build_energon_sft_loader(
             max_sequences_per_bin=(
                 None if packing is None else packing.options.max_sequences_per_bin
             ),
-            sequence_length_pad_multiple=(
-                1 if packing is None else packing.options.sequence_length_pad_multiple
-            ),
+            sequence_length_pad_multiple=sequence_length_pad_multiple,
             only_unmask_final=only_unmask_final,
         ),
     )

@@ -43,6 +43,7 @@ from nemo_rl.data_plane.schema import GROUP_ID_TAG
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.policy.tq_policy import TQPolicy
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
 from tests.unit.models.policy.test_megatron_worker import create_megatron_test_config
 from tests.unit.single_controller._dp_fakes import _PARTITION_ID
@@ -187,6 +188,28 @@ class _FakeAdvEstimator:
         return rewards.detach().unsqueeze(-1).expand_as(mask).clone()
 
 
+class _FakeGeneration:
+    """Generation stand-in with native pause/clear support for the training pump."""
+
+    def blocks_training(self) -> bool:
+        return False
+
+    def snapshot_step_metrics(self) -> None:
+        pass
+
+    def get_step_metrics(self, *, keep_snapshot: bool = False) -> dict[str, float]:
+        return {}
+
+    def pause_generation_for_refit(
+        self, *, clear_cache: bool, timeout_s: float | None = None
+    ) -> bool:
+        del clear_cache, timeout_s
+        return True
+
+    def resume_generation_after_refit(self, *, timeout_s: float | None = None) -> bool:
+        return True
+
+
 @ray.remote(num_cpus=0)  # pragma: no cover
 class _CallLog:
     """Ordered append-only log the fakes below write to."""
@@ -317,12 +340,16 @@ def test_train_pump_drives_mcore_training_step(
         rollout_manager = SimpleNamespace(
             _tq_buffer=None,
             recovery_ledger=None,
+            get_next_nemo_gym_task_index=lambda: 0,
+            set_next_nemo_gym_task_index=lambda _value: None,
             set_data_plane_checkpoint_barrier=lambda _barrier: None,
             set_weight_version=lambda v: ray.get(
                 log.record.remote("set_weight_version", {"version": int(v)})
             ),
             suspend_request_deadlines=lambda: None,
             resume_request_deadlines=lambda: None,
+            drain_step_reward_metrics=lambda _step: {},
+            filter_zero_variance_groups=False,
         )
 
         master_config = MasterConfig.model_construct(
@@ -333,7 +360,11 @@ def test_train_pump_drives_mcore_training_step(
             },
             policy={
                 "train_global_batch_size": train_gbs,
-                "generation": {"colocated": {"enabled": False}},
+                "generation": {
+                    "top_k": None,
+                    "top_p": 1.0,
+                    "colocated": {"enabled": False},
+                },
             },
             # _sync_weights gates stale-abort on should_use_nemo_gym(env); empty
             # env -> native path (nemo_gym disabled).
@@ -354,26 +385,20 @@ def test_train_pump_drives_mcore_training_step(
             logger=LoggerConfig(log_dir=str(tmp_path / "logs"), monitor_gpus=False),
             # Actor __init__ builds a CheckpointManager + TimeoutChecker from
             # this block; enabled=False keeps the run write-free.
-            checkpointing={
-                "enabled": False,
-                "checkpoint_dir": str(tmp_path / "checkpoints"),
-                "metric_name": None,
-                "higher_is_better": False,
-                "keep_top_k": None,
-                "save_period": 10_000,
-                "save_optimizer": False,
-                "checkpoint_must_save_by": None,
-            },
+            checkpointing=CheckpointingConfig(
+                enabled=False,
+                checkpoint_dir=str(tmp_path / "checkpoints"),
+                metric_name=None,
+                higher_is_better=False,
+                keep_top_k=None,
+                save_period=10_000,
+                save_optimizer=False,
+                checkpoint_must_save_by=None,
+            ),
         )
 
         actor_args = SingleControllerActorArgs(
-            # Continuous-serving stub: the pump asks blocks_training() before
-            # every step's trainer GPU work.
-            gen_handle=SimpleNamespace(
-                blocks_training=lambda: False,
-                snapshot_step_metrics=lambda: None,
-                get_step_metrics=lambda: {},
-            ),  # type: ignore[arg-type]
+            gen_handle=_FakeGeneration(),
             trainer_handle=trainer,
             env_handles={},
             train_cluster=None,  # type: ignore[arg-type]
@@ -420,6 +445,7 @@ def test_train_pump_drives_mcore_training_step(
             assert math.isfinite(metrics["advantages/mean"])
             assert metrics["evicted_stale_prompt_groups"] == 0
             assert metrics["aborted_stale_inflight_groups"] == 0
+            assert metrics["weight_version_lag"] >= 0
 
         # The final "timing/train" log of each step must carry step_finished=True
         # (the behavior this restores) so W&B commits the step; the "train" log must not.

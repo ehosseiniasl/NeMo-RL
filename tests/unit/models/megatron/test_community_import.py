@@ -23,6 +23,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from nemo_rl.models.policy import provider_override_allowed
+
 
 def _ensure_package(monkeypatch, name: str) -> ModuleType:
     """Create a minimal package module in sys.modules for import stubbing."""
@@ -63,9 +65,10 @@ def _load_community_import_module(monkeypatch):
     megatron_transformer.ModuleSpec = type("ModuleSpec", (), {})
     monkeypatch.setitem(sys.modules, "megatron.core.transformer", megatron_transformer)
 
-    # Stub MegatronConfig type import.
+    # Stub the config type while retaining the real override policy.
     nemo_policy = ModuleType("nemo_rl.models.policy")
     nemo_policy.MegatronConfig = dict
+    nemo_policy.provider_override_allowed = provider_override_allowed
     monkeypatch.setitem(sys.modules, "nemo_rl.models.policy", nemo_policy)
 
     module_name = "nemo_rl.models.megatron.community_import"
@@ -274,4 +277,21 @@ def test_conversion_requires_all_metadata_referenced_shards(
         (iteration / "__0_0.distcp").unlink()
     else:
         (iteration / "__0_0.distcp").write_bytes(b"")
+    assert not module.megatron_conversion_is_complete(str(tmp_path))
+
+
+def test_conversion_requires_every_referenced_shard(monkeypatch, tmp_path):
+    module = _load_community_import_module(monkeypatch)
+    _stage_conversion(tmp_path)
+    iteration = tmp_path / "iter_0000000"
+    (iteration / ".metadata").write_bytes(
+        pickle.dumps(
+            SimpleNamespace(
+                storage_data={
+                    "weight": SimpleNamespace(relative_path="__0_0.distcp"),
+                    "bias": SimpleNamespace(relative_path="__1_0.distcp"),
+                }
+            )
+        )
+    )
     assert not module.megatron_conversion_is_complete(str(tmp_path))
