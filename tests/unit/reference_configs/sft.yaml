@@ -173,6 +173,10 @@ policy:
     # Collective timeout (minutes) for default, Megatron model-parallel, and
     # replica groups. null = torch / Megatron default (10). Raise for slow I/O.
     distributed_timeout_minutes: null
+    # Disable automatic Python GC in training workers and collect after every
+    # manual_gc_interval training updates on all ranks (> 0 when enabled).
+    manual_gc: false
+    manual_gc_interval: 100
     gradient_accumulation_fusion: false
     use_fused_weighted_squared_relu: false
 
