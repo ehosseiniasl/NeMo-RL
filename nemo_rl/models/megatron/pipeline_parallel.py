@@ -125,6 +125,8 @@ def _materialize_loss_metrics_for_object_broadcast(
 
 def broadcast_loss_metrics_from_last_stage(
     loss_metrics: Optional[LossMetricPayloadT] = None,
+    *,
+    pp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> LossMetricPayloadT:
     """Broadcast loss metrics from the last pipeline stage to all stages.
 
@@ -145,15 +147,20 @@ def broadcast_loss_metrics_from_last_stage(
         ValueError: The last pipeline stage passed ``loss_metrics=None``.
         RuntimeError: The broadcast completed but delivered no payload.
     """
-    if get_pipeline_model_parallel_world_size() == 1:
+    if (get_pipeline_model_parallel_world_size() if pp_group is None else torch.distributed.get_world_size(pp_group)) == 1:
         if loss_metrics is None:
             raise ValueError("Last PP stage must provide loss metrics.")
         return loss_metrics
 
-    pp_group = get_pipeline_model_parallel_group()
-    last_rank = get_pipeline_model_parallel_last_rank()
+    if pp_group is None:
+        pp_group = get_pipeline_model_parallel_group()
+        last_rank = get_pipeline_model_parallel_last_rank()
+        is_last_stage = is_pipeline_last_stage(ignore_virtual=True)
+    else:
+        last_rank = torch.distributed.get_process_group_ranks(pp_group)[-1]
+        is_last_stage = torch.distributed.get_rank() == last_rank
 
-    if is_pipeline_last_stage(ignore_virtual=True):
+    if is_last_stage:
         if loss_metrics is None:
             raise ValueError("Last PP stage must provide loss metrics.")
         host_metrics = cast(
