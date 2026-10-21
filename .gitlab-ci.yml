@@ -9,6 +9,13 @@ workflow:
     # Branch push pipelines are limited to protected refs (for example, merges
     # into nt4-posttraining). Feature branches are validated by their MR pipeline.
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true"'
+    # Allow manually started pipelines so the opt-in test job can be tested
+    # from an MR branch before its configuration reaches nt4-posttraining.
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    # API launches are accepted only when the NT4 suite is explicitly enabled.
+    - if: '$CI_PIPELINE_SOURCE == "api" && $TEST_NT4 == "True"'
+    # Scheduled NT4 runs are limited to the target branch and explicit opt-in.
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_REF_NAME == "nt4-posttraining" && $TEST_NT4 == "True"'
     - when: never
 
 variables:
@@ -24,6 +31,27 @@ variables:
   TEST_IMAGE:
     description: "Optional prebuilt image for NeMo-RL merge-request image builds"
     value: ""
+  POSTTRAINING_SCRIPT_SUITE:
+    description: "Post-Training script suite from tests/ci/posttraining_script_suites.yml"
+    value: "nt4_nightly"
+  POSTTRAINING_REF:
+    description: "Optional Post-Training repository branch or tag override"
+    value: ""
+  TEST_SQSH_FILE:
+    description: "Optional prebuilt sqsh filename in the shared directory, or a full path"
+    value: ""
+  TEST_NT4:
+    description: "Set to True to launch the NT4 post-training script suite from a manual pipeline"
+    value: "False"
+  PROMOTE_RL_SQSH:
+    description: "Set to True on a schedule to promote the tested NT4 squashfs"
+    value: "False"
+    options:
+      - "False"
+      - "True"
+  TEST_REGEX_ON_THIS_COMMIT:
+    description: "Optional regex for selecting post-training test job names; NONE runs the full suite"
+    value: "NONE"
 
 stages:
   - lint
@@ -97,6 +125,7 @@ rl_lint:
     ARCH: "x86/arm"
     RL_REPO_URL: "https://gitlab-master.nvidia.com/dl/nemo/rl.git"
     RL_REF: "$CI_COMMIT_SHA"
+    NEMO_RL_PARENT_PIPELINE_SOURCE: "$CI_PIPELINE_SOURCE"
     SLURM_ACCOUNT: "nemotron_sw_ci"
     TEST_NT4: "False"
     RL_CI_TRIGGER: "True"
@@ -133,3 +162,24 @@ rl_image_build_on_branch_push:
     PIPELINE_NAME: "rl-push-${CI_COMMIT_BRANCH}"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+
+# Manually started or scheduled pipelines on nt4-posttraining run only the
+# selected Post-Training suite when explicitly opted in with TEST_NT4=True.
+# TEST_NT4 also suppresses the regular RL test matrices downstream.
+rl_posttraining_scripts_manual:
+  extends: .rl_nemo_ci_bridge
+  variables:
+    BUILD_MODULE_REGEX: "/^rl-gym$/"
+    RL_CI_TRIGGER: "False"
+    TEST_NEMO_RL_MODULE: "True"
+    TEST_NT4: "True"
+    TESTS_TO_RUN_ON_THIS_COMMIT: "NONE"
+    TEST_CLUSTER_REGEX: "$RL_MR_TEST_CLUSTER_REGEX"
+    RL_CLUSTER_TAG: "$RL_MR_TEST_CLUSTER_REGEX"
+    PIPELINE_NAME: "rl-posttraining-${CI_COMMIT_REF_SLUG}"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_REF_NAME == "nt4-posttraining" && $TEST_NT4 == "True"'
+      variables:
+        RL_REF: "nt4-posttraining"
+    - if: '$CI_PIPELINE_SOURCE == "web" && $TEST_NT4 == "True"'
+    - if: '$CI_PIPELINE_SOURCE == "api" && $TEST_NT4 == "True"'

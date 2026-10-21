@@ -20,3 +20,46 @@ Use `POSTTRAINING_SCRIPT_SUITE` to select a suite and `POSTTRAINING_REF` to
 override its configured Post-Training branch or tag. Changes to the shared
 manifest schema or dynamic job generator belong in `nemo-ci`; adding a script
 to an existing suite only requires an update to this manifest.
+
+### Manually run post-training scripts
+
+To run the suite from GitLab, open **Build > Pipelines > Run pipeline** and
+select a branch that contains this GitLab CI configuration. While validating
+an MR, select its source branch; after the change merges, select
+`nt4-posttraining`. Set `TEST_NT4=True` and start the pipeline. Without that
+opt-in, the pipeline does not launch post-training tests. The pipeline forwards
+the suite settings to the `rl-nt4-ci` pipeline in `nemo-ci`; each selected
+script runs as its own downstream job. The test pipeline sets `TEST_NT4=True`
+downstream, which keeps the regular RL test matrices out of this run.
+Pipelines created through GitLab's Pipelines API are also accepted, but only
+when the API request includes `TEST_NT4=True`.
+
+### Schedule post-training scripts
+
+Create a pipeline schedule on the `nt4-posttraining` branch and add the
+`TEST_NT4=True` variable. Schedules on other refs, and schedules without this
+opt-in, do not create the post-training pipeline. Scheduled runs use
+`RL_REF=nt4-posttraining` and forward their schedule source to `nemo-ci`.
+Promotion is separately disabled by default; add `PROMOTE_RL_SQSH=True` to the
+schedule variables to allow the tested squashfs to be promoted after the test
+pipeline succeeds and the existing Nemo-CI cluster checks pass.
+
+The GitLab pipeline variables are:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TEST_NT4` | `False` | Set to `True` to enable the manual UI, API, or scheduled Post-Training suite bridge |
+| `PROMOTE_RL_SQSH` | `False` | Set to `True` on a schedule to allow promotion of the tested NT4 squashfs |
+| `POSTTRAINING_SCRIPT_SUITE` | `nt4_nightly` | Suite key from `tests/ci/posttraining_script_suites.yml` |
+| `TEST_REGEX_ON_THIS_COMMIT` | `NONE` | Regex for selecting generated test job names; `NONE` runs every script in the suite |
+| `POSTTRAINING_REF` | _(suite default)_ | Optional branch or tag override for the Post-Training scripts repository |
+| `TEST_SQSH_FILE` | _(empty)_ | Optional prebuilt sqsh filename in the shared directory, or a full path |
+
+To run only CLEVR, set `TEST_REGEX_ON_THIS_COMMIT` to
+`/.*nt4_clevr_4n_aga_mxfp8_cp4_2k.*/`. The pattern matches the generated
+downstream job name. For another script, use a regex that matches its generated
+job name.
+
+To reuse a prebuilt container, set `TEST_SQSH_FILE` to its filename in the
+cluster's shared sqsh directory or provide its full path. Leave it blank to use
+the pipeline's default RL-Gym image.
