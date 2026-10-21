@@ -511,12 +511,17 @@ class TestTrainMicrobatch:
 
         w = _make_worker(LossType.TOKEN_LEVEL)
         w.mtp_enabled = True
+        # The step's valid counts are reduced over the MIMO world, which a
+        # unit worker has no runtime for.
+        w._reduce_mimo_valid_counts = MagicMock(
+            return_value=(torch.tensor(8.0), torch.tensor(128.0))
+        )
         with patch(
             "nemo_rl.models.policy.workers.megatron_policy_worker.megatron_mimo_forward_backward",
             return_value=[],
         ):
             w._train_mimo_microbatch_body(
-                {"num_chunks": 0, "mbs": 4},
+                {"num_chunks": 0, "mbs": 4, "loss_fn": w._test_loss_fn},
                 _fake_batch(),
                 num_microbatches=2,
                 sequence_length=16,
@@ -686,7 +691,7 @@ class TestTrainMicrobatch:
 
 
 class TestFinish:
-    def test_mimo_loss_reduction_weights_tokens_in_language_dp_cp_group(
+    def test_mimo_aggregates_language_loss_metrics_in_language_group(
         self, mock_module_symbols
     ):
         from nemo_rl.algorithms.loss.interfaces import LossType
@@ -698,28 +703,64 @@ class TestFinish:
         group = object()
         w.mimo_runtime = SimpleNamespace(
             active_module_name=MIMO_LANGUAGE_MODULE_KEY,
-            local_pg_collection=SimpleNamespace(dp_cp=group),
+            local_pg_collection=SimpleNamespace(dp=group, dp_cp=group),
             schedulers={"language": w.scheduler},
         )
         w._assemble_step_metrics = MagicMock(return_value={})
         state = {
             "gbs": 1,
             "total_num_microbatches": 2,
-            "mimo_losses_reduced": [
-                {"lm loss": torch.tensor([0.0, 0.0])},
-                {"lm loss": torch.tensor([6.0, 3.0])},
-            ],
+            "global_valid_seqs": torch.tensor(4.0),
+            "global_valid_toks": torch.tensor(10.0),
+            "mimo_losses_reduced": [{"loss": 0.25}, {"loss": 0.5}],
         }
-        with patch(
-            "torch.distributed.all_reduce",
-            side_effect=lambda totals, **kwargs: totals.add_(torch.tensor([10.0, 2.0])),
-        ) as reduce:
-            w._finish_train_step_body(state)
-        assert reduce.call_args.kwargs["group"] is group
+        w._finish_train_step_body(state)
+
+        # The loss function already divides by the step's global valid counts,
+        # so the microbatch losses only need summing across the language group.
+        agg = mock_module_symbols["agg"].call_args.kwargs
+        assert agg["losses"] == [pytest.approx(0.75)]
+        assert agg["data_parallel_group"] is group
+        assert [m["loss"] for m in agg["all_mb_metrics"]] == [0.25, 0.5]
+        for m in agg["all_mb_metrics"]:
+            assert m["global_valid_seqs"] == pytest.approx(4.0)
+            assert m["global_valid_toks"] == pytest.approx(10.0)
+            assert "lr" in m and "wd" in m
         torch.testing.assert_close(
             w._assemble_step_metrics.call_args.kwargs["global_loss"],
-            torch.tensor(16.0 / 5.0),
+            torch.tensor(0.5),
         )
+
+    def test_mimo_global_loss_sums_over_language_dp_not_cp(self, mock_module_symbols):
+        """Every CP rank of a lane holds the whole lane loss, so a sum over
+        DP x CP would report it CP times; the reduction must use the DP group."""
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.models.policy.workers.megatron_policy_worker import (
+            MIMO_LANGUAGE_MODULE_KEY,
+        )
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        dp_group, dp_cp_group = object(), object()
+        w.mimo_runtime = SimpleNamespace(
+            active_module_name=MIMO_LANGUAGE_MODULE_KEY,
+            local_pg_collection=SimpleNamespace(dp=dp_group, dp_cp=dp_cp_group),
+            schedulers={MIMO_LANGUAGE_MODULE_KEY: w.scheduler},
+        )
+        w._assemble_step_metrics = MagicMock(return_value={})
+        w._collect_mtp_metrics = MagicMock()
+        state = {
+            "gbs": 1,
+            "total_num_microbatches": 1,
+            "mimo_losses_reduced": [{"loss": 0.25}],
+            "global_valid_seqs": torch.tensor(1.0),
+            "global_valid_toks": torch.tensor(4.0),
+        }
+
+        w._finish_train_step_body(state)
+
+        agg = mock_module_symbols["agg"]
+        agg.assert_called_once()
+        assert agg.call_args.kwargs["data_parallel_group"] is dp_group
 
     def _setup_open_step(self, mock_module_symbols, loss_type):
         w = _make_worker(loss_type)
@@ -736,10 +777,12 @@ class TestFinish:
         from nemo_rl.algorithms.loss.interfaces import LossType
 
         w = _make_worker(LossType.TOKEN_LEVEL)
-        dp_cp_group = object()
+        language_group = object()
         w.mimo_runtime = SimpleNamespace(
             active_module_name=MIMO_LANGUAGE_MODULE_KEY,
-            local_pg_collection=SimpleNamespace(dp_cp=dp_cp_group),
+            local_pg_collection=SimpleNamespace(
+                dp=language_group, dp_cp=language_group
+            ),
             schedulers={MIMO_LANGUAGE_MODULE_KEY: w.scheduler},
         )
         w.optimizer.step.return_value = (
@@ -750,10 +793,9 @@ class TestFinish:
         w._train_step_state = {
             "gbs": 4,
             "total_num_microbatches": 2,
-            "mimo_losses_reduced": [
-                {"lm loss": torch.tensor([2.0, 2.0])},
-                {"lm loss": torch.tensor([4.0, 2.0])},
-            ],
+            "global_valid_seqs": torch.tensor(4.0),
+            "global_valid_toks": torch.tensor(8.0),
+            "mimo_losses_reduced": [{"loss": 0.5}, {"loss": 1.0}],
             "step_phases": {},
         }
 
@@ -764,11 +806,12 @@ class TestFinish:
             w.scheduler.step.assert_called_once_with(increment=4)
         else:
             w.scheduler.step.assert_not_called()
-        mock_module_symbols["all_reduce"].assert_called_once_with(
-            pytest.approx(torch.tensor([6.0, 4.0])), group=dp_cp_group
-        )
-        assert metrics["global_loss"] == pytest.approx(torch.tensor(1.5))
-        assert metrics["all_mb_metrics"]["lm loss"] == [pytest.approx(1.5)]
+        agg = mock_module_symbols["agg"].call_args.kwargs
+        assert agg["losses"] == [pytest.approx(1.5)]
+        assert agg["data_parallel_group"] is language_group
+        # The fixture's aggregate_training_statistics returns ({"loss": [0.0]}, 0.5).
+        assert metrics["global_loss"] == pytest.approx(torch.tensor(0.5))
+        assert metrics["all_mb_metrics"] == {"loss": [0.0]}
         assert w._train_step_state is None
 
     @pytest.mark.parametrize("role", ["language", "images"])
@@ -796,7 +839,7 @@ class TestFinish:
         w.mimo_runtime = SimpleNamespace(
             active_module_name=role,
             local_pg_collection=SimpleNamespace(
-                dp_cp=language_group, pp=language_pp_group
+                dp=language_group, dp_cp=language_group, pp=language_pp_group
             ),
             schedulers={role: w.scheduler},
         )
@@ -820,11 +863,9 @@ class TestFinish:
             w._train_step_state = {
                 "gbs": 4,
                 "total_num_microbatches": 4,
-                "mimo_losses_reduced": (
-                    [{"lm loss": torch.tensor([2.0, 4.0])}]
-                    if role == "language"
-                    else []
-                ),
+                "global_valid_seqs": torch.tensor(2.0),
+                "global_valid_toks": torch.tensor(4.0),
+                "mimo_losses_reduced": ([{"loss": 0.5}] if role == "language" else []),
                 "step_phases": {},
             }
 
@@ -865,14 +906,23 @@ class TestFinish:
         else:
             assert broadcasts == []
         assert mock_module_symbols["pstate"].mock_calls == []
+        # The loss reduction goes through aggregate_training_statistics, once
+        # per language step; only the MTP tracker calls all_reduce directly.
+        aggregations = mock_module_symbols["agg"].call_args_list
         reductions = mock_module_symbols["all_reduce"].call_args_list
         if role == "images":
+            assert aggregations == []
             assert reductions == []
         else:
+            assert len(aggregations) == 2
+            assert all(
+                call.kwargs["data_parallel_group"] is language_group
+                for call in aggregations
+            )
             if mtp_enabled:
-                assert len(reductions) > 2
+                assert reductions
             else:
-                assert len(reductions) == 2
+                assert reductions == []
             assert all(call.kwargs["group"] is language_group for call in reductions)
 
     def test_rescales_grads_with_inv_n(self, mock_module_symbols):
@@ -2444,9 +2494,13 @@ class TestManualGC:
 
         w = _manual_gc_worker(interval=2)
         module_name = MIMO_LANGUAGE_MODULE_KEY if is_language_role else "vision"
+        language_group = object()
         w.mimo_runtime = SimpleNamespace(
             active_module_name=module_name,
             module_to_grid_tuple={},
+            local_pg_collection=SimpleNamespace(
+                dp=language_group, dp_cp=language_group
+            ),
             schedulers={module_name: w.scheduler},
         )
         w.optimizer.step.return_value = (update_successful, None, 0)
@@ -2460,9 +2514,11 @@ class TestManualGC:
                 w.begin_train_step(loss_fn=w._test_loss_fn)
                 assert w._manual_gc_steps == step
                 if is_language_role:
-                    w._train_step_state["mimo_losses_reduced"] = [
-                        {"lm loss": torch.tensor(0.5)}
-                    ]
+                    w._train_step_state.update(
+                        mimo_losses_reduced=[{"loss": 0.5}],
+                        global_valid_seqs=torch.tensor(1.0),
+                        global_valid_toks=torch.tensor(1.0),
+                    )
                 w.finish_train_step()
                 assert w._manual_gc_steps == step + 1
                 assert w._train_step_state is None

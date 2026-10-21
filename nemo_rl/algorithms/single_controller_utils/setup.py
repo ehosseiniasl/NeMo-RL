@@ -668,7 +668,9 @@ def _build_generation(
     """
     t0 = time.perf_counter()
     generation_config = master_config.policy["generation"]
-    generation_config["model_name"] = master_config.policy["model_name"]
+    # As in sync GRPO setup: a recipe may point generation at another export.
+    if not generation_config.get("model_name"):
+        generation_config["model_name"] = master_config.policy["model_name"]
     backend = generation_config["backend"]
 
     if backend == "vllm":
@@ -787,6 +789,7 @@ def _build_trainer(
         checkpointing=checkpointing,
         storage_unit_node_ids=storage_unit_node_ids,
         reserved_http_server_ports=reserved_http_server_ports,
+        allow_mimo_sft=True,
     )
     return trainer, time.perf_counter() - t0
 
@@ -1897,7 +1900,7 @@ def setup_single_controller(
     reserved_http_server_ports = None
     weight_synchronizer: Optional[WeightSynchronizer] = None
     ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
-    if megatron_backend:
+    if megatron_backend and not generation_config.get("model_name"):
         generation_config["model_name"] = master_config.policy["model_name"]
 
     def _build_trainer_and_value(

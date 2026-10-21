@@ -248,7 +248,7 @@ def build_video_preprocessing_config(
     generation_config: dict[str, Any],
     *,
     frame_manifest_magic: bytes,
-) -> VideoProcessingConfig | None:
+) -> "VideoProcessingConfig | None":
     """Build video preprocessing when explicitly enabled by generation config."""
     video_num_frames = generation_config.get("video_num_frames")
     if image_config is None or video_num_frames is None:

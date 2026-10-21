@@ -151,7 +151,7 @@ def test_setup_distributed_honors_timeout_environment(
             "nemo_rl.models.megatron.setup.torch.distributed.init_process_group"
         ) as init_process_group,
     ):
-        setup_distributed({})
+        setup_distributed({"megatron_cfg": {}})
 
     init_process_group.assert_called_once_with("nccl", **expected_kwargs)
 
@@ -168,7 +168,7 @@ def test_setup_distributed_rejects_invalid_timeout(monkeypatch, timeout_value):
         patch("nemo_rl.models.megatron.setup.destroy_parallel_state"),
         pytest.raises(ValueError, match="must be a positive number"),
     ):
-        setup_distributed({})
+        setup_distributed({"megatron_cfg": {}})
 
 
 @pytest.mark.mcore

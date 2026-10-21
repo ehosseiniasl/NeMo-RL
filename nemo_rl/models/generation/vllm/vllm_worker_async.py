@@ -1479,6 +1479,20 @@ class VllmAsyncGenerationWorkerImpl(
                 )
         state = self._capture_registry.get(request)
         if state is None:
+            if self.token_capture is not None:
+                # Auxiliary inference calls have no capture admission or token
+                # bundle. Standalone routes violate Gym's metadata contract.
+                for choice in content.get("choices") or []:
+                    message = choice.get("message")
+                    if isinstance(message, dict) and not all(
+                        message.get(field) is not None
+                        for field in (
+                            "prompt_token_ids",
+                            "generation_token_ids",
+                            "generation_log_probs",
+                        )
+                    ):
+                        message.pop("routed_experts", None)
             return content
         with state.lifecycle() as owned:
             # A failed call is retried from its task or its previous boundary,

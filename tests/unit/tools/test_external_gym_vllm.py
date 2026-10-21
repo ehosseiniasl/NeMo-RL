@@ -73,19 +73,34 @@ def test_vllm_patches_module_never_imports_nemo_rl():
     """serve_vllm_on_ray.py runs patches.py by path, then calls _apply_vllm_patches.
 
     Both happen in serving containers without NeMo RL, so an import of nemo_rl at
-    ANY level -- including lazily inside a patch function -- breaks them. Relative
-    imports break too: a module run by path has no parent package.
+    ANY level -- including lazily inside a patch function -- breaks them, unless
+    it sits in a try block that handles ImportError. Relative imports break too:
+    a module run by path has no parent package.
     """
     path = REPO_ROOT / "nemo_rl/models/generation/vllm/patches.py"
-    for node in ast.walk(ast.parse(path.read_text())):
+    tree = ast.parse(path.read_text())
+    guarded = {
+        id(child)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Try)
+        and any(
+            isinstance(handler.type, ast.Name)
+            and handler.type.id in ("ImportError", "ModuleNotFoundError")
+            for handler in node.handlers
+        )
+        for statement in node.body
+        for child in ast.walk(statement)
+    }
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             modules = ["." * node.level + (node.module or "")]
         else:
             continue
+        forbidden = ("",) if id(node) in guarded else ("", "nemo_rl")
         for module in modules:
-            assert module.split(".")[0] not in ("", "nemo_rl"), (
+            assert module.split(".")[0] not in forbidden, (
                 f"patches.py:{node.lineno} imports {module!r}; serving containers "
                 "load this module by path without NeMo RL installed."
             )

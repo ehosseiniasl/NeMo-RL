@@ -305,7 +305,17 @@ def _mimo_policy(workers: list[Any], *, async_finish: bool) -> TQPolicy:
     """Policy over an encoder worker (rank 0) and a language worker (rank 1)."""
     policy, _ = _policy()
     policy.mimo_config = MIMOSFTConfig(
-        parallelism={"module_parallelisms": {"language": {"rank_offset": 1}}},
+        parallelism={
+            "module_parallelisms": {
+                "language": {
+                    "rank_offset": 1,
+                    "tensor_model_parallel_size": 1,
+                    "context_parallel_size": 1,
+                    "pipeline_model_parallel_size": 1,
+                    "data_parallel_size": 1,
+                }
+            }
+        },
         async_finish=async_finish,
     )
     policy.worker_group = _ActorGroup(workers)

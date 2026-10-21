@@ -30,3 +30,7 @@ suites:
         script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_16n_aga_mxfp8_alltoall.sh
       - name: nt4_clevr_4n_aga_mxfp8_cp4_2k
         script: SFT/scripts/nm4_ci/launch_nm4_clevr_4n_aga_mxfp8_cp4_2k.sh
+      - name: nt4_grpo_clevr_8n_aga_mimo
+        script: RLVR/scripts/nm4_ci/launch_nt4_grpo_clevr_8n_aga_mimo.sh
+      - name: nt4_grpo_mmpr_tiny_8n_aga_mimo
+        script: RLVR/scripts/nm4_ci/launch_nt4_grpo_mmpr_tiny_8n_aga_mimo.sh

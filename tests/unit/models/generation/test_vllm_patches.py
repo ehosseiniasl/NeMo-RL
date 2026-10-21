@@ -674,6 +674,8 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         "_patch_vllm_radio_native_loader",
         "_patch_vllm_radio_final_layernorm",
         "_patch_vllm_glm_decoder_sequence_parallel_moe",
+        "_patch_vllm_cutedsl_available_requires_quack",
+        "_patch_vllm_fa4_available_requires_quack",
     ):
         monkeypatch.setattr(patches, patch_name, lambda _logger: None)
     monkeypatch.setattr(

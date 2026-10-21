@@ -331,6 +331,7 @@ def prepare_loss_input(
     chunk_size: Optional[int] = None,
     cp_sharder: Optional["ContextParallelSharder"] = None,
     teacher_output_layer_weight_by_index: Optional[dict[int, torch.Tensor]] = None,
+    cp_layout: str = "zigzag",
 ) -> tuple[dict[str, Any], BatchedDataDict[Any]]:
     """Prepare loss input for a loss function.
 
@@ -402,6 +403,7 @@ def prepare_loss_input(
                 sampling_params=sampling_params,
                 chunk_size=chunk_size,
                 cp_sharder=cp_sharder,
+                cp_layout=cp_layout,
             )
 
         # handle top-k/top-p filtering for logprobs, only used for ClippedPGLossFn now
@@ -422,6 +424,7 @@ def prepare_loss_input(
                     # Only reachable with top-k/top-p sampling active that has its own kernel path so don't chunk here
                     chunk_size=None,
                     cp_sharder=cp_sharder,
+                    cp_layout=cp_layout,
                 )
 
         loss_input = {"next_token_logprobs": logprobs}
@@ -626,6 +629,8 @@ def prepare_packed_loss_input(
     sampling_params: Optional[TrainingSamplingParams] = None,
     chunk_size: Optional[int] = None,
     reuse_logits_storage: bool = False,
+
+    cp_layout: str = "zigzag",
 ) -> tuple[dict[str, Any], BatchedDataDict[Any]]:
     """Prepare loss input from packed logits in a single fused pass.
 
@@ -653,6 +658,10 @@ def prepare_packed_loss_input(
         reuse_logits_storage: Let the chunked logprob write its grad into the
             logits' storage (policy.megatron_cfg.reuse_logits_storage). Takes
             effect only with chunking; the logits must have no other consumer.
+
+        cp_layout: The context-parallel order the logits arrived in. A model
+            that partitions its own batch may hand back 'contiguous' instead
+            of the zigzag split NeMo-RL shards its own batches with.
 
     Returns:
         tuple(loss_input, maybe_updated_data)
@@ -706,6 +715,7 @@ def prepare_packed_loss_input(
             cp_rank=cp_rank,
             cp_size=cp_size,
             roll_shift=-1,
+            cp_layout=cp_layout,
         )
 
     # With chunking, keep logits in their original dtype: the chunked logprob
@@ -767,6 +777,7 @@ def prepare_packed_loss_input(
             # The grad may overwrite these logits only on the chunked path. The
             # unfiltered KL call below reads them again, but only with chunking off.
             reuse_logits_storage=reuse_logits_storage and use_chunking,
+            cp_layout=cp_layout,
         )
 
     if "answer_token_mask" in data:
@@ -820,6 +831,7 @@ def prepare_packed_loss_input(
                     chunk_size=chunk_size if use_chunking else None,
                     target_is_pre_rolled=not input_is_prepacked,
                     return_packed_layout=input_is_prepacked,
+                    cp_layout=cp_layout,
                 )
             )
 

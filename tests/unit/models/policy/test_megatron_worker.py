@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, create_autospec
 
 import numpy as np
 import pytest
@@ -131,7 +131,21 @@ def test_mcore_nccl_m2n_builds_hybrid_group_and_copy_service(
     nccl_backend_type.Options.return_value = MagicMock()
     m2n_service = MagicMock()
     m2n_service_type = MagicMock(return_value=m2n_service)
-    prepare_swap_model_weights = MagicMock()
+
+    def _prepare_swap_model_weights(
+        *,
+        src_model,
+        target_model,
+        group,
+        src_rank_offset,
+        dst_rank_offset,
+        execution_batch_bytes=None,
+    ):
+        pass
+
+    # Autospec keeps the execution_batch_bytes parameter visible to the
+    # signature probe in _execution_batch_bytes_kwarg.
+    prepare_swap_model_weights = create_autospec(_prepare_swap_model_weights)
 
     monkeypatch.setattr(worker_module, "ProcessGroup", process_group_type)
     monkeypatch.setattr(
@@ -223,6 +237,7 @@ def test_megatron_fp8_refit_tasks_preserve_backend_export(
     )
 
     worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = None
     worker.fp8_cfg = fp8_cfg
     worker.model = object()
     physical_tasks = [object()]
@@ -280,6 +295,7 @@ def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
     )
 
     worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = None
     worker.model = object()
     worker.draft_model = None
     worker.refit_conversion_tasks = [task]

@@ -349,30 +349,61 @@ class TestTQPolicySplitFanout:
             "grad_norm": 1.25,
         }
 
-    def test_mimo_finish_uses_language_leader(self):
-        def _result(loss: float) -> dict:
-            return {
-                "global_loss": loss,
-                "grad_norm": 0.5,
-                "all_mb_metrics": {"lm loss": [loss]},
-                "is_replica_leader": True,
+    @staticmethod
+    def _mimo_language(rank_offset: int, *, dp: int, cp: int) -> dict:
+        return {
+            "module_parallelisms": {
+                "language": {
+                    "rank_offset": rank_offset,
+                    "tensor_model_parallel_size": 1,
+                    "context_parallel_size": cp,
+                    "pipeline_model_parallel_size": 1,
+                    "data_parallel_size": dp,
+                }
             }
+        }
 
+    @staticmethod
+    def _mimo_result(loss: float) -> dict:
+        return {
+            "global_loss": loss,
+            "grad_norm": 0.5,
+            "all_mb_metrics": {"lm loss": [loss]},
+            "is_replica_leader": True,
+        }
+
+    def test_mimo_finish_uses_language_leader(self):
         p, _ = _make_tq_policy()
         p.mimo_config = MIMOSFTConfig(
-            parallelism={"module_parallelisms": {"language": {"rank_offset": 2}}}
+            parallelism=self._mimo_language(rank_offset=2, dp=1, cp=1)
         )
         with patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray:
             mock_ray.get.return_value = [
-                _result(10.0),
-                _result(11.0),
-                _result(1.0),
-                _result(1.0),
+                self._mimo_result(10.0),
+                self._mimo_result(11.0),
+                self._mimo_result(1.0),
+                self._mimo_result(1.0),
             ]
             out = p.finish_train_step()
 
         assert out["loss"] == 1.0
         assert out["all_mb_metrics"] == {"lm loss": [1.0]}
+
+    def test_mimo_finish_takes_one_language_rank_per_lane(self):
+        # Encoder ranks 0-1, then language DP2 x CP2 at ranks 2-5. The CP twin
+        # of each lane holds a copy of its metrics, so only ranks 2 and 4 count.
+        p, _ = _make_tq_policy()
+        p.mimo_config = MIMOSFTConfig(
+            parallelism=self._mimo_language(rank_offset=2, dp=2, cp=2)
+        )
+        with patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray:
+            mock_ray.get.return_value = [
+                self._mimo_result(loss) for loss in (10.0, 11.0, 1.0, 1.0, 2.0, 2.0)
+            ]
+            out = p.finish_train_step()
+
+        assert out["loss"] == 1.0
+        assert out["all_mb_metrics"] == {"lm loss": [1.0, 2.0]}
 
     def test_abort_consumes_single_data_futures_with_ray_get(self):
         p, wg = _make_tq_policy()

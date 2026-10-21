@@ -904,7 +904,8 @@ class TestProcessMicrobatch:
 
         assert torch.equal(result.input_ids, full_tokens)
         assert torch.equal(result.input_ids_cp_sharded, full_tokens)
-        assert torch.equal(result.packed_seq_params.cu_seqlens_q, cu_seqlens)
+        # Attention sees the padded spans as the sequences (see the next test).
+        assert torch.equal(result.packed_seq_params.cu_seqlens_q, cu_seqlens_padded)
         assert torch.equal(
             result.packed_seq_params.cu_seqlens_q_padded, cu_seqlens_padded
         )
@@ -912,11 +913,8 @@ class TestProcessMicrobatch:
         mock_indices.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("cu_seqlens", "cu_seqlens_padded", "expected_pad_between_seqs"),
-        [
-            ([0, 3], [0, 4], True),
-            ([0, 4], [0, 4], False),
-        ],
+        ("cu_seqlens", "cu_seqlens_padded"),
+        [([0, 3], [0, 4]), ([0, 4], [0, 4])],
         ids=["trailing-padding", "no-padding"],
     )
     @patch("nemo_rl.models.megatron.data.get_context_parallel_rank", return_value=0)
@@ -924,15 +922,16 @@ class TestProcessMicrobatch:
         "nemo_rl.models.megatron.data.get_context_parallel_world_size", return_value=2
     )
     @patch("nemo_rl.models.megatron.data._pack_sequences_for_megatron")
-    def test_process_microbatch_marks_single_sequence_trailing_padding(
+    def test_process_microbatch_hands_padded_spans_for_model_cp_slicing(
         self,
         mock_pack,
         mock_cp_world,
         mock_cp_rank,
         cu_seqlens,
         cu_seqlens_padded,
-        expected_pad_between_seqs,
     ):
+        """Padding stays inside each sequence's span, so TE never sees
+        pad_between_seqs and does not hand seqused to FlashAttention."""
         from nemo_rl.models.megatron.data import process_microbatch
 
         full_tokens = torch.tensor([[1, 2, 3, 0]])
@@ -957,8 +956,9 @@ class TestProcessMicrobatch:
             straggler_timer=MagicMock(),
         )
 
-        assert result.packed_seq_params.pad_between_seqs is expected_pad_between_seqs
-        assert torch.equal(result.packed_seq_params.cu_seqlens_q, cu_seqlens)
+        assert result.packed_seq_params.pad_between_seqs is False
+        assert torch.equal(result.packed_seq_params.cu_seqlens_q, cu_seqlens_padded)
+        assert torch.equal(result.packed_seq_params.cu_seqlens_kv, cu_seqlens_padded)
         assert torch.equal(
             result.packed_seq_params.cu_seqlens_q_padded, cu_seqlens_padded
         )

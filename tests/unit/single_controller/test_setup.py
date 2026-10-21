@@ -488,6 +488,30 @@ def test_forest_retains_shared_checkpoint_requirements(
     patched_factories["_build_trainer"].assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("generation_model", "expected"),
+    [
+        pytest.param(None, "Qwen/Qwen3-0.6B", id="falls_back_to_policy"),
+        pytest.param("/exports/hf", "/exports/hf", id="keeps_recipe_export"),
+    ],
+)
+def test_build_generation_honors_generation_model_name(generation_model, expected):
+    """A recipe's generation.model_name survives, as it does in sync GRPO."""
+    master_config = _make_master_config(backend="vllm")
+    master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
+    master_config.policy["generation"].pop("model_name", None)
+    if generation_model is not None:
+        master_config.policy["generation"]["model_name"] = generation_model
+
+    with (
+        patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm,
+        patch.object(sc_setup_mod, "configure_vllm_for_router_replay"),
+    ):
+        sc_setup_mod._build_generation(MagicMock(), master_config)
+
+    assert mock_vllm.call_args.kwargs["config"]["model_name"] == expected
+
+
 def test_build_clusters_rejects_unsupported_topology_backend(monkeypatch):
     """Topology planning reports the supported SC backends instead of KeyError."""
     master_config = _make_master_config(colocated=False, backend="trtllm")

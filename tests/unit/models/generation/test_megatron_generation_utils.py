@@ -194,6 +194,26 @@ def test_build_video_config_rejects_missing_mcore_support():
         )
 
 
+def test_build_video_config_uses_module_level_video_config(monkeypatch):
+    # A function-local import of VideoProcessingConfig made the name local to the
+    # whole function, so the availability check raised UnboundLocalError.
+    def fake_video_config(**kwargs):
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(megatron_utils, "VideoProcessingConfig", fake_video_config)
+    image_config = build_image_preprocessing_config(_image_processor())
+
+    video_config = build_video_preprocessing_config(
+        image_config,
+        {"video_num_frames": 4, "video_temporal_patch_size": 2},
+        frame_manifest_magic=b"manifest",
+    )
+
+    assert video_config.num_frames == 4
+    assert video_config.temporal_patch_size == 2
+    assert video_config.image_config is image_config
+
+
 @pytest.mark.skipif(
     megatron_utils.VideoProcessingConfig is None,
     reason="Megatron-LM does not provide VideoProcessingConfig",

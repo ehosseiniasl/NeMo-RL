@@ -50,6 +50,7 @@ from nemo_rl.models.policy import (
 
 from nemo_rl.models.megatron.mimo import (
     MIMOSFTConfig,
+    mimo_rank_to_lane,
     mimo_worker_sharding,
     resolve_mimo_sft_config,
 )
@@ -187,8 +188,9 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         mimo_config = resolve_mimo_sft_config(config) if megatron_enabled else None
         if mimo_config is not None and not allow_mimo_sft:
             raise ValueError(
-                "policy.megatron_cfg.mimo is supported only by the SFT v2 "
-                "entry point. Use examples/run_sft_v2.py."
+                "policy.megatron_cfg.mimo is supported only by the SFT v2 and "
+                "GRPO entry points. Use examples/run_sft_v2.py or "
+                "examples/run_grpo_single_controller.py."
             )
         self.mimo_config: MIMOSFTConfig | None = mimo_config
         # Normalize in place: every downstream reader (workers, setup, train)
@@ -677,6 +679,25 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
     # DRY for Policy's logprob/train methods only. The data-plane sibling
     # TQPolicy shards KVBatchMeta via ``shard_meta_for_dp``; the
     # driver-on-data vs driver-on-meta split is by design.
+    def _mimo_per_rank_shards(self, sharded_data: list[Any]) -> list[Any]:
+        """Give every MIMO rank the shard of the lane it belongs to.
+
+        Encoder ranks of a lane each receive that lane's whole batch and reduce
+        it to their own media range in the worker, the way the Energon task
+        encoder does for SFT.
+        """
+        assert self.mimo_config is not None
+        if len(sharded_data) != self.data_parallel_size:
+            raise ValueError(
+                "MIMO expects one shard per language lane: lanes="
+                f"{self.data_parallel_size}, shards={len(sharded_data)}."
+            )
+        lanes = mimo_rank_to_lane(
+            self.mimo_config.parallelism,
+            world_size=len(self.worker_group.workers),
+        )
+        return [sharded_data[lane] for lane in lanes]
+
     def _shard_for_logprob(
         self,
         data: BatchedDataDict[Any],

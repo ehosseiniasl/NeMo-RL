@@ -2332,14 +2332,20 @@ def test_actor_path_releases_generation_permit_before_finalization() -> None:
     asyncio.run(_main())
 
 
-@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("outcome", ["dropped", "below_threshold", "committed"])
 def test_actor_finalization_discards_recovery_ledger_ownership(
-    committed: bool,
+    outcome: str,
 ) -> None:
+    committed = outcome == "committed"
+
     class _RecoveryCaptureManager:
         def __init__(self) -> None:
             self.recovery_ledger = RolloutRecoveryLedger()
             self.stats = SimpleNamespace(committed=0)
+            self.finalizer_dropped_prompts = 0
+
+        def record_finalizer_dropped_prompt(self) -> None:
+            self.finalizer_dropped_prompts += 1
 
         def record_group_rewards(self, *args: Any, **kwargs: Any) -> None:
             del args, kwargs
@@ -2409,7 +2415,7 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         )
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
-            token_capture=SimpleNamespace(min_valid_fraction_per_group=None),
+            token_capture=SimpleNamespace(min_valid_fraction_per_group=0.5),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
         ctrl._buffer = _RecordingBuffer()
@@ -2444,7 +2450,7 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         ) -> Any:
             async with ctrl._data_plane_checkpoint_barrier.mutation() as cut:
                 manager.recovery_ledger.discard_group(cut, request.group_id)
-            if not committed:
+            if outcome == "dropped":
                 return None
             return FinalizedGroup(
                 meta=None,
@@ -2465,6 +2471,9 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         # A committed group transfers its permit to the train pump; a dropped
         # group returns it immediately because no canonical replay row owns it.
         assert ctrl._buffer_capacity._value == (0 if committed else 1)
+        # Only a quality rejection spends the dropped-prompt budget; a
+        # structural finalizer drop is not this prompt's failure.
+        assert manager.finalizer_dropped_prompts == int(outcome == "below_threshold")
         assert ctrl._rollout_exhausted.is_set()
 
     asyncio.run(_main())

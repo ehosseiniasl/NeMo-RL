@@ -885,6 +885,27 @@ class SingleControllerActor:
         # Synchronize weights before starting the pumps, unless setup already delivered them.
         # The RefitActor proxy answers is_stale with blocking calls to the actor.
         if await asyncio.to_thread(lambda: self._weight_synchronizer.is_stale):
+            # Park the optimizer first, for the same reason the post-step refit
+            # does (see the comment above its own offload_before_refit call):
+            # the refit stages weights into a packed broadcast buffer on the
+            # trainer, and that buffer has to fit alongside whatever the policy
+            # is already holding. This call used to be missing here, so the
+            # *initial* refit -- the only one that runs before any training
+            # step -- staged its buffer on top of a fully resident optimizer.
+            #
+            # That is what full scale kept dying on. Setup rests at 117 GiB
+            # (70 GiB weights + grad buffers, 47 GiB optimizer; identical at 8
+            # and 24 nodes), and job 1169981 then OOMed during the first refit
+            # with 264 GiB resident. Its payload split shows why the refit
+            # needs room: 186.54 GiB total, of which only 84.56 GiB takes the
+            # nccl_reshard path and 101.97 GiB still rides the packed
+            # broadcast.
+            #
+            # prepare_for_training onloads it again at the top of the first
+            # training step, exactly as on the post-step path. Gated
+            # worker-side by offload_optimizer_for_refit, which defaults True.
+            with self._timer.time("offload_before_refit"):
+                await asyncio.to_thread(self._trainer.offload_before_refit)
             await self._sync_weights()
         self._rollout_manager.set_weight_version(self._trainer_version)
         self._rollout_manager.set_tally_step_provider(
@@ -3785,6 +3806,14 @@ class SingleControllerActor:
                         with self._timer.time("offload_before_refit"):
                             await asyncio.to_thread(self._trainer.offload_before_refit)
                     else:
+                        # The refit has to stage weights into a packed broadcast
+                        # buffer on a rank that just finished a training step, so
+                        # park the optimizer first -- exactly as the deferred branch
+                        # above does before its save. prepare_for_training brings it
+                        # back at the top of the next step. Gated worker-side by
+                        # offload_optimizer_for_refit.
+                        with self._timer.time("offload_before_refit"):
+                            await asyncio.to_thread(self._trainer.offload_before_refit)
                         # Named to match async GRPO's refit phase: training cannot
                         # proceed and generation is serving stale weights, so the
                         # same seconds are idle on both fleets.

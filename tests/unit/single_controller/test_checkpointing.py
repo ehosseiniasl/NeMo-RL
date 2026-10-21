@@ -270,6 +270,9 @@ class _FakeTrainer:
     def sync_params_before_refit(self) -> None:
         pass
 
+    def offload_before_refit(self) -> None:
+        pass
+
     def begin_train_step(self, loss_fn: Any) -> None:
         pass
 
@@ -1579,6 +1582,7 @@ class TestSaveTrigger:
                     # tail.
                     "suspend_deadlines",
                     "finish_generation",
+                    "offload_before_refit",
                     "sync",
                     "resume_deadlines",
                     # step 2: save-bound — no sync; the wake is deferred past the save.
@@ -1592,6 +1596,7 @@ class TestSaveTrigger:
                     # step 3: back to the plain shape.
                     "suspend_deadlines",
                     "finish_generation",
+                    "offload_before_refit",
                     "sync",
                     "resume_deadlines",
                     # step 4: save on the last step — no wake; the clocks stay
