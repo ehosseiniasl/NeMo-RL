@@ -1,0 +1,154 @@
+# NT4 Nano GRPO on CLEVR without MIMO -- 8-node vLLM smoke test.
+#
+# Non-MIMO counterpart of grpo_clevr_8n_mimo_cp2_8k.yaml: the same workload on 4
+# trainer + 4 generation nodes, language CP 2, with the vision encoder inside the
+# language model instead of on its own ranks. It starts from the HF export, which
+# NeMo-RL converts to Megatron format into NRL_MEGATRON_CHECKPOINT_DIR on a cache miss.
+# Pack 8192, 5 steps, no checkpointing.
+#
+# The /data paths are placeholders: the pipeline launcher
+# RLVR/scripts/nm4_ci/launch_nt4_grpo_clevr_8n_aga_nonmimo.sh overrides them with
+# the AGA model and processor.
+
+defaults: ../recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-single-controller-async.v1.yaml
+grpo:
+  num_prompts_per_step: 8
+  max_num_steps: 5
+checkpointing:
+  pretrained_checkpoint: null
+policy:
+  model_name: /data/models/nt4-nano-sft-vllm
+  tokenizer:
+    name: /data/models/nt4-nano-processor
+    chat_template: default
+  max_total_sequence_length: 8192
+  logprob_chunk_size: 1024
+  megatron_cfg:
+    model_overrides:
+      moe_router_score_function: sigmoid
+      moe_router_topk: 10
+      num_moe_experts: 512
+      moe_router_topk_scaling_factor: 3.16
+      moe_router_quantile_balancing_estimation_scope: global_batch
+      moe_router_qb_num_bins: 1000
+      moe_router_quantile_balancing_ema: 0.0
+      moe_router_pre_softmax: false
+      moe_router_enable_expert_bias: true
+      moe_router_skip_muon: true
+      linear_cp_mode: chunkwise
+      linear_cp_layout: contiguous
+      moe_router_padding_for_quantization: false
+      fp8: null
+      fp8_recipe: blockwise
+      flash_attention_version: 4
+      moe_router_padding_for_fp8: false
+      residual_stream_recompute_num_layers: 1
+      use_transformer_engine_op_fuser: false
+      mtp_hsm: false
+      hybrid_layer_pattern: M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-
+    recompute_granularity: selective
+    recompute_modules:
+    - residual_stream
+    - moe_act
+    - gdp_in_proj
+    - gdp_qkv
+    - core_attn
+    tensor_model_parallel_size: 1
+    context_parallel_size: 2
+    moe_router_dtype: fp32
+    apply_rope_fusion: false
+    defer_fp32_logits: true
+    mtp_use_repeated_layer: true
+    use_fused_weighted_squared_relu: true
+    optimizer:
+      optimizer: muon
+      lr: 1.5e-05
+      min_lr: 2.0e-06
+      weight_decay: 0.1
+      adam_beta2: 0.95
+      adam_eps: 1.0e-16
+      use_precision_aware_optimizer: false
+      exp_avg_dtype: float32
+      exp_avg_sq_dtype: float32
+      store_param_remainders: false
+      muon_momentum: 0.9
+      muon_split_qkv: true
+      muon_extra_scale_factor: 0.2
+      muon_scale_mode: spectral
+      muon_coefficient_type: polar_express
+      muon_scalar_optimizer: adam
+      muon_expert_tp_mode: layer_sharded
+      use_layer_wise_distributed_optimizer: false
+      muon_nesterov: false
+      muon_num_ns_steps: 16
+      muon_fp32_matmul_prec: medium
+      muon_ns_batch_size: 1
+      muon_use_syrk: false
+      muon_concurrent_groups: true
+      muon_tp_mode: auto
+    scheduler:
+      lr_warmup_iters: 10
+    distributed_data_parallel_config:
+      grad_reduce_in_fp32: true
+      overlap_param_gather: false
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      FLA_TILELANG: '0'
+      NVTE_CUTEDSL_FUSED_GROUPED_MLP: '1'
+      NVTE_USE_CUTLASS_GROUPED_GEMM: '0'
+      NVTE_FWD_LAYERNORM_SM_MARGIN: '40'
+      NVTE_BWD_LAYERNORM_SM_MARGIN: '40'
+      NVTE_INF_LAYERNORM_SM_MARGIN: '40'
+      OMP_NUM_THREADS: '16'
+      UB_TIMEOUT: '720'
+      NUM_OF_TOKENS_PER_CHUNK_COMBINE_API: '128'
+      NCCL_NET_PLUGIN: none
+    freeze_vision_encoder: false
+    freeze_vision_projector: false
+    attention_backend: auto
+    moe_router_fusion: true
+    moe_grouped_gemm: true
+    moe_aux_loss_coeff: 0.0
+    distributed_timeout_minutes: 120
+  sequence_packing:
+    mask_padding_from_moe: false
+    fuse_loss: true
+  make_sequence_length_divisible_by: 128
+  generation:
+    backend: vllm
+    max_new_tokens: 6144
+    refit_transport: null
+    mcore_generation_config:
+      cuda_graph_impl: none
+      cuda_graph_sizing_distribution: exponential
+      inference_cuda_graph_scope: none
+      tensor_model_parallel_size: 1
+      expert_model_parallel_size: 16
+      megatron_inference_wrapper: nemo_rl.models.generation.megatron.inference_wrappers.VLMInferenceWrapperWithModalities
+    vllm_cfg:
+      async_engine: true
+      tensor_parallel_size: 2
+      gpu_memory_utilization: 0.85
+      env_vars:
+        NCCL_NET_PLUGIN: none
+    vllm_kwargs:
+      kernel_config:
+        enable_jit_warmup: false
+        enable_cutedsl_warmup: false
+    colocated:
+      resources:
+        num_nodes: 4
+data:
+  default:
+    prompt_file: examples/prompts/clevr_cogent_cot_nt4nano.txt
+logger:
+  wandb_enabled: true
+  wandb:
+    project: nemo-rl-nt4nano
+    name: nt4-ci-grpo-clevr-8n-nonmimo
+    entity: nvidia
+cluster:
+  segment_size: null
+async_rl:
+  generation_fleet_health:
+    refit_timeout_s: 600.0

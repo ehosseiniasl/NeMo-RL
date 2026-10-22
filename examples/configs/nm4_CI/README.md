@@ -273,20 +273,22 @@ it is not an isolated padding-only switch. No Adam substitution is made.
 
 ## GRPO smoke tests
 
-Two RL recipes run NT4 Nano MIMO GRPO with vLLM generation on 8 AGA nodes
+Three RL recipes run NT4 Nano GRPO with vLLM generation on 8 AGA nodes
 (4 trainer + 4 generation), 8 prompts × 8 generations, 8192-token packing and
-5 steps. They are not part of `suite.yaml`; the post-training pipeline
+5 steps: CLEVR with and without MIMO, and MMPR-Tiny with MIMO. They are not part of `suite.yaml`; the post-training pipeline
 launchers under `RLVR/scripts/nm4_ci/` run them through the `nt4_nightly`
 script suite in `tests/ci/posttraining_script_suites.yml`.
 
 | Recipe | Data | Reward | Pipeline launcher |
 | --- | --- | --- | --- |
 | `grpo_clevr_8n_mimo_cp2_8k.yaml` | CLEVR-CoGenT | format + exact answer | `launch_nt4_grpo_clevr_8n_aga_mimo.sh` |
+| `grpo_clevr_8n_nonmimo_cp2_8k.yaml` | CLEVR-CoGenT | format + exact answer | `launch_nt4_grpo_clevr_8n_aga_nonmimo.sh` |
 | `grpo_mmpr_tiny_8n_mimo_cp2_8k.yaml` | MMPR-Tiny, single-image rows | geo3k (`</think>` + `\boxed{}`) | `launch_nt4_grpo_mmpr_tiny_8n_aga_mimo.sh` |
 
 The model, processor and MIMO checkpoint paths (and MMPR's `download_dir`) are
 `/data` placeholders; the launchers override them with AGA paths. MIMO starts
-from the converted MIMO Bridge checkpoint, not from HF weights. Both recipes
-resolve to the configs of the 100-step manual runs on 2026-10-20 (W&B
-`nvidia/nemo-rl-nt4nano` runs `83vmdwng` for CLEVR and `s60ei2ey` for
-MMPR-Tiny), apart from the step count.
+from the converted MIMO Bridge checkpoint; non-MIMO starts from the HF export,
+which NeMo-RL converts to Megatron format on a cache miss. Each recipe resolves
+to the config of a 100-step manual run from 2026-10-20 (W&B
+`nvidia/nemo-rl-nt4nano`: CLEVR MIMO `83vmdwng`, CLEVR non-MIMO `626b0en2`,
+MMPR-Tiny MIMO `s60ei2ey`), apart from the step count.
