@@ -33,9 +33,11 @@ import numpy as np
 import torch
 from megatron.energon import edataclass
 from megatron.energon.av import AVDecoder
+from megatron.energon.errors import SYSTEM_EXCEPTIONS
 from PIL import Image
 from torchvision.transforms import ToPILImage
 
+from nemo_rl.data.energon.multimodal.nemotron4_diagnostics import record_sample_drop
 from nemo_rl.data.energon.multimodal.task_encoders.generic_sft import (
     _normalize_messages,
 )
@@ -1419,6 +1421,68 @@ class _NemotronVisualProcessorAdapter:
                 dim_to_pack=0,
             )
         return packed_inputs, plan.num_embeddings
+
+    def _process_owned_frames(
+        self,
+        ref: MediaRef,
+        plan: NemotronVisualPlan,
+        sample: CanonicalSFTSample,
+        owned_frames: list[int],
+    ) -> tuple[dict[str, PackedTensor], bool]:
+        """Decode the whole media item and keep ``owned_frames``.
+
+        A whole decode keeps each owned frame equal to a full decode. A failed
+        decode gives black placeholder frames, which keep the shapes valid, and
+        returns False, so that the caller masks the loss of the document.
+        """
+        if not owned_frames:
+            return {}, True
+        frame_sizes = torch.tensor(
+            [
+                (height * self.patch_dim, width * self.patch_dim)
+                for width, height in plan.patch_sizes
+            ],
+            dtype=torch.int32,
+        )
+        try:
+            media_inputs, _ = self._process_media(ref, plan, sample)
+        except SYSTEM_EXCEPTIONS:
+            raise
+        except Exception as error:
+            logger.warning(
+                "Nemotron %s of document %r failed to decode (%r); encoding black "
+                "placeholder frames and masking the loss of the document.",
+                ref.modality,
+                sample.__key__,
+                error,
+            )
+            record_sample_drop("own_image_decode", sample, error)
+            mean = torch.tensor(_CLIP_PIXEL_MEAN, dtype=torch.float32)[:, None, None]
+            std = torch.tensor(_CLIP_PIXEL_STD, dtype=torch.float32)[:, None, None]
+            pixels = torch.stack(
+                [(torch.zeros(3, *size) - mean) / std for size in frame_sizes.tolist()]
+            )
+            decoded = False
+        else:
+            pixels = media_inputs["pixel_values"].tensors[0]
+            assert pixels is not None
+            decoded = True
+        return {
+            "pixel_values": PackedTensor(
+                pixels[owned_frames],
+                dim_to_pack=0,
+                preprocess_mode="patchify",
+                preprocess_kwargs={"patch_dim": self.patch_dim},
+            ),
+            "imgs_sizes": PackedTensor(frame_sizes[owned_frames], dim_to_pack=0),
+            "num_frames": PackedTensor(
+                torch.tensor([len(owned_frames)], dtype=torch.long), dim_to_pack=0
+            ),
+            MIMO_MEDIA_OUTPUT_COUNTS_KEY: PackedTensor(
+                torch.tensor(plan.embedding_widths, dtype=torch.int32)[owned_frames],
+                dim_to_pack=0,
+            ),
+        }, decoded
 
     def postencode(self, sample: EncodedSFTSample) -> EncodedSFTSample:
         """Apply the visual plan selected before packing."""

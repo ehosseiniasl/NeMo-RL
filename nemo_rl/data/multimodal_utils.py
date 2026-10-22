@@ -55,6 +55,8 @@ MULTIMODAL_CONTENT_TYPES = frozenset(
 # that the reattach is expected to replace).
 ROLLOUT_MATCHED_MEDIA_KEY = "_rollout_matched_media"
 MIMO_MEDIA_OUTPUT_COUNTS_KEY = "mimo_media_output_counts"
+# MIMO host metadata: see mimo_image_split.image_token_placement.
+IMAGE_TOKEN_PLACEMENT_KEY = "image_token_placement"
 
 # List of allowed placeholder strings for different media types in the dataset string
 # e.g. "This is an example of <image>"
@@ -186,6 +188,8 @@ HOST_MULTIMODAL_FIELDS = frozenset(
         "num_frames",  # frames per image; compared, never computed on
         # MIMO per-media output counts; host metadata for shape checks only.
         MIMO_MEDIA_OUTPUT_COUNTS_KEY,
+        # MIMO image token placement; the LLM reads it on the host.
+        IMAGE_TOKEN_PLACEMENT_KEY,
     }
 )
 
@@ -2230,3 +2234,54 @@ def attach_media_token_validity_mask(batch: Any, media_token_id: Optional[int]) 
     mask = build_media_token_validity_mask(input_ids, media_token_id, counts)
     if mask is not None:
         batch["media_token_validity_mask"] = mask
+
+
+def mimo_modality_token_indices(
+    input_ids: torch.Tensor, data: Any, special_token_ids: dict[str, int]
+) -> dict[str, Any]:
+    """Return Core's ``modality_token_indices`` from the image token placement.
+
+    Without them, Core puts encoder row r at the r-th image token, which is wrong
+    when the encoder ranks do not hold contiguous image ranges.
+    """
+    placement = data.get(IMAGE_TOKEN_PLACEMENT_KEY)
+    if placement is None:
+        return {}
+    ((modality, token_id),) = special_token_ids.items()
+    if len(placement) != 1:
+        raise ValueError(
+            f"The image token placement needs micro-batch size 1, got {len(placement)}."
+        )
+    # The placement is on the host: a GPU sync here would stall each LLM forward.
+    first_slots, rows = placement.as_tensor().unbind(1)
+    num_image_tokens = int(rows.sum())
+    # The images must cover the image token slots once each, without gaps.
+    slot_order = torch.argsort(first_slots)
+    starts, ends = first_slots[slot_order], (first_slots + rows)[slot_order]
+    if starts[0] != 0 or not torch.equal(starts[1:], ends[:-1]):
+        raise ValueError(
+            "The image token placement must cover each image token slot once."
+        )
+    flat_ids = input_ids.reshape(-1)
+    is_image_token = flat_ids == token_id
+    # A GPU check without a sync: its error can show at a later line.
+    torch._assert_async(
+        is_image_token.sum() == num_image_tokens,
+        "The image token placement needs one row per image token.",
+    )
+    # A stable sort: image tokens first, then text tokens, each in sequence order.
+    order = torch.argsort((~is_image_token).to(torch.uint8), stable=True)
+    # Encoder row j of an image goes to image token slot first_slot + j.
+    shift_and_rows = torch.stack((first_slots - (rows.cumsum(0) - rows), rows))
+    if flat_ids.is_cuda:
+        shift_and_rows = shift_and_rows.pin_memory()
+    shift, image_rows = shift_and_rows.to(flat_ids.device, non_blocking=True)
+    slot_per_row = torch.arange(
+        num_image_tokens, device=flat_ids.device
+    ) + torch.repeat_interleave(shift, image_rows, output_size=num_image_tokens)
+    return {
+        "modality_token_indices": {
+            "text": order[num_image_tokens:],
+            modality: order[:num_image_tokens][slot_per_row],
+        }
+    }

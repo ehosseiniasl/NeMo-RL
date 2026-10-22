@@ -14,9 +14,12 @@
 
 # ruff: noqa: E402
 
+import logging
 from copy import deepcopy
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -24,21 +27,37 @@ from PIL import Image
 
 pytest.importorskip("megatron.energon")
 
+from megatron.energon.errors import FatalSampleError
+
 from nemo_rl.data.energon.config import EnergonLoaderConfig, EnergonTaskEncoderConfig
-from nemo_rl.data.energon.mimo_image_split import EncoderShard
+from nemo_rl.data.energon.mimo_image_split import (
+    FAILED_IMAGE_DOCUMENTS_KEY,
+    SLOWEST_ENCODER_RANK_COST_KEY,
+    EncoderShard,
+    image_encoder_cost,
+)
 from nemo_rl.data.energon.multimodal.packing import pack_selected_samples
 from nemo_rl.data.energon.multimodal.task_encoders.generic_sft import (
     HFMultimodalSFTProcessorAdapter,
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_multimodal import (
     Nemotron4MultiModalTaskEncoder,
+    NemotronOmniEncodedSFTSample,
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
     NemotronVisualPlan,
 )
-from nemo_rl.data.energon.multimodal.types import EncodedSFTSample, MediaRef
+from nemo_rl.data.energon.multimodal.types import (
+    CanonicalSFTSample,
+    EncodedSFTSample,
+    MediaRef,
+)
 from nemo_rl.data.energon.sft_dataloader import _task_encoder, _v2_topology
-from nemo_rl.data.multimodal_utils import MIMO_MEDIA_OUTPUT_COUNTS_KEY, PackedTensor
+from nemo_rl.data.multimodal_utils import (
+    IMAGE_TOKEN_PLACEMENT_KEY,
+    MIMO_MEDIA_OUTPUT_COUNTS_KEY,
+    PackedTensor,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 pytestmark = pytest.mark.mcore
@@ -426,3 +445,197 @@ def test_encoder_shards_split_a_real_pack_and_keep_the_text() -> None:
     ):
         joined = torch.cat([part[key].as_tensor() for part in parts], dim=dim)
         assert torch.equal(joined, full[key].as_tensor()), key
+
+
+# ── own images: each encoder rank decodes only the images it encodes ────────
+
+
+def _png(width: int, height: int, color: tuple[int, int, int]) -> bytes:
+    data = BytesIO()
+    Image.new("RGB", (width, height), color).save(data, format="PNG")
+    return data.getvalue()
+
+
+def _video(frames: int) -> MediaRef:
+    """A decoded 4 x 4 video at 2 frames per second; frames differ."""
+    pixels = torch.arange(frames * 48, dtype=torch.uint8).reshape(frames, 3, 4, 4)
+    return MediaRef("video", pixels * 5, (("video_fps", 2.0),))
+
+
+def _video_plan(frames: int, media_index: int = 0) -> NemotronVisualPlan:
+    return NemotronVisualPlan(
+        message_index=0,
+        media_index=media_index,
+        modality="video",
+        patch_sizes=((2, 2),) * frames,
+        embedding_widths=(1,) * frames,
+        frame_timestamps=tuple(frame / 2 for frame in range(frames)),
+    )
+
+
+def _image_plan(width: int, height: int, media_index: int) -> NemotronVisualPlan:
+    return NemotronVisualPlan(
+        message_index=0,
+        media_index=media_index,
+        modality="image",
+        patch_sizes=((width, height),),
+        embedding_widths=(width,),
+    )
+
+
+def _own_image_document(
+    key: str, media: list[MediaRef], plans: list[NemotronVisualPlan]
+) -> NemotronOmniEncodedSFTSample:
+    """A document before postencode: one compact placeholder per image."""
+    widths = [width for plan in plans for width in plan.embedding_widths]
+    tokens = torch.tensor([5, *[7] * len(widths), 6])
+    return NemotronOmniEncodedSFTSample(
+        __key__=key,
+        __restore_key__=(key,),
+        message_log=[
+            {
+                "role": "assistant",
+                "token_ids": tokens,
+                "token_loss_mask": torch.ones(len(tokens)),
+                "visual_placeholder_positions": list(range(1, len(widths) + 1)),
+            }
+        ],
+        length=len(tokens),
+        packing_cost=2 + sum(widths),
+        loss_multiplier=1.0,
+        group_key=("visual",),
+        sample_key=key,
+        pending_sample=CanonicalSFTSample(
+            __key__=key, __restore_key__=(key,), messages=[], media=media, tools=None
+        ),
+        visual_plans=tuple(plans),
+        audio_plans=(),
+    )
+
+
+def _pixels_per_image(batch: BatchedDataDict) -> list[torch.Tensor]:
+    """The micro-batch's patchified pixels: one tensor per image or video frame."""
+    value = batch.get("pixel_values")
+    pixels = None if value is None else value.as_tensor()
+    if pixels is None:
+        return []
+    patches = [int(h * w) // 4 for h, w in batch["imgs_sizes"].as_tensor()]
+    return list(pixels.split(patches, dim=1))
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_own_image_decode_joins_back_to_the_full_decode(count: int) -> None:
+    """The own images of all encoder ranks join back to the full decode.
+
+    Image costs 166, 169 x 4 (video frames), 181: largest first beats the
+    contiguous cut, so the encoder ranks hold images that are not contiguous.
+    The image_token_placement puts the encoder rows back in media order.
+    """
+    documents = [
+        _own_image_document(
+            "a",
+            [MediaRef("image", _png(2, 2, (200, 10, 30))), _video(4)],
+            [_image_plan(1, 1, 0), _video_plan(4, 1)],
+        ),
+        _own_image_document(
+            "b", [MediaRef("image", _png(8, 8, (0, 90, 250)))], [_image_plan(4, 4, 0)]
+        ),
+    ]
+    microbatch = pack_selected_samples(
+        documents, pack_capacity=64, sequence_length_pad_multiple=4
+    )
+    unsplit = _split_encoder(None)
+    full = unsplit.batch(
+        [
+            pack_selected_samples(
+                [
+                    unsplit._multimodal_adapter.postencode(document)
+                    for document in documents
+                ],
+                pack_capacity=64,
+                sequence_length_pad_multiple=4,
+            )
+        ]
+    )
+    parts = [
+        encoder.encode_batch(encoder.batch([deepcopy(microbatch)]))
+        for encoder in (
+            _split_encoder(EncoderShard(index, count, decode_only_own_images=True))
+            for index in range(count)
+        )
+    ]
+    placement = parts[0][IMAGE_TOKEN_PLACEMENT_KEY].as_tensor()
+    assert placement[:, 0].tolist() != sorted(placement[:, 0].tolist())
+    rank_costs = []
+    for part in parts:
+        for key in ("input_ids", "token_mask"):
+            assert torch.equal(part[key], full[key]), key
+        assert part["source_ids"] == full["source_ids"]
+        assert part[FAILED_IMAGE_DOCUMENTS_KEY] == [[]]
+        assert torch.equal(part[IMAGE_TOKEN_PLACEMENT_KEY].as_tensor(), placement)
+        images = _pixels_per_image(part)
+        assert int(part["num_frames"].as_tensor().sum()) == len(images)
+        rank_costs.append(sum(image_encoder_cost(image.shape[1]) for image in images))
+    assert parts[0][SLOWEST_ENCODER_RANK_COST_KEY].tolist() == [max(rank_costs)]
+    # The LLM gets the images in encoder rank order; the first image token slots
+    # sort them back into media order.
+    images_in_rank_order = [
+        image for part in parts for image in _pixels_per_image(part)
+    ]
+    media_order = [images_in_rank_order[i] for i in placement[:, 0].argsort().tolist()]
+    assert len(media_order) == len(_pixels_per_image(full)) == 6
+    for got, want in zip(media_order, _pixels_per_image(full), strict=True):
+        assert torch.equal(got, want)
+    counts = [part[MIMO_MEDIA_OUTPUT_COUNTS_KEY].as_tensor() for part in parts]
+    assert torch.cat(counts).tolist() == placement[:, 1].tolist()
+    assert placement[:, 1].sum() == (full["input_ids"] == _IMAGE_TOKEN).sum()
+
+
+def test_an_own_image_decode_error_stops_the_loader() -> None:
+    microbatch = pack_selected_samples(
+        [_own_image_document("v", [_video(4)], [_video_plan(4)])],
+        pack_capacity=64,
+        sequence_length_pad_multiple=4,
+    )
+    encoder = _split_encoder(EncoderShard(0, 2, decode_only_own_images=True))
+    adapter = encoder._multimodal_adapter
+    # A recoverable error would make Energon skip the batch on this encoder rank only.
+    with (
+        patch.object(adapter, "postencode", side_effect=ValueError("bad media")),
+        pytest.raises(FatalSampleError, match="bad media"),
+    ):
+        encoder.batch([microbatch])
+
+
+def _only_segment(value: PackedTensor) -> torch.Tensor:
+    """The one segment of a decoded media item (frames first)."""
+    (tensor,) = value.tensors
+    assert tensor is not None
+    return tensor
+
+
+def test_a_failed_own_decode_gives_black_frames_and_one_warning(caplog) -> None:
+    class Unreadable:
+        def get(self, sample: object) -> None:
+            raise OSError("unreadable")
+
+    adapter = _split_encoder(None)._multimodal_adapter
+    plan, bad = _image_plan(4, 2, 0), MediaRef("image", Unreadable())
+    sample = SimpleNamespace(__key__="bad")
+    # The adapter does not read media without owned frames.
+    assert adapter._process_owned_frames(bad, plan, sample, []) == ({}, True)
+    with caplog.at_level(logging.WARNING):
+        black, decoded = adapter._process_owned_frames(bad, plan, sample, [0])
+    assert not decoded
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    image = MediaRef("image", Image.new("RGB", (8, 4)))
+    expected, _ = adapter._process_media(image, plan, sample)
+    for key, value in expected.items():
+        assert torch.equal(_only_segment(black[key]), _only_segment(value)), key
+    video, _ = adapter._process_owned_frames(
+        MediaRef("video", b"not a video"), _video_plan(4), sample, [1, 2]
+    )
+    black_frame = _only_segment(black["pixel_values"])[:, :, :4, :4]
+    assert torch.equal(
+        _only_segment(video["pixel_values"]), black_frame.expand(2, -1, -1, -1)
+    )

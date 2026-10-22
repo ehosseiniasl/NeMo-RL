@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -121,7 +123,10 @@ def test_v2_fingerprint_identifies_each_logical_shard() -> None:
     )
 
 
-def test_v2_loader_applies_cache_pool_and_gc_controls() -> None:
+@pytest.mark.parametrize("own_images", [False, True])
+def test_v2_loader_applies_cache_pool_and_gc_controls(own_images: bool) -> None:
+    from megatron.energon import NoCachePool
+
     adapter = MagicMock(fingerprint="processor")
     task_encoder = MagicMock()
     task_encoder.cookers = [MagicMock(need_cache=True)]
@@ -183,13 +188,22 @@ def test_v2_loader_applies_cache_pool_and_gc_controls() -> None:
             logical_world_size=1,
             placement_fingerprint="placement",
             only_unmask_final=False,
+            mimo_encoder_shard=EncoderShard(0, 2, decode_only_own_images=True)
+            if own_images
+            else None,
         )
 
-    cache_pool_type.assert_called_once_with(
-        method="raw", num_workers=3, max_cache_size_gbytes=8.0
-    )
+    used_pool = get_savable_loader.call_args.kwargs["cache_pool"]
+    if own_images:
+        # NoCachePool reads an image only when its owner decodes it.
+        cache_pool_type.assert_not_called()
+        assert isinstance(used_pool, NoCachePool)
+    else:
+        cache_pool_type.assert_called_once_with(
+            method="raw", num_workers=3, max_cache_size_gbytes=8.0
+        )
+        assert used_pool is cache_pool
     assert get_train_dataset.call_args.kwargs["packing_buffer_size"] == 5000
-    assert get_savable_loader.call_args.kwargs["cache_pool"] is cache_pool
     assert get_savable_loader.call_args.kwargs["gc_collect_every_n_steps"] == 1234
 
 
@@ -293,6 +307,7 @@ def test_sft_v2_worker_publishes_sequence_alignment() -> None:
     worker._sft_logical_rank = 0
     worker._sft_logical_world_size = 2
     worker._sft_mimo_role = None
+    worker._sft_encoder_shard = None
     worker._sft_single_owner = False
     worker._sft_encoder_dp_client = None
     worker._sft_next_batch_index = 0
@@ -374,6 +389,7 @@ def test_sft_v2_non_owner_loader_lifecycle_is_a_noop(mimo: bool) -> None:
     worker._sft_mimo_role = None
     worker._sft_single_owner = False
     worker.mimo_runtime = object() if mimo else None
+    worker._create_balance_group = MagicMock(return_value=None)
     worker._sft_active_validation_envelope = None
     worker._is_replica_leader = MagicMock(return_value=False)
     worker._mimo_loader_role = MagicMock(return_value=None)
@@ -431,6 +447,7 @@ def test_mimo_dp4_dp2_loader_owners_and_lanes(rank: int, single_owner: bool) -> 
     worker.mimo_parallelism_config.get_parallelism.return_value.data_parallel_size = 2
     worker._is_replica_leader = MagicMock(return_value=encoder or rank % 2 == 0)
     worker._configure_sft_dataloader = MagicMock()
+    worker._create_balance_group = MagicMock(return_value=None)
 
     def module(dp: int, offset: int, cp: int) -> dict[str, int]:
         return {
@@ -460,7 +477,15 @@ def test_mimo_dp4_dp2_loader_owners_and_lanes(rank: int, single_owner: bool) -> 
     ):
         result = worker.setup_sft_dataloader(
             single_owner=single_owner,
-            data_config={},
+            data_config={
+                "energon": {
+                    "model_family": "nemotron",
+                    "task_encoder": {
+                        "name": "nemotron4_multimodal",
+                        "options": {"temporal_patch_size": 1},
+                    },
+                }
+            },
             batch_size=2,
             max_sequence_length=2048,
             placement_fingerprint="test",
@@ -473,7 +498,9 @@ def test_mimo_dp4_dp2_loader_owners_and_lanes(rank: int, single_owner: bool) -> 
         assert args["logical_rank"] == (rank // 2 if encoder else (rank - 4) // 2)
         assert args["logical_world_size"] == 2
         assert args["encoder_shard"] == (
-            EncoderShard(index=rank % 2, count=2) if encoder else None
+            EncoderShard(index=rank % 2, count=2, decode_only_own_images=single_owner)
+            if encoder
+            else None
         )
         from nemo_rl.data_plane.adapters.local import LocalDataPlaneClient
 
@@ -486,6 +513,32 @@ def test_mimo_dp4_dp2_loader_owners_and_lanes(rank: int, single_owner: bool) -> 
     else:
         assert result is None
         worker._configure_sft_dataloader.assert_not_called()
+
+
+def test_own_image_decode_rejects_video_tubelets() -> None:
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    worker = object.__new__(SFTMegatronPolicyWorker.__ray_metadata__.modified_class)
+    worker.mimo_runtime = MagicMock(active_module_name="images")
+    # 2 encoder dp ranks and 1 LLM replica: 2 encoder ranks per LLM replica.
+    worker.mimo_runtime.local_pg_collection.dp.size.return_value = 2
+    worker.mimo_runtime.local_pg_collection.dp.rank.return_value = 0
+    grid = worker.mimo_runtime.megatron_mimo_infra.module_to_grid_map["language"]
+    grid.shape, grid.dim_names = [1], ["dp"]
+    worker._is_replica_leader = MagicMock(return_value=True)
+    worker._create_balance_group = MagicMock(return_value=None)
+    options = {"temporal_patch_size": 2}
+    task_encoder = {"name": "nemotron4_multimodal", "options": options}
+    energon = {"model_family": "nemotron", "task_encoder": task_encoder}
+    with pytest.raises(NotImplementedError, match="temporal_patch_size: 1"):
+        worker.setup_sft_dataloader(
+            single_owner=True,
+            data_config={"energon": energon},
+            batch_size=1,
+            max_sequence_length=8,
+            placement_fingerprint="test",
+            only_unmask_final=False,
+        )
 
 
 @pytest.mark.parametrize("release", ["commit_sft_batch", "abort_sft_batch"])
@@ -592,3 +645,79 @@ def test_single_owner_keeps_pixels_local_and_releases_both_views(release, role) 
     )
     assert worker._sft_active_envelope is None
     assert not worker._sft_encoder_dp_client._partitions
+
+
+def _own_image_worker(batches: Iterator[BatchedDataDict]) -> Any:
+    """An own-image encoder rank (1 of 2) whose loader reads ``batches``."""
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+    from nemo_rl.data_plane.adapters.local import LocalDataPlaneClient
+    from nemo_rl.data_plane.interfaces import LocalDataPlaneConfig
+
+    worker = object.__new__(SFTMegatronPolicyWorker.__ray_metadata__.modified_class)
+    worker._sft_loader = MagicMock()
+    worker._sft_loader_iterator = batches
+    worker._sft_active_envelope = None
+    worker._sft_next_batch_index = 0
+    worker._sft_logical_rank, worker._sft_logical_world_size = 0, 2
+    worker._sft_mimo_role, worker._sft_single_owner = "encoder", True
+    worker._sft_encoder_shard = EncoderShard(1, 2, decode_only_own_images=True)
+    worker._sft_encoder_dp_client = LocalDataPlaneClient(LocalDataPlaneConfig())
+    worker._sft_balance_group = MagicMock()
+    worker.mimo_runtime = MagicMock()
+    worker._ld_mark = MagicMock()
+    worker.tokenizer = MagicMock(pad_token_id=0)
+    return worker
+
+
+def _prepared(*lengths: int) -> BatchedDataDict:
+    return BatchedDataDict(
+        {
+            "input_ids": torch.ones(len(lengths), max(lengths), dtype=torch.long),
+            "input_lengths": torch.tensor(lengths),
+            "token_mask": torch.ones(len(lengths), max(lengths)),
+            "sample_mask": torch.ones(len(lengths)),
+        }
+    )
+
+
+def test_own_image_train_load_balances_its_microbatches() -> None:
+    worker = _own_image_worker(iter([_prepared(3, 2)]))
+    with patch(
+        "nemo_rl.data.energon.sft_worker.balance_microbatches_across_replicas",
+        side_effect=lambda batch, **_: batch.select_indices([1, 0]),
+    ) as balance:
+        envelope = worker.load_next_sft_batch(
+            only_unmask_final=False, make_sequence_length_divisible_by=1
+        )
+    assert balance.call_args.kwargs == {
+        "control_group": worker._sft_balance_group,
+        "data_group": worker.mimo_runtime.local_pg_collection.dp_cp,
+        "num_encoder_ranks": 2,
+        "pad_token_id": 0,
+        "load_error": None,
+    }
+    assert envelope.sequence_lengths == (2, 3)
+
+
+def test_own_image_read_error_joins_the_balance_then_raises() -> None:
+    def failing_read() -> Iterator[BatchedDataDict]:
+        raise OSError("unreadable shard")
+        yield
+
+    def balance(batch: BatchedDataDict | None, **kwargs: Any) -> BatchedDataDict:
+        assert batch is None
+        # The balance raises the load error after its gather.
+        raise kwargs["load_error"]
+
+    worker = _own_image_worker(failing_read())
+    with (
+        patch(
+            "nemo_rl.data.energon.sft_worker.balance_microbatches_across_replicas",
+            side_effect=balance,
+        ) as joined,
+        pytest.raises(OSError, match="unreadable shard"),
+    ):
+        worker.load_next_sft_batch(
+            only_unmask_final=False, make_sequence_length_divisible_by=1
+        )
+    joined.assert_called_once()

@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import torch
 
-from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.multimodal_utils import IMAGE_TOKEN_PLACEMENT_KEY, PackedTensor
 from nemo_rl.data_plane.codec import pad_field
 from nemo_rl.data_plane.schema import (
     OPD_FULL_HIDDEN_STATES_FIELD,
@@ -879,6 +879,14 @@ def test_get_multimodal_dict_excludes_packed_sequence_boundaries():
     )
 
     assert set(batch.get_multimodal_dict(as_tensors=True)) == {"pixel_values"}
+
+
+def test_image_token_placement_stays_host_metadata():
+    placement = PackedTensor([torch.tensor([[2, 1], [0, 2]])], dim_to_pack=0)
+    batch = BatchedDataDict({IMAGE_TOKEN_PLACEMENT_KEY: placement})
+    assert batch.get_multimodal_dict(as_tensors=True) == {}
+    moved = batch.to("cuda" if torch.cuda.is_available() else "meta")
+    assert moved[IMAGE_TOKEN_PLACEMENT_KEY].tensors[0].device.type == "cpu"
 
 
 def test_get_multimodal_dict_casts_only_pixels_without_materializing_dedup():

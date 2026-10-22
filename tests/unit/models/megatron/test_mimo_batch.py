@@ -16,7 +16,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from nemo_rl.data.multimodal_utils import MIMO_MEDIA_OUTPUT_COUNTS_KEY, PackedTensor
+from nemo_rl.data.energon.mimo_image_split import (
+    assign_images_to_encoder_ranks,
+    image_token_placement,
+)
+from nemo_rl.data.multimodal_utils import (
+    IMAGE_TOKEN_PLACEMENT_KEY,
+    MIMO_MEDIA_OUTPUT_COUNTS_KEY,
+    PackedTensor,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.megatron.train import _mimo_encoder_batch, _mimo_language_batch
 
@@ -48,6 +56,78 @@ def test_mimo_language_batch_preserves_packed_positions_and_boundaries():
     assert "packing_kwargs" not in batch
     assert batch["labels"].tolist() == [[-100, 3, -100, -100, 6, -100]]
     assert batch["loss_mask"].tolist() == [[0, 1, 0, 0, 1, 0]]
+
+
+def _language_microbatch(
+    input_ids: torch.Tensor, placement: torch.Tensor | None
+) -> SimpleNamespace:
+    data = {"token_mask": torch.ones_like(input_ids), "sample_mask": torch.ones(1)}
+    if placement is not None:
+        data[IMAGE_TOKEN_PLACEMENT_KEY] = PackedTensor([placement], dim_to_pack=0)
+    return SimpleNamespace(
+        input_ids=input_ids,
+        position_ids=None,
+        packed_seq_params=None,
+        data_dict=BatchedDataDict(data),
+    )
+
+
+@pytest.mark.parametrize(
+    ("ranks", "image_costs"),
+    [(1, [30, 10, 40, 20]), (2, [30, 10, 40, 20]), (3, [10, 40, 30, 20])],
+)
+def test_image_token_placement_puts_every_encoder_row_at_its_image_token(
+    ranks, image_costs
+):
+    from megatron.core.models.mimo.model.base import MimoModel
+
+    # Images of 3, 1, 4 and 2 rows between text tokens; image token 9.
+    rows = [3, 1, 4, 2]
+    input_ids = torch.tensor([[1, *[9] * 3, 2, 9, *[9] * 4, 3, 4, *[9] * 2, 5]])
+    images_per_rank = assign_images_to_encoder_ranks(image_costs, ranks)
+    rank_order = [image for images in images_per_rank for image in images]
+    assert (rank_order == sorted(rank_order)) == (ranks == 1)
+    model = SimpleNamespace(special_token_ids={"images": 9})
+    placement = image_token_placement(rows, images_per_rank)
+    indices = _mimo_language_batch(_language_microbatch(input_ids, placement), model)[
+        "modality_token_indices"
+    ]
+
+    # The encoder ranks send their images' rows in rank order.
+    starts = [sum(rows[:image]) for image in range(len(rows))]
+    slots = [starts[i] + row for i in rank_order for row in range(rows[i])]
+    image_tokens = (input_ids.reshape(-1) == 9).nonzero().squeeze(1)
+    assert indices["images"].tolist() == image_tokens[slots].tolist()
+    embeddings = {"images": torch.empty(sum(rows), 1)}
+    MimoModel._validate_precomputed_token_indices(
+        embeddings, indices, input_ids.numel()
+    )
+    if ranks == 1:
+        # One encoder rank sends its images in media order: Core's own mapping.
+        core = MimoModel._token_indices_from_special_ids(model, input_ids, embeddings)
+        assert indices.keys() == core.keys()
+        for key, value in core.items():
+            assert torch.equal(indices[key], value), key
+
+
+def test_image_token_placement_without_images_or_with_a_wrong_row_count():
+    model = SimpleNamespace(special_token_ids={"images": 9})
+    text = torch.tensor([[1, 2, 3]])
+    assert "modality_token_indices" not in _mimo_language_batch(
+        _language_microbatch(text, None), model
+    )
+    empty = image_token_placement([], [[], []])
+    indices = _mimo_language_batch(_language_microbatch(text, empty), model)[
+        "modality_token_indices"
+    ]
+    assert indices["text"].tolist() == [0, 1, 2]
+    assert indices["images"].tolist() == []
+    # On the host the check fails at once; on the GPU it fails at a later sync.
+    with pytest.raises(RuntimeError, match="one row per image token"):
+        _mimo_language_batch(
+            _language_microbatch(torch.tensor([[1, 9, 9]]), torch.tensor([[0, 1]])),
+            model,
+        )
 
 
 def test_mimo_language_batch_packs_masks_left_on_their_rows():

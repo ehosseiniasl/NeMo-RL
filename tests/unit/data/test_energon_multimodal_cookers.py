@@ -17,9 +17,10 @@
 from dataclasses import FrozenInstanceError
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFile
 
 pytest.importorskip("megatron.energon")
 pytest.importorskip("megatron.core")
@@ -181,3 +182,54 @@ def test_generic_cooker_resolves_lazy_image_without_replacing_reference():
     )
     assert cooked.media[0].value is value
     assert dict(cooked.media[0].metadata) == {"width": 32, "height": 16}
+
+
+def test_nm4_media_stay_bytes_without_a_cache_until_their_owner_decodes(tmp_path):
+    from megatron.energon import NoCachePool
+
+    from nemo_rl.data.energon.multimodal.cookers import nemotron4
+
+    data = BytesIO()
+    Image.new("RGB", (6, 4)).save(data, format="PNG")
+    png = data.getvalue()
+    value, metadata = nemotron4._primary_media(
+        {"__key__": "s", "png": png},
+        "png",
+        modality="image",
+        metadata=(),
+        cache=NoCachePool(),
+        primary=None,
+    )
+    assert value.get() is png
+    assert dict(metadata)["width"] == 6
+    local = tmp_path / "local.png"
+    local.write_bytes(png)
+    value, metadata, _ = nemotron4._aux_media(
+        {"__key__": "s"},
+        str(local),
+        modality="image",
+        cache=NoCachePool(),
+        media_source=None,
+        media_sources={},
+        strip_matched_prefix=False,
+        basename_missing_absolute=False,
+        allow_local=True,
+        derive_missing_metadata=True,
+        missing_aux_source_is_error=False,
+    )
+    assert value.get() == png
+    assert dict(metadata)["height"] == 4
+
+
+def test_nm4_image_metadata_reads_only_the_header():
+    from nemo_rl.data.energon.multimodal.cookers import nemotron4
+
+    data = BytesIO()
+    Image.new("RGB", (6, 4)).save(data, format="PNG")
+    loaded = Image.open(BytesIO(data.getvalue()))
+    loaded.load()
+    with patch.object(
+        ImageFile.ImageFile, "load", side_effect=AssertionError("decoded")
+    ):
+        header = nemotron4._derived_media_metadata("image", data.getvalue())
+    assert header == nemotron4._derived_media_metadata("image", loaded)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import threading
 import time
@@ -28,9 +29,12 @@ from megatron.core import parallel_state
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 
 from nemo_rl.algorithms.sft import prepare_sft_batch
-from nemo_rl.data.energon.config import EnergonLoaderConfig
+from nemo_rl.data.energon.config import EnergonLoaderConfig, EnergonTaskEncoderOptions
 from nemo_rl.data.energon.mimo_batch import MIMORole, mimo_data_plane_batch
 from nemo_rl.data.energon.mimo_image_split import EncoderShard, encoder_shard_for_rank
+from nemo_rl.data.energon.mimo_microbatch_balance import (
+    balance_microbatches_across_replicas,
+)
 from nemo_rl.data.energon.sft_dataloader import (
     EnergonSFTDataLoader,
     build_energon_sft_loader,
@@ -85,6 +89,8 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         self._sft_encoder_shard: EncoderShard | None = None
         self._sft_single_owner: bool | None = None
         self._sft_encoder_dp_client: DataPlaneClient | None = None
+        # Own-image decode only: the control group of the micro-batch balance.
+        self._sft_balance_group: torch.distributed.ProcessGroup | None = None
         self._ld_on = os.environ.get("NRL_LOADDIAG") == "1"
         self._ld_phase: Optional[str] = None
         self._ld_t0 = time.monotonic()
@@ -124,6 +130,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
             logical_world_size = parallel_state.get_data_parallel_world_size()
             mimo_role = None
         else:
+            self._sft_balance_group = self._create_balance_group(single_owner)
             mimo_role = self._mimo_loader_role()
             if mimo_role is None:
                 if restored_state is not None:
@@ -145,6 +152,28 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
                     dp_size=dp_group.size(),
                     language_dp_size=logical_world_size,
                 )
+                # With a single owner, each encoder rank instead decodes only its own
+                # images (Nemotron4 only; a video tubelet must stay on one rank).
+                if single_owner and encoder_shard.count > 1:
+                    task_encoder = EnergonLoaderConfig.model_validate(
+                        data_config["energon"]
+                    ).task_encoder
+                    if task_encoder.name == "nemotron4_multimodal":
+                        if (
+                            EnergonTaskEncoderOptions.model_validate(
+                                task_encoder.options
+                            ).temporal_patch_size
+                            != 1
+                        ):
+                            raise NotImplementedError(
+                                "Own-image decode with temporal_patch_size > 1 "
+                                "(video tubelets) is not yet supported. Set the task "
+                                "encoder option temporal_patch_size: 1, or use one "
+                                "encoder rank per LLM replica."
+                            )
+                        encoder_shard = replace(
+                            encoder_shard, decode_only_own_images=True
+                        )
                 self._check_encoder_placement(
                     lane=logical_rank, shard=encoder_shard, single_owner=single_owner
                 )
@@ -257,6 +286,42 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         self._sft_logical_world_size = logical_world_size
         self._sft_mimo_role = mimo_role
         self._sft_encoder_shard = encoder_shard
+
+    def _create_balance_group(
+        self, single_owner: bool
+    ) -> Optional[torch.distributed.ProcessGroup]:
+        """Return the gloo group for the control data of the micro-batch balance.
+
+        Every rank creates the groups, so that torch's group count stays the same
+        on all ranks. A rank that is not an encoder rank gets ``None``.
+        """
+        if not single_owner:
+            return None
+        grids = self.mimo_runtime.megatron_mimo_infra.module_to_grid_map
+        language_grid = grids[MIMO_LANGUAGE_MODULE_KEY]
+        (encoder_grid,) = [
+            grid for name, grid in grids.items() if name != MIMO_LANGUAGE_MODULE_KEY
+        ]
+        replicas = language_grid.shape[language_grid.dim_names.index("dp")]
+        encoder_dp = encoder_grid.shape[encoder_grid.dim_names.index("dp")]
+        if encoder_dp // replicas < 2:
+            return None
+        # Energon's watchdog stops a read after 60 s: 5 min is enough for a slow
+        # rank, and short when a rank died or failed outside the gather.
+        group, _ = torch.distributed.new_subgroups_by_enumeration(
+            encoder_grid.get_rank_enum(["dp", "cp"]),
+            timeout=datetime.timedelta(minutes=5),
+            backend="gloo",
+        )
+        if not isinstance(group, torch.distributed.ProcessGroup):
+            return None
+        # The balance sends bytes between some ranks of this NCCL group. A batched
+        # send/recv can do that only after the first collective of the group.
+        torch.distributed.all_reduce(
+            torch.zeros(1, device=torch.cuda.current_device()),
+            group=self.mimo_runtime.local_pg_collection.dp_cp,
+        )
+        return group
 
     def _mimo_loader_role(self) -> MIMORole | None:
         """Return this rank's loader role, or ``None`` for TP/CP/PP replicas."""
@@ -506,24 +571,45 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         self._ld_phase = None
         self._ld_t0 = started
         self._ld_mark("iter")
-
-        with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.read_batch"):
-            # restart when one epoch is exhausted
-            try:
-                batch = next(iterator)
-            except StopIteration:
-                if validation:
-                    return None
-                self._sft_loader_iterator = iter(loader)
-                batch = next(self._sft_loader_iterator)
-        self._ld_mark("prepare")
-        with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.prepare_batch"):
-            prepared = prepare_sft_batch(
-                batch,
-                tokenizer=self.tokenizer,
-                only_unmask_final=only_unmask_final,
-                make_sequence_length_divisible_by=make_sequence_length_divisible_by,
+        shard = self._sft_encoder_shard
+        # Own-image train loads balance the micro-batches across LLM replicas.
+        balance = not validation and shard is not None and shard.decode_only_own_images
+        prepared, load_error = None, None
+        try:
+            with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.read_batch"):
+                # restart when one epoch is exhausted
+                try:
+                    batch = next(iterator)
+                except StopIteration:
+                    if validation:
+                        return None
+                    self._sft_loader_iterator = iter(loader)
+                    batch = next(self._sft_loader_iterator)
+            self._ld_mark("prepare")
+            with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.prepare_batch"):
+                prepared = prepare_sft_batch(
+                    batch,
+                    tokenizer=self.tokenizer,
+                    only_unmask_final=only_unmask_final,
+                    make_sequence_length_divisible_by=make_sequence_length_divisible_by,
+                )
+        except Exception as error:
+            if not balance:
+                raise
+            # The balance raises it after its gather, so no rank waits until timeout.
+            load_error = error
+        if balance:
+            assert shard is not None and self._sft_balance_group is not None
+            self._ld_mark("balance_microbatches")
+            prepared = balance_microbatches_across_replicas(
+                prepared,
+                control_group=self._sft_balance_group,
+                data_group=self.mimo_runtime.local_pg_collection.dp_cp,
+                num_encoder_ranks=shard.count,
+                pad_token_id=self.tokenizer.pad_token_id,
+                load_error=load_error,
             )
+        assert prepared is not None
         self._ld_mark("post-prepare")
         batch_size = prepared.size
         source_ids = self._source_ids(prepared, batch_size=batch_size)
@@ -623,7 +709,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         valid_tokens = int(
             (sample_mask.unsqueeze(-1) * prepared["token_mask"][:, 1:]).sum().item()
         )
-        batch_extra_info = {}
+        batch_extra_info: dict[str, Any] = {}
         if "cu_seqlens" in prepared:
             batch_extra_info[MICRO_BATCH_INDICES] = [
                 [[index, index + 1] for index in range(batch_size)]

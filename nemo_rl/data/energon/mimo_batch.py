@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.multimodal_utils import IMAGE_TOKEN_PLACEMENT_KEY, PackedTensor
 
 MIMORole = Literal["language", "encoder"]
 
@@ -39,7 +39,7 @@ def mimo_data_plane_batch(
             key: value
             for key, value in prepared.items()
             if not isinstance(value, PackedTensor)
-            or key in {"cu_seqlens", "cu_seqlens_padded"}
+            or key in {"cu_seqlens", "cu_seqlens_padded", IMAGE_TOKEN_PLACEMENT_KEY}
         }
     raise ValueError(f"Unsupported MIMO role {role!r}.")
 

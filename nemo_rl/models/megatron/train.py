@@ -59,7 +59,7 @@ from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.loss.utils import _pack_input_ids
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.data.megatron_sft_packed import is_direct_packed_row
-from nemo_rl.data.multimodal_utils import MIMO_MEDIA_OUTPUT_COUNTS_KEY, PackedTensor
+from nemo_rl.data.multimodal_utils import MIMO_MEDIA_OUTPUT_COUNTS_KEY, PackedTensor, mimo_modality_token_indices
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
     allgather_cp_sharded_tensor,
@@ -674,6 +674,7 @@ def _mimo_language_batch(
         "attention_mask": None,
         "modality_inputs": {},
         **_mimo_packing_kwargs(microbatch.packed_seq_params),
+        **mimo_modality_token_indices(input_ids, data, mimo_model.special_token_ids),
     }
 
 

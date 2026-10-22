@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -30,7 +31,12 @@ from megatron.energon import Cooker, CrudeSample, FileStore, edataclass, statele
 from megatron.energon.errors import FatalSampleError
 
 from nemo_rl.data.energon.mimo_image_split import (
+    FAILED_IMAGE_DOCUMENTS_KEY,
+    SLOWEST_ENCODER_RANK_COST_KEY,
     EncoderShard,
+    assign_images_to_encoder_ranks,
+    image_encoder_cost,
+    image_token_placement,
     select_encoder_shard_media,
 )
 from nemo_rl.data.energon.multimodal.model_families import supports_model_families
@@ -67,7 +73,7 @@ from nemo_rl.data.energon.multimodal.types import (
     MediaRef,
     PackedSFTSample,
 )
-from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.multimodal_utils import IMAGE_TOKEN_PLACEMENT_KEY, PackedTensor
 from nemo_rl.data.packing import SequencePacker
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -814,8 +820,16 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             ),
         }
 
-    def postencode(self, sample: EncodedSFTSample) -> EncodedSFTSample:
-        """Load the selected Omni media and apply the plans from pre-encoding."""
+    def postencode(
+        self,
+        sample: EncodedSFTSample,
+        owned_frames: list[list[int]] | None = None,
+    ) -> EncodedSFTSample:
+        """Load the selected Omni media and apply the plans from pre-encoding.
+
+        ``owned_frames``: per visual plan, the frames that this encoder rank
+        encodes (``None``: all). A failed decode sets loss_multiplier 0.
+        """
         pending_sample = sample.pending_sample
         if pending_sample is None:
             raise ValueError(
@@ -836,9 +850,16 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         # reference's postencode_sample: load the selected media and run
         # apply_params against it. The saved plan alone decides the widths, so
         # nothing here re-renders the conversation or re-derives a width.
-        for plan in sample.visual_plans:
+        images_decoded = True
+        for plan_index, plan in enumerate(sample.visual_plans):
             ref = pending_sample.media[plan.media_index]
-            media_inputs, _ = self._process_media(ref, plan, pending_sample)
+            if owned_frames is None:
+                media_inputs, _ = self._process_media(ref, plan, pending_sample)
+            else:
+                media_inputs, decoded = self._process_owned_frames(
+                    ref, plan, pending_sample, owned_frames[plan_index]
+                )
+                images_decoded = images_decoded and decoded
             for key, value in media_inputs.items():
                 inputs_by_message[plan.message_index][key].append(value)
             visual_occurrences.append((plan.message_index, plan.embedding_widths))
@@ -888,7 +909,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             message_log=message_log,
             length=expanded_length,
             packing_cost=sample.packing_cost,
-            loss_multiplier=sample.loss_multiplier,
+            loss_multiplier=sample.loss_multiplier if images_decoded else 0.0,
             group_key=sample.group_key,
             sample_key=sample.sample_key,
             pending_sample=None,
@@ -1018,6 +1039,12 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
             else None
         )
 
+    @property
+    def _decode_only_own_images(self) -> bool:
+        """batch() decodes only this encoder rank's images of each micro-batch."""
+        shard = self._mimo_encoder_shard
+        return shard is not None and shard.decode_only_own_images
+
     @stateless(restore_seeds=True)
     def preencode_sample(self, sample: CanonicalSFTSample) -> EncodedSFTSample:
         try:
@@ -1028,6 +1055,9 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
 
     @stateless(restore_seeds=True)
     def postencode_sample(self, sample: EncodedSFTSample) -> EncodedSFTSample:
+        if self._decode_only_own_images:
+            # batch() decodes: the image assignment needs the whole micro-batch.
+            return sample
         try:
             return self._multimodal_adapter.postencode(sample)
         except Exception as exception:
@@ -1036,7 +1066,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
 
     @stateless
     def encode_batch(self, batch: BatchedDataDict[Any]) -> BatchedDataDict[Any]:
-        if self._mimo_encoder_shard is not None:
+        if self._mimo_encoder_shard is not None and not self._decode_only_own_images:
             # Keep this encoder rank's media range of each pack. Every rank of
             # the lane decoded the same media, so sample drops stay identical.
             try:
@@ -1091,7 +1121,86 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
                 # The language role discards these shape-only pixels before publishing.
                 for value in pixel_values:
                     value.to("meta")
+        if self._decode_only_own_images:
+            try:
+                return self._decode_own_images_and_batch(samples)
+            except FatalSampleError:
+                raise
+            except Exception as error:
+                # Fatal: each encoder rank decodes other images, so a batch that
+                # Energon skips on one rank would make the encoder ranks diverge.
+                raise FatalSampleError(f"Own-image decode failed: {error!r}") from error
         return super().batch(samples)
+
+    def _decode_own_images_and_batch(
+        self, microbatches: list[EncodedSFTSample | PackedSFTSample]
+    ) -> BatchedDataDict[Any]:
+        """Decode this encoder rank's images of each micro-batch, then batch them.
+
+        The image assignment depends only on the visual plans, so the encoder
+        ranks of an LLM replica need no communication.
+        """
+        shard = self._mimo_encoder_shard
+        decoded_microbatches, placements, slowest_encoder_rank_costs = [], [], []
+        failed_image_documents = []
+        for microbatch in microbatches:
+            plans = [
+                plan
+                for document in microbatch.samples
+                for plan in document.visual_plans
+            ]
+            image_rows = [rows for plan in plans for rows in plan.embedding_widths]
+            image_costs = [
+                image_encoder_cost(width * height)
+                for plan in plans
+                for width, height in plan.patch_sizes
+            ]
+            images_per_rank = assign_images_to_encoder_ranks(image_costs, shard.count)
+            placements.append(image_token_placement(image_rows, images_per_rank))
+            slowest_encoder_rank_costs.append(
+                max(
+                    sum(image_costs[image] for image in images)
+                    for images in images_per_rank
+                )
+            )
+            owned_images = set(images_per_rank[shard.index])
+            first_image_of_plan = 0
+            decoded_documents = []
+            for document in microbatch.samples:
+                owned_frames = []
+                for plan in document.visual_plans:
+                    frames = range(len(plan.patch_sizes))
+                    owned_frames.append(
+                        [
+                            frame
+                            for frame in frames
+                            if first_image_of_plan + frame in owned_images
+                        ]
+                    )
+                    first_image_of_plan += len(frames)
+                try:
+                    decoded_documents.append(
+                        self._multimodal_adapter.postencode(document, owned_frames)
+                    )
+                except Exception as exception:
+                    record_sample_drop("postencode", document, exception)
+                    raise
+            decoded_microbatches.append(
+                dataclasses.replace(microbatch, samples=decoded_documents)
+            )
+            # postencode sets loss_multiplier 0 after a failed own-image decode.
+            failed_image_documents.append(
+                [
+                    index
+                    for index, document in enumerate(decoded_documents)
+                    if document.loss_multiplier == 0
+                ]
+            )
+        batch = super().batch(decoded_microbatches)
+        batch[IMAGE_TOKEN_PLACEMENT_KEY] = PackedTensor(placements, dim_to_pack=0)
+        batch[SLOWEST_ENCODER_RANK_COST_KEY] = torch.tensor(slowest_encoder_rank_costs)
+        batch[FAILED_IMAGE_DOCUMENTS_KEY] = failed_image_documents
+        return batch
 
     @stateless
     def cook_crude_sample(

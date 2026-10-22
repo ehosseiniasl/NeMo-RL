@@ -18,6 +18,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -27,6 +28,7 @@ from megatron.energon import (
     CachePool,
     CrudeSample,
     FileStore,
+    NoCachePool,
     SourceInfo,
     basic_sample_keys,
     cooker,
@@ -212,15 +214,21 @@ def _open_media(modality: str, value: Any) -> Any:
 
 def _derived_media_metadata(modality: str, value: Any) -> FrozenMediaMetadata:
     if modality == "image":
-        image = _open_media(modality, value)
-        return freeze_media_metadata(
-            {
-                "width": image.width,
-                "height": image.height,
-                "format": image.format,
-                "mode": image.mode,
-            }
-        )
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            value = BytesIO(bytes(value))
+        # Read only the header: only the owner of the image decodes it. Do not
+        # close an image that the caller opened.
+        with (
+            nullcontext(value) if isinstance(value, Image.Image) else Image.open(value)
+        ) as image:
+            return freeze_media_metadata(
+                {
+                    "width": image.width,
+                    "height": image.height,
+                    "format": image.format,
+                    "mode": image.mode,
+                }
+            )
     decoder = _open_media(modality, value)
     return freeze_media_metadata(_metadata_values(decoder.get_metadata()))
 
@@ -332,7 +340,12 @@ def _aux_media(
             raise ValueError(f"Cannot find media file {path!r} in configured sources.")
         if cache is None:
             raise ValueError("Local media loading requires an Energon cache pool.")
-        opened = _open_media(modality, local_path)
+        # NoCachePool (own-image decode): only the owner of the image decodes it.
+        opened = (
+            local_path.read_bytes()
+            if isinstance(cache, NoCachePool)
+            else _open_media(modality, local_path)
+        )
         metadata = metadata or _derived_media_metadata(modality, opened)
         source = SourceInfo(
             dataset_path=local_path.parent,
@@ -362,7 +375,12 @@ def _primary_media(
     cache: CachePool | None,
     primary: FileStore | None,
 ) -> tuple[Any, FrozenMediaMetadata]:
-    opened = _open_media(modality, sample[member])
+    # NoCachePool (own-image decode): only the owner of the image decodes it.
+    opened = (
+        sample[member]
+        if isinstance(cache, NoCachePool)
+        else _open_media(modality, sample[member])
+    )
     metadata = metadata or (
         () if primary is None else _media_metadata(primary, f".{member}")
     )

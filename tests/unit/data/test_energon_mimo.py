@@ -20,6 +20,7 @@ import torch
 
 from nemo_rl.data.energon.mimo_batch import mimo_data_plane_batch
 from nemo_rl.data.multimodal_utils import (
+    IMAGE_TOKEN_PLACEMENT_KEY,
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
     PackedTensor,
 )
@@ -65,7 +66,10 @@ def test_language_data_plane_batch_preserves_packed_boundaries() -> None:
     boundaries = PackedTensor([torch.tensor([0, 4], dtype=torch.int32)], dim_to_pack=0)
     prepared["cu_seqlens"] = boundaries
     prepared["cu_seqlens_padded"] = boundaries
+    placement = PackedTensor([torch.tensor([[0, 2]])], dim_to_pack=0)
+    prepared[IMAGE_TOKEN_PLACEMENT_KEY] = placement
     language = mimo_data_plane_batch(prepared, role="language")
     assert language["cu_seqlens"] is boundaries
     assert language["cu_seqlens_padded"] is boundaries
+    assert language[IMAGE_TOKEN_PLACEMENT_KEY] is placement
     assert "pixel_values" not in language

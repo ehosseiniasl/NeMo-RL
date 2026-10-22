@@ -29,6 +29,10 @@ from megatron.energon.errors import ErrorContext, FatalSampleError
 
 from nemo_rl.data.energon.mimo_image_split import (
     EncoderShard,
+    assign_images_to_encoder_ranks,
+    assign_microbatches_to_replicas,
+    image_encoder_cost,
+    image_token_placement,
     media_units,
     select_encoder_shard_media,
     split_media_units,
@@ -102,6 +106,97 @@ def test_split_gives_a_unit_larger_than_the_rest_its_own_range() -> None:
 def test_split_rejects_bad_input(costs: list[int], shards: int) -> None:
     with pytest.raises(ValueError):
         split_media_units(costs, shards)
+
+
+# ── own images: image assignment and micro-batch balance ─────────────────────
+
+
+def test_image_encoder_cost_adds_a_frame_weight_and_attention() -> None:
+    assert image_encoder_cost(0) == 165
+    # A 1036 x 1036 image: 74 * 74 patches.
+    assert image_encoder_cost(5476) == 5476 + 165 + 5476**2 // 22_400 == 6979
+
+
+def test_images_go_largest_first_unless_the_contiguous_cut_is_as_good() -> None:
+    # Largest first: [9 | 8, 1 | 7, 1] has max 9; the contiguous cut has max 10.
+    assert assign_images_to_encoder_ranks([1, 9, 1, 8, 7], 3) == [[1], [2, 3], [0, 4]]
+    assert assign_images_to_encoder_ranks([4, 4, 4, 4], 2) == [[0, 1], [2, 3]]
+    assert assign_images_to_encoder_ranks([], 2) == [[], []]
+
+
+def test_image_assignment_properties() -> None:
+    rng = random.Random(0)
+    for _ in range(300):
+        costs = [rng.randint(165, 5000) for _ in range(rng.randint(0, 12))]
+        ranks = rng.randint(1, 6)
+        assignment = assign_images_to_encoder_ranks(costs, ranks)
+        assert len(assignment) == ranks
+        assert all(images == sorted(images) for images in assignment)
+        assert sorted(sum(assignment, [])) == list(range(len(costs)))
+        contiguous = max(
+            sum(costs[start:end]) for start, end in split_media_units(costs, ranks)
+        )
+        assert max(sum(costs[i] for i in images) for images in assignment) <= (
+            contiguous
+        )
+
+
+def test_image_token_placement_lists_images_in_encoder_row_order() -> None:
+    # Images of 2, 3 and 4 rows; encoder rank 0 encodes image 1, encoder rank 1
+    # encodes images 0 and 2.
+    placement = image_token_placement([2, 3, 4], [[1], [0, 2]])
+    assert placement.tolist() == [[2, 3], [0, 2], [5, 4]]
+    assert image_token_placement([], [[], []]).tolist() == [[0, 0]]
+
+
+def _replica_costs(assignment: list[list[tuple[int, int]]], costs) -> list[int]:
+    return [
+        sum(costs[replica][slot] for replica, slot in microbatches)
+        for microbatches in assignment
+    ]
+
+
+def test_microbatch_swap_balances_two_replicas_and_orders_light_at_the_ends() -> None:
+    costs = [[9, 5, 8, 6], [3, 5, 2, 4]]
+    assignment = assign_microbatches_to_replicas(costs)
+    # The micro-batch of cost 9 on replica 0 swaps with the one of cost 2 on
+    # replica 1: replica costs 28 and 14 -> 21 and 21.
+    assert _replica_costs(assignment, costs) == [21, 21]
+    assert assignment[0] == [(0, 1), (0, 2), (0, 3), (1, 2)]  # 5, 8, 6, 2
+    assert assignment[1] == [(1, 3), (0, 0), (1, 1), (1, 0)]  # 4, 9, 5, 3
+    # One replica: only the order changes.
+    assert assign_microbatches_to_replicas([[1, 4, 2, 3]]) == [
+        [(0, 2), (0, 1), (0, 3), (0, 0)]
+    ]
+
+
+def test_microbatch_assignment_properties() -> None:
+    rng = random.Random(1)
+    for _ in range(300):
+        num_replicas, num_microbatches = rng.randint(1, 5), rng.randint(1, 5)
+        costs = [
+            [rng.randint(0, 100) for _ in range(num_microbatches)]
+            for _ in range(num_replicas)
+        ]
+        assignment = assign_microbatches_to_replicas(costs)
+        assert [len(microbatches) for microbatches in assignment] == (
+            [num_microbatches] * num_replicas
+        )
+        all_microbatches = sorted(
+            microbatch for microbatches in assignment for microbatch in microbatches
+        )
+        assert all_microbatches == [
+            (replica, slot)
+            for replica in range(num_replicas)
+            for slot in range(num_microbatches)
+        ]
+        assert max(_replica_costs(assignment, costs)) <= max(map(sum, costs))
+        for microbatches in assignment:
+            ordered = [costs[replica][slot] for replica, slot in microbatches]
+            # Light at the ends: second lightest first, lightest last.
+            assert ordered[-1] == min(ordered)
+            assert len(ordered) == 1 or ordered[0] == sorted(ordered)[1]
+            assert ordered[1:-1] == sorted(ordered[1:-1], reverse=True)
 
 
 # ── units ────────────────────────────────────────────────────────────────────

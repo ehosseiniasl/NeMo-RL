@@ -33,6 +33,7 @@ from typing_extensions import Self
 
 from nemo_rl.data.multimodal_utils import (
     HOST_MULTIMODAL_FIELDS,
+    IMAGE_TOKEN_PLACEMENT_KEY,
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
     MULTIMODAL_CONTENT_TYPES,
     PACKED_MULTIMODAL_FIELDS,
@@ -213,7 +214,8 @@ class BatchedDataDict(UserDict, Generic[DictT]):
         result: dict[str, Any] = {}
         for k, v in self.data.items():
             if k in ("cu_seqlens", "cu_seqlens_padded") or (
-                as_tensors and k == MIMO_MEDIA_OUTPUT_COUNTS_KEY
+                as_tensors
+                and k in (MIMO_MEDIA_OUTPUT_COUNTS_KEY, IMAGE_TOKEN_PLACEMENT_KEY)
             ):
                 continue
             if isinstance(v, PackedTensor):

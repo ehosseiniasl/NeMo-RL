@@ -19,6 +19,10 @@ encoder rank of a lane runs the lane's loader and builds the same packs. Each
 rank keeps one contiguous range of the pack's media units, so the Bridge fan-in
 joins the encoder outputs in media order. The ranges are cut by encoder cost and
 need no communication: every rank computes the same cut from the same pack.
+
+With ``EncoderShard.decode_only_own_images``, each image (still image or video
+frame) of a micro-batch goes to one encoder rank by cost, and only that rank
+decodes it. ``image_token_placement`` tells the LLM where each encoder row goes.
 """
 
 from __future__ import annotations
@@ -44,6 +48,15 @@ SPLIT_MEDIA_KEYS = (
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
 )
 _PACK_BOUNDARY_KEYS = frozenset({"cu_seqlens", "cu_seqlens_padded"})
+# Encoder cost of an image or video frame:
+#   patches + _FRAME_WEIGHT + patches**2 // _ATTENTION_PATCHES
+_FRAME_WEIGHT = 165
+_ATTENTION_PATCHES = 22_400
+# Batch key: per micro-batch, the cost of its slowest encoder rank (to balance).
+SLOWEST_ENCODER_RANK_COST_KEY = "slowest_encoder_rank_cost"
+# Batch key: per micro-batch, the cu_seqlens indices of the documents with an own
+# image that failed to decode. Only its owner sees the failure; the balance shares it.
+FAILED_IMAGE_DOCUMENTS_KEY = "failed_image_documents"
 
 
 @dataclass(frozen=True)
@@ -52,6 +65,8 @@ class EncoderShard:
 
     index: int
     count: int
+    # Decode only the images that this encoder rank encodes (single-owner loading).
+    decode_only_own_images: bool = False
 
     def __post_init__(self) -> None:
         if self.count <= 0:
@@ -195,6 +210,107 @@ def split_media_units(costs: Sequence[int], num_shards: int) -> list[tuple[int, 
             low = middle + 1
     ranges = ranges_at(low)
     return ranges + [(len(costs), len(costs))] * (num_shards - len(ranges))
+
+
+def image_encoder_cost(num_patches: int) -> int:
+    """Return the encoder cost of an image or video frame of ``num_patches`` patches."""
+    return num_patches + _FRAME_WEIGHT + num_patches * num_patches // _ATTENTION_PATCHES
+
+
+def assign_images_to_encoder_ranks(
+    image_costs: Sequence[int], num_encoder_ranks: int
+) -> list[list[int]]:
+    """Return, per encoder rank, the indices of its images in media order.
+
+    Use the contiguous cut of :func:`split_media_units`, unless largest first to
+    the least loaded rank gives a lower cost on the slowest rank. The result
+    depends only on ``image_costs``, so the encoder ranks need no communication.
+    """
+    contiguous_ranges = split_media_units(image_costs, num_encoder_ranks)
+    images_per_rank: list[list[int]] = [[] for _ in range(num_encoder_ranks)]
+    rank_costs = [0] * num_encoder_ranks
+    for image in sorted(range(len(image_costs)), key=lambda image: -image_costs[image]):
+        rank = min(range(num_encoder_ranks), key=rank_costs.__getitem__)
+        images_per_rank[rank].append(image)
+        rank_costs[rank] += image_costs[image]
+    contiguous_costs = [sum(image_costs[start:end]) for start, end in contiguous_ranges]
+    if max(contiguous_costs) <= max(rank_costs):
+        return [list(range(start, end)) for start, end in contiguous_ranges]
+    return [sorted(images) for images in images_per_rank]
+
+
+def image_token_placement(
+    image_rows: Sequence[int], images_per_encoder_rank: Sequence[Sequence[int]]
+) -> torch.Tensor:
+    """Return (first image token slot, rows) per image, in encoder row order.
+
+    A slot indexes the image tokens of the micro-batch. The LLM gets the rows by
+    encoder rank, then in media order. No images gives ``[[0, 0]]``: the data
+    plane drops a field that is empty in every micro-batch.
+    """
+    if not image_rows:
+        return torch.zeros((1, 2), dtype=torch.long)
+    rows = torch.tensor(image_rows, dtype=torch.long)
+    first_slots = rows.cumsum(0) - rows
+    row_order = [image for images in images_per_encoder_rank for image in images]
+    return torch.stack((first_slots[row_order], rows[row_order]), dim=1)
+
+
+def assign_microbatches_to_replicas(
+    costs_per_replica: Sequence[Sequence[int]],
+) -> list[list[tuple[int, int]]]:
+    """Return each LLM replica's micro-batches as (source replica, slot) in train order.
+
+    ``costs_per_replica[replica][slot]`` is the encoder cost of a loaded
+    micro-batch. Until no swap lowers the peak, each step swaps the micro-batch
+    pair of the busiest and lightest replica that most lowers their peak cost.
+    The result depends only on the costs, so every encoder rank computes the
+    same result.
+    """
+
+    def cost(microbatch: tuple[int, int]) -> int:
+        replica, slot = microbatch
+        return costs_per_replica[replica][slot]
+
+    assignment = [
+        [(replica, slot) for slot in range(len(costs))]
+        for replica, costs in enumerate(costs_per_replica)
+    ]
+    replica_costs = [sum(costs) for costs in costs_per_replica]
+    replicas = range(len(assignment))
+    while True:
+        busiest = max(replicas, key=lambda replica: (replica_costs[replica], -replica))
+        lightest = min(replicas, key=lambda replica: (replica_costs[replica], replica))
+        lowest_peak = replica_costs[busiest]
+        best_swap: tuple[tuple[int, int], tuple[int, int], int] | None = None
+        for busy_microbatch in assignment[busiest]:
+            for light_microbatch in assignment[lightest]:
+                moved_cost = cost(busy_microbatch) - cost(light_microbatch)
+                peak = max(
+                    replica_costs[busiest] - moved_cost,
+                    replica_costs[lightest] + moved_cost,
+                )
+                if peak < lowest_peak:
+                    lowest_peak = peak
+                    best_swap = (busy_microbatch, light_microbatch, moved_cost)
+        if best_swap is None:
+            break
+        busy_microbatch, light_microbatch, moved_cost = best_swap
+        busy, light = assignment[busiest], assignment[lightest]
+        busy[busy.index(busy_microbatch)] = light_microbatch
+        light[light.index(light_microbatch)] = busy_microbatch
+        replica_costs[busiest] -= moved_cost
+        replica_costs[lightest] += moved_cost
+    by_cost = [
+        sorted(microbatches, key=lambda microbatch: (cost(microbatch), microbatch))
+        for microbatches in assignment
+    ]
+    # The LLM waits for the encoder forward of the first micro-batch and the encoder
+    # backward of the last: second lightest first, others heaviest first, lightest last.
+    return [
+        microbatches[1:2] + microbatches[:1:-1] + microbatches[:1]
+        for microbatches in by_cost
+    ]
 
 
 def _row_value(value: PackedTensor, row: int) -> Optional[torch.Tensor]:
@@ -492,8 +608,14 @@ def select_encoder_shard_media(
 
 __all__ = [
     "EncoderShard",
+    "FAILED_IMAGE_DOCUMENTS_KEY",
     "MediaUnit",
+    "SLOWEST_ENCODER_RANK_COST_KEY",
     "SPLIT_MEDIA_KEYS",
+    "assign_images_to_encoder_ranks",
+    "assign_microbatches_to_replicas",
+    "image_encoder_cost",
+    "image_token_placement",
     "media_units",
     "select_encoder_shard_media",
     "split_media_units",

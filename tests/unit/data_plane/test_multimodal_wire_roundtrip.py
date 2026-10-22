@@ -36,6 +36,7 @@ import pytest
 import torch
 
 from nemo_rl.data.multimodal_utils import (
+    IMAGE_TOKEN_PLACEMENT_KEY,
     PACKED_MULTIMODAL_FIELDS,
     PER_TOKEN_MULTIMODAL_FIELDS,
     PackedTensor,
@@ -69,6 +70,17 @@ def test_sft_single_owner_role_views(tq_client):
     batch["cu_seqlens_padded"] = batch["cu_seqlens"]
     batch["mimo_media_output_counts"] = PackedTensor(
         [torch.tensor([3]), torch.tensor([5]), None, torch.tensor([2])],
+        dim_to_pack=0,
+    )
+    # The image token placement goes in the language view; a micro-batch without
+    # images has the one entry [0, 0].
+    batch[IMAGE_TOKEN_PLACEMENT_KEY] = PackedTensor(
+        [
+            torch.tensor([[1, 2], [0, 1]]),
+            torch.tensor([[0, 5]]),
+            torch.tensor([[0, 0]]),
+            torch.tensor([[0, 2]]),
+        ],
         dim_to_pack=0,
     )
     fields, tags = packed_batch_to_wire(dict(batch), batch_size=4)

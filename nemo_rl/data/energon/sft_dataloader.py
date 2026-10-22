@@ -30,6 +30,7 @@ from megatron.energon import (
     Cooker,
     CrudeSample,
     FileStoreCachePool,
+    NoCachePool,
     SourceInfo,
     WorkerConfig,
     get_savable_loader,
@@ -561,7 +562,15 @@ def build_energon_sft_loader(
     if loader_config.cache_pool_max_gbytes is not None:
         cache_pool_kwargs["max_cache_size_gbytes"] = loader_config.cache_pool_max_gbytes
     cache_pool = (
-        FileStoreCachePool(**cache_pool_kwargs)
+        # Each encoder rank decodes only its own images. A disk cache would copy
+        # the media of all images to local disk on each rank. NoCachePool reads
+        # an image only when its owner decodes it.
+        (
+            NoCachePool()
+            if mimo_encoder_shard is not None
+            and mimo_encoder_shard.decode_only_own_images
+            else FileStoreCachePool(**cache_pool_kwargs)
+        )
         if any(cooker.need_cache for cooker in task_encoder.cookers)
         else None
     )
