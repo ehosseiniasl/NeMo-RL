@@ -271,7 +271,7 @@ mcore = [
   # FlashAttention-4: Megatron-Core gates it behind flash_attention_version=4
   # (megatron/core/transformer/attention.py HAVE_FA4 check), so it's additive
   # alongside the FA2 pin above rather than a replacement.
-  "flash-attn-4[cu13]==4.0.0b19 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "flash-attn-4[cu13]==4.0.0b34 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # quack-kernels 0.6.5 does not work with flash-attn-4; keep in sync with override-dependencies.
   "quack-kernels==0.6.1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # mamba-ssm/causal-conv1d LOOK redundant (megatron-bridge[ssm] pulls them), but do not
@@ -573,7 +573,7 @@ override-dependencies = [
   ] },
   # Replace upstream Git URLs and version pins with the custom registry wheels.
   "flash-attn==2.8.1+g7b0bfcc3d1f6.cu132",
-  "transformer-engine==2.20.0.dev0+g1ac66e5a2e96.cu132",
+  "transformer-engine==2.20.0.dev0+gd73cb8050d4a.cu132",
   "causal-conv1d==1.7.0+gcd81f0413cad.cu132",
   "deep-ep==1.2.1+g58397eac493b.cu132",
   # DeepEP requests the deprecated pynvml distribution. nvidia-ml-py is a
@@ -584,17 +584,16 @@ override-dependencies = [
   # versions here -- without it, a future upload silently changes what mcore
   # resolves to on the next `uv lock`. Centralized rather than inline on the
   # mcore extra's requirement lines, which intentionally carry no version.
-  "gdp-attn-fused==0.5.0+cp.dkg4408763",
+  "gdp-attn-fused==0.5.5+cp.dkg43d3c5b",
   # nvidia-cutlass-dsl-internal not yet pinned here: not published yet (see
   # [tool.uv.index]), so its real version string isn't known. Add a
   # "nvidia-cutlass-dsl-internal==..." entry here once it is, following the
   # gdp-attn-fused pattern above.
   "nvidia-cublas==13.5.1.27; sys_platform != 'darwin'",
   "nvidia-cudnn-cu13==9.20.0.48; sys_platform != 'darwin'",
-  # NCCL 2.30.4 fixes a context-parallel hang on GB200 when GPUs are non-contiguous;
-  # 2.30.7 additionally fixes hangs in the NCCL m2n reshard (<link to NCCL release note / internal bug>).
-  # An override is required because torch 2.11.0+cu130 pins nvidia-nccl-cu13==2.28.9.
-  "nvidia-nccl-cu13==2.31.2",
+  # Pin NCCL across NeMo RL backends. An override is required because
+  # torch 2.11.0+cu130 pins nvidia-nccl-cu13==2.28.9.
+  "nvidia-nccl-cu13==2.32.3",
   "nvidia-nvshmem-cu13>=3.6.5; sys_platform != 'darwin'",
   # Nemotron needs opencv-python-headless
   "opencv-python-headless==5.0.0.93",

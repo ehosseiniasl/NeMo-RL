@@ -30,7 +30,7 @@
 # Optional: drop the uv cache from the image (smaller, but no offline `uv run --extra`):
 #   --build-arg STRIP_UV_CACHE=1
 #
-# nvidia-cudnn-frontend resolves from an internal ADLR GitLab fork over HTTPS
+# some dependencies may resolve from an internal GitLab repo over HTTPS
 # (see [tool.uv.sources] in pyproject.toml). Supply a GitLab CI_JOB_TOKEN as a
 # build secret to authenticate Git fetches. Custom wheels from the
 # gitlab-internal-pypi package index are available without credentials.
@@ -345,7 +345,7 @@ source /tmp/uv-cache-helper/uv_cache_mount.sh
 uv_cache_restore force
 trap 'rm -f ~/.git-credentials; git config --global --unset credential.helper || true; uv_cache_persist prune' EXIT
 
-# nvidia-cudnn-frontend resolves from an internal ADLR GitLab fork over HTTPS
+# some dependencies may resolve from an internal GitLab repo over HTTPS
 # (see [tool.uv.sources] in pyproject.toml). uv shells out to the system `git`
 # for this, so authenticate it with a short-lived git
 # credential helper fed from the CI_JOB_TOKEN build secret. The token is never
@@ -512,7 +512,7 @@ while IFS=$'\t' read -r venv_name stage extras; do
         UV_PROJECT_ENVIRONMENT="$venv_path" UV_LINK_MODE=hardlink uv sync --project /opt/nemo-rl --frozen $extras --no-install-project --reinstall-package nvidia-cutlass-dsl-internal
         uv pip list --python "$venv_path/bin/python" | grep -i cutlass || true
         if ! "$venv_path/bin/python" -c \
-            "import cutlass.cute, flash_attn.cute, transformer_engine.pytorch, deep_ep; print('MCore FA4 runtime imports passed')"; then
+            "import cutlass.cute, flash_attn.cute, transformer_engine.pytorch, deep_ep, cutlass.tensor_utils, cutlass.experimental.primitives, gdp_attn; print('MCore FA4 runtime imports passed')"; then
             "${UV_PROJECT_ENVIRONMENT}/bin/python" tools/diagnose_cutlass_tree.py "$venv_path" || true
             exit 1
         fi
