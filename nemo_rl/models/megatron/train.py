@@ -24,6 +24,7 @@ from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_context_parallel_group,
+    get_context_parallel_rank,
     get_context_parallel_world_size,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
@@ -633,15 +634,19 @@ def _mimo_language_batch(
     if token_mask.shape != rows.shape or sample_mask.shape != (rows.shape[0],):
         raise ValueError("MIMO language masks do not match the input batch rows.")
 
+    target_mask = token_mask.to(torch.float32) * sample_mask.unsqueeze(-1)
+    for token_id in mimo_model.special_token_ids.values():
+        target_mask.masked_fill_(rows == token_id, 0)
+
     labels = torch.full_like(rows, _MIMO_IGNORE_INDEX)
-    loss_mask = torch.zeros_like(rows, dtype=torch.float32)
+    # MCore derives next-token labels when labels=None and shifts the mask
+    # alongside them. That path needs an input-aligned mask; native SFT needs
+    # the mask aligned with the already shifted labels.
+    loss_mask = torch.zeros_like(target_mask) if with_labels else target_mask
     if rows.shape[1] > 1:
         labels[:, :-1] = rows[:, 1:]
-        loss_mask[:, :-1] = token_mask[:, 1:].to(torch.float32) * sample_mask.unsqueeze(
-            -1
-        )
-        for token_id in mimo_model.special_token_ids.values():
-            loss_mask[:, :-1].masked_fill_(rows[:, 1:] == token_id, 0)
+        if with_labels:
+            loss_mask[:, :-1] = target_mask[:, 1:]
     labels[loss_mask == 0] = _MIMO_IGNORE_INDEX
 
     if repack:
@@ -903,12 +908,25 @@ def mimo_forward_with_post_processing_fn(
     apply_temperature_scaling(output_tensor, sampling_params)
 
     if isinstance(post_processing_fn, LossPostProcessor):
+        # Every CP rank holds the complete lane batch. Count it once, so
+        # MCore's DP x CP reduction recovers the step's valid-token total.
+        num_tokens = (
+            (
+                microbatch.data_dict["token_mask"][:, 1:]
+                * microbatch.data_dict["sample_mask"].unsqueeze(-1)
+            )
+            .sum()
+            .to(torch.int)
+        )
+        if get_context_parallel_rank() != 0:
+            num_tokens.zero_()
         return output_tensor, post_processing_fn(
             data_dict=microbatch.data_dict,
             packed_seq_params=microbatch.packed_seq_params,
             global_valid_seqs=global_valid_seqs,
             global_valid_toks=global_valid_toks,
             cp_layout=_mimo_cp_layout(mimo_model),
+            num_tokens=num_tokens,
         )
 
     if not isinstance(post_processing_fn, LogprobsPostProcessor):
@@ -1114,7 +1132,14 @@ class LossPostProcessor:
 
 
         cp_layout: str = "zigzag",
-    ) -> Callable[[torch.Tensor], Tuple[torch.Tensor, Dict[str, Any]]]:
+        num_tokens: Optional[torch.Tensor] = None,
+    ) -> Callable[
+        [torch.Tensor],
+        Union[
+            Tuple[torch.Tensor, Dict[str, Any]],
+            Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]],
+        ],
+    ]:
         """Create a loss post-processing function for training.
 
         This function wraps a loss function with the necessary context and parameters
@@ -1133,9 +1158,14 @@ class LossPostProcessor:
             cp_layout: The context-parallel order the logits will arrive in.
                 Defaults to the zigzag split NeMo-RL shards its own batches
                 with; a model that partitions the batch itself may differ.
+            num_tokens: This microbatch's contribution to MCore's token count.
+                When supplied, return the three-value loss interface for
+                calculate_per_token_loss=True. MCore then normalizes both
+                main and auxiliary gradients at the end of the schedule.
 
         Returns:
-            Callable: Function that takes output tensor and returns (loss, metrics) tuple
+            Callable: Returns (loss, metrics), or (loss_sum, num_tokens, metrics)
+                when num_tokens is supplied. Metrics keep their normalization.
         """
         if prepacked_loss_mask is not None:
             if (
@@ -1325,6 +1355,24 @@ class LossPostProcessor:
                 return loss / cp_size, metrics
 
             loss_fn_wrapped = _div_by_cp_size
+
+        if num_tokens is not None:
+            if global_valid_toks is None:
+                raise ValueError(
+                    "MCore token normalization requires global_valid_toks."
+                )
+            normalizer = global_valid_toks.clamp(min=1)
+            normalized_loss_fn = loss_fn_wrapped
+
+            def _loss_sum_and_token_count(*args, **kwargs):
+                loss, metrics = normalized_loss_fn(*args, **kwargs)
+                # Express the main objective as a numerator for the finalizer's
+                # token divisor, preserving sequence-level objectives too. The
+                # three-value interface skips MCore's CP/microbatch averaging.
+                # Main and MTP gradients are then divided by the count once.
+                return loss * normalizer, num_tokens, metrics
+
+            return _loss_sum_and_token_count
 
         # Counteract Megatron's default loss averaging in schedules.py,
         # which applies (* cp_size / num_microbatches) to the loss.

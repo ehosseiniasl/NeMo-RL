@@ -40,8 +40,8 @@ def test_mimo_language_batch_preserves_packed_positions_and_boundaries():
     )
     batch = _mimo_language_batch(microbatch, SimpleNamespace(special_token_ids={}))
     assert batch["position_ids"] is positions
-    assert batch["cu_seqlens"] is boundaries
-    assert batch["cu_seqlens_padded"] is boundaries
+    torch.testing.assert_close(batch["cu_seqlens"], boundaries.unsqueeze(0))
+    torch.testing.assert_close(batch["cu_seqlens_padded"], boundaries.unsqueeze(0))
     assert batch["max_seqlen"] == 3
     assert isinstance(batch["max_seqlen"], torch.Tensor)
     assert batch["max_seqlen"].dtype == torch.int32
@@ -115,7 +115,149 @@ def test_mimo_language_batch_withholds_labels_for_logits():
     # Labels make the language model return per-token losses; every NeMo-RL
     # post-processor consumes the logits it returns without them.
     assert batch["labels"] is None
-    assert batch["loss_mask"].tolist() == [[1, 1, 0]]
+    assert batch["loss_mask"].tolist() == [[1, 1, 1]]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("mtp_layers", [1, 2])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_mimo_mtp_gradients_match_with_explicit_and_derived_labels(
+    monkeypatch: pytest.MonkeyPatch, packed: bool, mtp_layers: int, device: str
+) -> None:
+    """Use Core's actual MTP backward to check prompt/media and pack masks."""
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.pipeline_parallel.schedules import forward_step_calc_loss
+    from megatron.core.transformer.multi_token_prediction import (
+        MTPLossAutoScaler,
+        process_mtp_loss,
+    )
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    tokens = torch.tensor(
+        [[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8]], device=device
+    )
+    boundaries = torch.tensor([0, 8, 16], dtype=torch.int32, device=device)
+    packing = (
+        PackedSeqParams(
+            cu_seqlens_q=boundaries,
+            cu_seqlens_kv=boundaries,
+            cu_seqlens_q_padded=boundaries,
+            cu_seqlens_kv_padded=boundaries,
+            max_seqlen_q=8,
+            max_seqlen_kv=8,
+            qkv_format="thd",
+        )
+        if packed
+        else None
+    )
+    microbatch = SimpleNamespace(
+        input_ids=tokens,
+        position_ids=torch.arange(16, device=device).unsqueeze(0),
+        packed_seq_params=packing,
+        data_dict={
+            "input_ids": tokens,
+            "token_mask": torch.tensor([[0, 0, 0, 0, 1, 0, 1, 1] * 2], device=device),
+            "sample_mask": torch.ones(1, device=device),
+        },
+    )
+    config = SimpleNamespace(
+        mtp_num_layers=mtp_layers,
+        mtp_detach_heads=False,
+        mtp_loss_scaling_factor=0.1,
+        calculate_per_token_loss=True,
+        mtp_normalize_loss_by_main_tokens=True,
+        grad_scale_func=None,
+        timers=None,
+    )
+    monkeypatch.setattr(
+        MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0, device=device)
+    )
+    from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
+    from nemo_rl.models.megatron import train
+
+    monkeypatch.setattr(train, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(train, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(train, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(train, "get_context_parallel_world_size", lambda: 1)
+    grads = []
+    for with_labels in (True, False):
+        batch = _mimo_language_batch(
+            microbatch,
+            SimpleNamespace(special_token_ids={"images": 6}),
+            with_labels=with_labels,
+        )
+        hidden = torch.zeros(
+            16 * (mtp_layers + 1), 1, 16, requires_grad=True, device=device
+        )
+
+        def output_layer(value: torch.Tensor, **kwargs):
+            return value, None
+
+        def cross_entropy(labels: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.cross_entropy(
+                logits.transpose(0, 1).reshape(-1, 16),
+                labels.reshape(-1),
+                reduction="none",
+            ).view_as(labels)
+
+        result = process_mtp_loss(
+            hidden_states=hidden,
+            labels=batch["labels"],
+            loss_mask=batch["loss_mask"],
+            output_layer=output_layer,
+            output_weight=None,
+            runtime_gather_output=None,
+            is_training=False,
+            compute_language_model_loss=cross_entropy,
+            config=config,
+            input_ids=tokens,
+            packed_seq_params=packing,
+        )
+        if with_labels:
+            num_tokens = batch["loss_mask"].sum()
+        config.mtp_grad_scale_func = None
+
+        def collect(output: torch.Tensor):
+            return output.sum() * 0, num_tokens, {}
+
+        if not with_labels:
+            # Exercise the actual three-value post-processor, with a zero main
+            # gradient so only Core's auxiliary gradients are compared here.
+            def prepare(logits, data, **kwargs):
+                return {"next_token_logprobs": (logits.sum() * 0).expand(1, 15)}, data
+
+            collect = train.LossPostProcessor(
+                loss_fn=NLLLossFn(),
+                cfg={"sequence_packing": {"enabled": False}},
+                prepare_fn=prepare,
+            )(
+                microbatch.data_dict,
+                global_valid_seqs=torch.tensor(1.0, device=device),
+                global_valid_toks=num_tokens,
+                num_tokens=num_tokens,
+            )
+
+        loss, schedule_tokens = forward_step_calc_loss(
+            model=SimpleNamespace(),
+            output_tensor=result,
+            loss_func=collect,
+            config=config,
+            vp_stage=None,
+            collect_non_loss_data=False,
+            num_microbatches=1,
+            forward_data_store=[],
+            cp_group_size=1,
+            is_last_stage=True,
+        )
+        loss.backward()
+        assert hidden.grad is not None
+        # Both collectors now give the finalizer the real token count;
+        # neither installs an MTP-specific normalization hook.
+        torch.testing.assert_close(schedule_tokens, num_tokens)
+        grads.append(hidden.grad / schedule_tokens.clamp(min=1))
+    assert grads[0].abs().sum() > 0
+    torch.testing.assert_close(grads[0], grads[1])
 
 
 def test_mimo_pixtral_batch_sends_x_and_no_input_ids() -> None:

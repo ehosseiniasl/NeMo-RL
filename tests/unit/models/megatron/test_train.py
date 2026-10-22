@@ -1187,6 +1187,64 @@ class TestForwardWithPostProcessingFn:
 
 
 class TestMIMOForwardStep:
+    @pytest.mark.parametrize("cp_rank", [0, 1])
+    @pytest.mark.parametrize("valid", [False, True])
+    def test_logits_collector_counts_each_lane_once(self, monkeypatch, cp_rank, valid):
+        from nemo_rl.models.megatron import train
+
+        monkeypatch.setattr(train, "get_context_parallel_rank", lambda: cp_rank)
+        monkeypatch.setattr(train, "get_context_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(train, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(train, "get_tensor_model_parallel_group", lambda: None)
+        monkeypatch.setattr(train, "get_context_parallel_group", lambda: None)
+        monkeypatch.setattr(train, "_mimo_cp_layout", lambda model: "zigzag")
+        tokens = torch.tensor([[1, 2, 3, 4]])
+        microbatch = SimpleNamespace(
+            input_ids=tokens,
+            position_ids=None,
+            packed_seq_params=None,
+            data_dict={
+                "input_ids": tokens,
+                "token_mask": torch.tensor([[0, 1, 1, 1]]),
+                "sample_mask": torch.tensor([float(valid)]),
+            },
+        )
+        model = MagicMock(return_value=torch.ones(1, 3))
+        mimo_model = SimpleNamespace(
+            role=SimpleNamespace(has_language_module=True), special_token_ids={}
+        )
+
+        def prepare(logits, data, **kwargs):
+            return {"values": logits}, data
+
+        def objective(values, data, **kwargs):
+            return values.sum() * float(valid), {"diagnostic": 42}
+
+        processor = train.LossPostProcessor(
+            loss_fn=objective,
+            cfg={"sequence_packing": {"enabled": False}},
+            prepare_fn=prepare,
+        )
+        with patch(
+            "megatron.bridge.training.megatron_mimo_parallel_utils.unwrap_megatron_mimo_model",
+            return_value=mimo_model,
+        ):
+            output, collector = train.mimo_forward_with_post_processing_fn(
+                iter([microbatch]),
+                model,
+                post_processing_fn=processor,
+                global_valid_seqs=torch.tensor(float(valid)),
+                global_valid_toks=torch.tensor(3.0 * valid),
+            )
+        loss, count, metrics = collector(output)
+        assert model.call_args.kwargs["labels"] is None
+        assert count.dtype == torch.int32
+        accumulator = torch.zeros((), dtype=torch.int32)
+        accumulator += count
+        assert accumulator.item() == (3 if cp_rank == 0 and valid else 0)
+        assert metrics == {"diagnostic": 42}
+        assert torch.isfinite(loss)
+
     def test_radio_encoder_is_rejected(self):
         from nemo_rl.data.multimodal_utils import PackedTensor
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1757,6 +1815,85 @@ class TestMegatronForwardBackward:
 
 
 class TestLossPostProcessor:
+    @pytest.mark.parametrize("cp_size", [1, 2, 4])
+    @pytest.mark.parametrize("num_microbatches", [1, 3])
+    @pytest.mark.parametrize("sequence_loss", [False, True])
+    def test_token_count_interface_preserves_main_gradient(
+        self, monkeypatch, cp_size, num_microbatches, sequence_loss
+    ):
+        """Compare both schedule interfaces over unequal DP lanes and masks."""
+        from megatron.core.pipeline_parallel.schedules import forward_step_calc_loss
+
+        from nemo_rl.models.megatron import train
+
+        monkeypatch.setattr(train, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(train, "get_tensor_model_parallel_group", lambda: None)
+        monkeypatch.setattr(train, "get_context_parallel_group", lambda: None)
+        monkeypatch.setattr(train, "get_context_parallel_world_size", lambda: cp_size)
+        masks = [torch.tensor([[0, 1, 1, 0]]), torch.tensor([[0, 1, 0, 0]])]
+        total_tokens = torch.tensor(3.0 * num_microbatches)
+        total_seqs = torch.tensor(2.0 * num_microbatches)
+
+        def prepare(logits, data, **kwargs):
+            return {"values": logits}, data
+
+        def objective(values, data, global_valid_toks, global_valid_seqs):
+            numerator = (values.square() * data["token_mask"][:, 1:]).sum()
+            denominator = global_valid_seqs if sequence_loss else global_valid_toks
+            loss = numerator / denominator
+            return loss, {"loss": loss.item(), "raw_sum": numerator.item()}
+
+        config = SimpleNamespace(
+            calculate_per_token_loss=True,
+            timers=None,
+            mtp_num_layers=0,
+            grad_scale_func=None,
+            num_moe_experts=None,
+        )
+        grads, reported = [], []
+        for token_interface in (False, True):
+            weight = torch.tensor(0.7, requires_grad=True)
+            tokens = torch.tensor(0.0)
+            metrics = []
+            for mask in masks:
+                data = {"token_mask": mask, "sample_mask": torch.ones(1)}
+                for _ in range(num_microbatches):
+                    for cp_rank in range(cp_size):
+                        count = mask[:, 1:].sum() if cp_rank == 0 else torch.tensor(0)
+                        collector = train.LossPostProcessor(
+                            loss_fn=objective,
+                            cfg={"sequence_packing": {"enabled": False}},
+                            num_microbatches=num_microbatches,
+                            prepare_fn=prepare,
+                        )(
+                            data,
+                            global_valid_seqs=total_seqs,
+                            global_valid_toks=total_tokens,
+                            num_tokens=count if token_interface else None,
+                        )
+                        loss, count = forward_step_calc_loss(
+                            model=SimpleNamespace(),
+                            output_tensor=weight.expand(1, 3),
+                            loss_func=collector,
+                            config=config,
+                            vp_stage=None,
+                            collect_non_loss_data=False,
+                            num_microbatches=num_microbatches,
+                            forward_data_store=metrics,
+                            cp_group_size=cp_size,
+                            is_last_stage=True,
+                        )
+                        loss.backward()
+                        tokens += count
+            expected_tokens = total_tokens if token_interface else torch.tensor(0.0)
+            torch.testing.assert_close(tokens, expected_tokens)
+            grads.append(weight.grad / tokens.clamp(min=1))
+            reported.append(metrics)
+        torch.testing.assert_close(grads[0], grads[1])
+        expected_grad = torch.tensor(2 * 0.7 * (1.5 if sequence_loss else 1.0))
+        torch.testing.assert_close(grads[1], expected_grad)
+        assert reported[0] == reported[1]
+
     """Tests for LossPostProcessor class."""
 
     @patch(

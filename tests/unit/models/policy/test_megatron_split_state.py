@@ -131,6 +131,7 @@ def _make_worker(loss_type):
     # MegatronOptimizer.step returns (success, grad_norm, num_zeros)
     w.optimizer.step.return_value = (True, 0.5, 0)
     w.optimizer.grad_norms_by_group = {}
+    w.optimizer.get_loss_scale.return_value = torch.tensor(1.0)
     w.optimizer.param_groups = [{"lr": 1e-4, "weight_decay": 0.01}]
     w.scheduler = MagicMock()
     w.scheduler.get_lr.return_value = 1e-4
@@ -527,6 +528,48 @@ class TestTrainMicrobatch:
                 sequence_length=16,
             )
         assert mock_module_symbols["gmi"].call_args.kwargs["mtp_enabled"] is True
+
+    @pytest.mark.parametrize("sft", [False, True])
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_mimo_keeps_mcore_mtp_normalization(
+        self, mock_module_symbols, sft: bool, fails: bool
+    ) -> None:
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.mtp_enabled = True
+        w._reduce_mimo_valid_counts = MagicMock(
+            return_value=(torch.tensor(8.0), torch.tensor(128.0))
+        )
+        state = {
+            "num_chunks": 0,
+            "mbs": 4,
+            "loss_fn": NLLLossFn() if sft else w._test_loss_fn,
+        }
+
+        def schedule(**kwargs):
+            assert w.model.config.mtp_grad_scale_func is None
+            assert kwargs["post_processing_fn"] is not None
+            assert kwargs["global_valid_toks"].item() == 128.0
+            if fails:
+                raise RuntimeError("schedule failed")
+            return []
+
+        with patch(
+            f"{WORKER_MOD}.megatron_mimo_forward_backward", side_effect=schedule
+        ):
+            if fails:
+                with pytest.raises(RuntimeError, match="schedule failed"):
+                    w._train_mimo_microbatch_body(
+                        state, _fake_batch(), num_microbatches=2, sequence_length=16
+                    )
+            else:
+                w._train_mimo_microbatch_body(
+                    state, _fake_batch(), num_microbatches=2, sequence_length=16
+                )
+        assert w.model.config.mtp_grad_scale_func is None
+        w._reduce_mimo_valid_counts.assert_called_once()
 
     @pytest.mark.parametrize(
         (
