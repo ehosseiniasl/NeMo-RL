@@ -3,12 +3,8 @@ workflow:
     on_new_commit: interruptible
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    # Avoid duplicate push pipelines for branches already covered by an MR.
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_OPEN_MERGE_REQUESTS'
-      when: never
-    # Branch push pipelines are limited to protected refs (for example, merges
-    # into nt4-posttraining). Feature branches are validated by their MR pipeline.
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true"'
+    # Branch push pipelines run only on nt4-posttraining. Feature branches use MR pipelines.
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "nt4-posttraining"'
     # Allow manually started pipelines so the opt-in test job can be tested
     # from an MR branch before its configuration reaches nt4-posttraining.
     - if: '$CI_PIPELINE_SOURCE == "web"'
@@ -130,18 +126,18 @@ rl_lint:
     TEST_NT4: "False"
     RL_CI_TRIGGER: "True"
 
-# Build a private RL-Gym image for each MR without running the RL test suite.
+# Build a private RL image for each MR without running the RL test suite.
 # Read cache from the target branch first, then from this MR's previous build.
 rl_image_build_on_merge_request:
   extends: .rl_nemo_ci_bridge
   variables:
-    BUILD_MODULE_REGEX: "/^rl-gym$/"
-    GYM_TEST_IMAGE: "$TEST_IMAGE"
+    BUILD_MODULE_REGEX: "/^rl$/"
     RL_MR_IID: "$CI_MERGE_REQUEST_IID"
     RL_SOURCE_BRANCH: "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
     RL_TARGET_BRANCH: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
     BUILD_IMAGE_REF: "mr-$CI_MERGE_REQUEST_IID"
     BUILD_CACHE_FROM_REFS: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME,mr-$CI_MERGE_REQUEST_IID"
+    USE_GYM_CONTAINER: "False"
     TEST_NEMO_RL_MODULE: "False"
     TESTS_TO_RUN_ON_THIS_COMMIT: "NONE"
     TEST_REGEX_ON_THIS_COMMIT: "NONE"
@@ -151,18 +147,18 @@ rl_image_build_on_merge_request:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
 
-# Protected branch pushes refresh the branch image, including MR merge commits.
+# Pushes to nt4-posttraining refresh its RL image, including MR merge commits.
 rl_image_build_on_branch_push:
   extends: .rl_nemo_ci_bridge
   variables:
-    BUILD_MODULE_REGEX: "/^rl-gym$/"
+    BUILD_MODULE_REGEX: "/^rl$/"
     BUILD_IMAGE_REF: "$CI_COMMIT_BRANCH"
     BUILD_CACHE_FROM_REFS: "$CI_COMMIT_BRANCH"
     TEST_NEMO_RL_MODULE: "False"
     RL_CI_TRIGGER: "False"
     PIPELINE_NAME: "rl-push-${CI_COMMIT_BRANCH}"
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "nt4-posttraining"'
 
 # Manually started or scheduled pipelines on nt4-posttraining run only the
 # selected Post-Training suite when explicitly opted in with TEST_NT4=True.
