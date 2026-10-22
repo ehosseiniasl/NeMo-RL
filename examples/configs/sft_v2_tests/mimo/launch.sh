@@ -17,7 +17,9 @@ set -euo pipefail
 config=${1:?Usage: bash launch.sh CONFIG NODE_BLOCKS [HYDRA_OVERRIDE ...]}
 IFS=, read -r -a blocks <<< "${2:?Set node blocks, for example 2,16}"
 shift 2
-: "${CONTAINER:?}" "${MOUNTS:?}" "${GPUS_PER_NODE:?}"
+# 128-stripe copy of CI build 73975125; the 8-stripe copy starts too slowly on many nodes.
+export CONTAINER=${CONTAINER:-/lustre/fsw/portfolios/nemotron/projects/nemotron_sw_ci/nemo_rl_ci/sqsh_files/high_stripe/rl-nt4.73975125.sqsh}
+: "${MOUNTS:?}" "${GPUS_PER_NODE:?}"
 # Pin the starting weights; use the pretraining sibling for the original embedding/output rows.
 # Explicit Hydra overrides below take precedence over this launcher default.
 MIMO_PRETRAINED_CHECKPOINT=${MIMO_PRETRAINED_CHECKPOINT:-/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/ykarnati/nm4_sft/embedding_reinitialized/iter_0568125}

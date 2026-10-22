@@ -12,7 +12,7 @@ Run on a Slurm login node (`launch.sh` calls `sbatch`), from the root of a clone
 (`git submodule update --init --recursive`):
 
 ```bash
-export CONTAINER=/lustre/fsw/portfolios/nemotron/projects/nemotron_sw_ci/nemo_rl_ci/sqsh_files/rl-gym.73975125.sqsh
+export CONTAINER=/lustre/fsw/portfolios/nemotron/projects/nemotron_sw_ci/nemo_rl_ci/sqsh_files/high_stripe/rl-nt4.73975125.sqsh
 export MOUNTS="/lustre/fsw:/lustre/fsw,/scratch/fsw:/scratch/fsw,$PWD:/opt/nemo-rl"
 export GPUS_PER_NODE=4 SBATCH_ACCOUNT=<account> SBATCH_PARTITION=batch SBATCH_TIMELIMIT=02:00:00
 CONFIGS=examples/configs/sft_v2_tests/mimo
@@ -55,6 +55,9 @@ Use a fresh output directory when comparing starting checkpoint versions.
 
 ## Notes
 
+- `CONTAINER` defaults to `high_stripe/rl-nt4.73975125.sqsh`, the 128-stripe copy of CI build 73975125
+  (`rl-gym.73975125.sqsh`, 8 stripes; same image). Use the 128-stripe copy for multi-node runs: on 450 nodes the
+  8-stripe copy took about 28 minutes to start, and the idle-GPU reaper cancelled the jobs before update 1.
 - The container is a frozen environment: `launch.sh` runs `uv run --no-sync`. NeMo RL prints a
   "Container/Code Version Mismatch" warning; this is expected.
 - `MOUNTS` maps the repository to `/opt/nemo-rl` (Ray workers import NeMo RL, Bridge and Core from there) and adds
