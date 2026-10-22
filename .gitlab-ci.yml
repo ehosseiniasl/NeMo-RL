@@ -155,6 +155,7 @@ rl_image_build_on_merge_request:
 rl_image_build_on_branch_push:
   extends: .rl_nemo_ci_bridge
   variables:
+    BUILD_MODULE_REGEX: "/^rl-gym$/"
     BUILD_IMAGE_REF: "$CI_COMMIT_BRANCH"
     BUILD_CACHE_FROM_REFS: "$CI_COMMIT_BRANCH"
     TEST_NEMO_RL_MODULE: "False"
