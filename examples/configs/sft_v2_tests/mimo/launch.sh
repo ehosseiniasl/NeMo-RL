@@ -15,7 +15,7 @@
 
 set -euo pipefail
 config=${1:?Usage: bash launch.sh CONFIG NODE_BLOCKS [HYDRA_OVERRIDE ...]}
-IFS=, read -r -a blocks <<< "${2:?Set node blocks, for example 2,16}"
+IFS=, read -r -a blocks <<< "${2:?Set node blocks, for example 3,16}"
 shift 2
 # 128-stripe copy of CI build 73975125; the 8-stripe copy starts too slowly on many nodes.
 export CONTAINER=${CONTAINER:-/lustre/fsw/portfolios/nemotron/projects/nemotron_sw_ci/nemo_rl_ci/sqsh_files/high_stripe/rl-nt4.73975125.sqsh}

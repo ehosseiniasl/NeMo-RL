@@ -18,8 +18,8 @@ suites:
     literal_overrides:
       logger.wandb.project=liding_debug: WANDB_PROJECT
     tests:
-      - name: nt4_fullgeneralist_18n_aga_mimo_mxfp8_512k
-        script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_18n_aga_mimo_mxfp8_512k.sh
+      - name: nt4_fullgeneralist_19n_aga_mimo_mxfp8_512k
+        script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_19n_aga_mimo_mxfp8_512k.sh
       - name: nt4_fullgeneralist_32n_aga_muon_compact
         script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_32n_aga_muon_compact.sh
       - name: nt4_fullgeneralist_32n_aga_mxfp8_gtp2

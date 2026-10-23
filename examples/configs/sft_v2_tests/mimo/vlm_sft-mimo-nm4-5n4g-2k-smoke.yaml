@@ -1,6 +1,6 @@
 # 4 encoder + 16 language GPUs: TP1 PP1 CP4 DP4 EP16, GBS16 MBS1 GA4.
-# Only the smoke duration, sequence length and topology differ from the 18-node recipe.
-defaults: vlm_sft-mimo-nm4-18n4g-512k.yaml
+# Only the smoke duration, sequence length and topology differ from the 19-node recipe.
+defaults: vlm_sft-mimo-nm4-19n4g-512k.yaml
 
 sft:
   max_num_steps: 20

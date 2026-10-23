@@ -3,7 +3,7 @@
 | Config | Node blocks | Encoder + language GPUs | CP / DP / EP | GBS / MBS / GA | Tokens | Steps |
 |---|---|---:|---|---|---:|---:|
 | [Smoke](vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml) | `1,4` | 4 + 16 | 4 / 4 / 16 | 16 / 1 / 4 | 2,048 | 20 |
-| [18 nodes](vlm_sft-mimo-nm4-18n4g-512k.yaml) | `2,16` | 8 + 64 | 64 / 1 / 64 | 4 / 1 / 4 | 524,288 | 500 |
+| [19 nodes](vlm_sft-mimo-nm4-19n4g-512k.yaml) | `3,16` | 12 + 64 | 64 / 1 / 64 | 4 / 1 / 4 | 524,288 | 500 |
 | [512 language GPUs](vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml) | `16` x 9 | 64 + 512 | 64 / 8 / 64 | 32 / 1 / 4 | 524,288 | 500 |
 
 ## Launch
@@ -17,7 +17,7 @@ export MOUNTS="/lustre/fsw:/lustre/fsw,/scratch/fsw:/scratch/fsw,$PWD:/opt/nemo-
 export GPUS_PER_NODE=4 SBATCH_ACCOUNT=<account> SBATCH_PARTITION=batch SBATCH_TIMELIMIT=02:00:00
 CONFIGS=examples/configs/sft_v2_tests/mimo
 bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml" 1,4
-bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-18n4g-512k.yaml" 2,16
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k.yaml" 3,16
 bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml" 16,16,16,16,16,16,16,16,16
 ```
 
@@ -45,7 +45,7 @@ To select the pretraining version explicitly:
 
 ```bash
 export MIMO_PRETRAINED_CHECKPOINT=/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/ykarnati/nm4_sft/pretraining/iter_0568125
-bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-18n4g-512k.yaml" 2,16
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k.yaml" 3,16
 ```
 
 Precedence is: an explicit `checkpointing.pretrained_checkpoint.path=...` command-line override,
@@ -63,7 +63,7 @@ Use a fresh output directory when comparing starting checkpoint versions.
 - `MOUNTS` maps the repository to `/opt/nemo-rl` (Ray workers import NeMo RL, Bridge and Core from there) and adds
   `/lustre/fsw` and `/scratch/fsw` (checkpoint, model, tokenizer and data paths in the recipes).
 - W&B is on (base recipe). Without W&B credentials, add `logger.wandb_enabled=false`.
-- The 18-node and 144-node recipes save a checkpoint to `/data/nemorl-runs/...` every 100 steps. Mount that path, or add
+- The 19-node and 144-node recipes save a checkpoint to `/data/nemorl-runs/...` every 100 steps. Mount that path, or add
   `checkpointing.checkpoint_dir=<path>` or `checkpointing.enabled=false`. The smoke does not save.
 - Logs: `<repository>/<job id>-logs/`. TensorBoard: `logs/<recipe name>/exp_*/tensorboard/`.
 - The shared views retain per-expert chunks from pretraining, avoiding the old `rf2` view's full-tensor
@@ -72,5 +72,5 @@ Use a fresh output directory when comparing starting checkpoint versions.
   metadata hashes and tensor-link targets; GPU tests were not repeated after publication.
   See the [checkpoint study](http://10.57.213.224:8765/reports/nm4-vlm/post_training/pretrain_ckpt_load.md).
   Loading at 144 nodes has not been measured with these views.
-- Reference (AGA, rl-gym.73975125): smoke 20/20, about 9.2 s per update; 18 nodes with `sft.max_num_steps=100`:
+- Historical reference (AGA, rl-gym.73975125): smoke 20/20, about 9.2 s per update; the previous 18-node layout with `sft.max_num_steps=100`:
   10.12 s per update (mean of updates 11-100).
