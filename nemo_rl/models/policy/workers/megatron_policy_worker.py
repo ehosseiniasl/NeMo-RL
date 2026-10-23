@@ -64,7 +64,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss.interfaces import SEQ_LOGPROB_KEEP_MASK_KEY, LossFunction
-from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn, NLLLossFn
 from nemo_rl.algorithms.loss.utils import rescale_loss_metrics
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data.energon.mimo_image_split import (
@@ -2465,14 +2465,20 @@ class MegatronPolicyWorkerImpl(
         state["num_chunks"] = 1
         state["total_num_microbatches"] = num_microbatches
 
-        # One schedule invocation carries the whole step, so the loss
-        # denominators are known before the forward and the loss can apply
-        # them itself. The streaming path cannot do that -- it trains on raw
-        # sums and rescales the gradients at finish -- but it also nulls
-        # mcore's end-of-schedule gradient finalization, which MIMO leaves in
-        # place. Here the data-parallel reduce has already happened by the time
-        # the step is closed, too late for anything to rescale into it.
-        global_valid_seqs, global_valid_toks = self._reduce_mimo_valid_counts(data)
+        # SFT keeps its loss in the language model, as Bridge trains MIMO. A
+        # loss that needs the logits gets the post-processor and the step's
+        # denominators up front: MCore reduces the gradients when the schedule
+        # ends, so nothing can rescale them at finish.
+        post_processing_fn = global_valid_seqs = global_valid_toks = None
+        # SFT leaves post_processing_fn=None to use the language model's loss.
+        if type(state["loss_fn"]) is not NLLLossFn:
+            global_valid_seqs, global_valid_toks = self._reduce_mimo_valid_counts(data)
+            post_processing_fn = LossPostProcessor(
+                loss_fn=state["loss_fn"],
+                cfg=self.cfg,
+                num_microbatches=num_microbatches,
+                sampling_params=self.sampling_params,
+            )
         state["global_valid_seqs"] = global_valid_seqs
         state["global_valid_toks"] = global_valid_toks
 
@@ -2483,12 +2489,7 @@ class MegatronPolicyWorkerImpl(
             seq_length=forward_length,
             mbs=micro_batch_size,
             mimo_runtime=self.mimo_runtime,
-            post_processing_fn=LossPostProcessor(
-                loss_fn=state["loss_fn"],
-                cfg=self.cfg,
-                num_microbatches=num_microbatches,
-                sampling_params=self.sampling_params,
-            ),
+            post_processing_fn=post_processing_fn,
             sampling_params=self.sampling_params,
             global_valid_seqs=global_valid_seqs,
             global_valid_toks=global_valid_toks,
@@ -2835,12 +2836,21 @@ class MegatronPolicyWorkerImpl(
             # the empty shape; the controller reads the language role's result.
             global_loss = torch.zeros(())
             all_mb_metrics: dict[str, list[Any]] = {}
-            if is_language_role:
-                mb_metrics = state["mimo_losses_reduced"]
-                if not mb_metrics:
-                    raise RuntimeError(
-                        "The MIMO language role produced no loss metrics."
-                    )
+            mb_metrics = state["mimo_losses_reduced"]
+            if is_language_role and not mb_metrics:
+                raise RuntimeError("The MIMO language role produced no loss metrics.")
+            if is_language_role and type(state["loss_fn"]) is NLLLossFn:
+                # Bridge's loss: each DP x CP rank holds the loss sum and token count
+                # of its own tokens; the reduced mean is the step loss on every lane.
+                from megatron.bridge.training.megatron_mimo_step import (
+                    reduce_mimo_losses,
+                )
+
+                global_loss = reduce_mimo_losses(
+                    mb_metrics, self.mimo_runtime.local_pg_collection
+                )["lm loss"]
+                all_mb_metrics = {"lr": [curr_lr], "wd": [curr_wd]}
+            elif is_language_role:
                 # No rescale pass here, unlike the streaming path: the loss was
                 # given the step's true denominators, so these are final. Every
                 # CP rank of a lane holds the whole lane loss (logprobs are

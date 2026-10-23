@@ -550,8 +550,13 @@ class TestTrainMicrobatch:
 
         def schedule(**kwargs):
             assert w.model.config.mtp_grad_scale_func is None
-            assert kwargs["post_processing_fn"] is not None
-            assert kwargs["global_valid_toks"].item() == 128.0
+            # SFT keeps its loss in the model and needs no counts beforehand.
+            if sft:
+                assert kwargs["post_processing_fn"] is None
+                assert kwargs["global_valid_toks"] is None
+            else:
+                assert kwargs["post_processing_fn"] is not None
+                assert kwargs["global_valid_toks"].item() == 128.0
             if fails:
                 raise RuntimeError("schedule failed")
             return []
@@ -569,7 +574,7 @@ class TestTrainMicrobatch:
                     state, _fake_batch(), num_microbatches=2, sequence_length=16
                 )
         assert w.model.config.mtp_grad_scale_func is None
-        w._reduce_mimo_valid_counts.assert_called_once()
+        assert w._reduce_mimo_valid_counts.call_count == (0 if sft else 1)
 
     @pytest.mark.parametrize(
         (
@@ -753,6 +758,7 @@ class TestFinish:
         state = {
             "gbs": 1,
             "total_num_microbatches": 2,
+            "loss_fn": w._test_loss_fn,
             "global_valid_seqs": torch.tensor(4.0),
             "global_valid_toks": torch.tensor(10.0),
             "mimo_losses_reduced": [{"loss": 0.25}, {"loss": 0.5}],
@@ -794,6 +800,7 @@ class TestFinish:
         state = {
             "gbs": 1,
             "total_num_microbatches": 1,
+            "loss_fn": w._test_loss_fn,
             "mimo_losses_reduced": [{"loss": 0.25}],
             "global_valid_seqs": torch.tensor(1.0),
             "global_valid_toks": torch.tensor(4.0),
@@ -804,6 +811,43 @@ class TestFinish:
         agg = mock_module_symbols["agg"]
         agg.assert_called_once()
         assert agg.call_args.kwargs["data_parallel_group"] is dp_group
+
+    def test_mimo_sft_reports_the_in_model_loss_over_language_dp_cp(
+        self, mock_module_symbols
+    ):
+        """Each CP rank reports the loss sum and token count of its own tokens."""
+        from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        dp_cp_group = object()
+        w.mimo_runtime = SimpleNamespace(
+            active_module_name=MIMO_LANGUAGE_MODULE_KEY,
+            local_pg_collection=SimpleNamespace(dp_cp=dp_cp_group),
+            schedulers={MIMO_LANGUAGE_MODULE_KEY: w.scheduler},
+        )
+        w._assemble_step_metrics = MagicMock(return_value={})
+        w._collect_mtp_metrics = MagicMock()
+        state = {
+            "gbs": 1,
+            "total_num_microbatches": 2,
+            "loss_fn": NLLLossFn(),
+            "mimo_losses_reduced": [
+                {"lm loss": torch.tensor([3.0, 4.0])},
+                {"lm loss": torch.tensor([6.0, 8.0])},
+            ],
+        }
+
+        w._finish_train_step_body(state)
+
+        mock_module_symbols["agg"].assert_not_called()
+        all_reduce = mock_module_symbols["all_reduce"]
+        assert all_reduce.call_args.kwargs["group"] is dp_cp_group
+        metrics = w._assemble_step_metrics.call_args.kwargs
+        torch.testing.assert_close(metrics["global_loss"], torch.tensor(0.75))
+        assert metrics["all_mb_metrics"] == {"lr": [1e-4], "wd": [0.01]}
 
     def _setup_open_step(self, mock_module_symbols, loss_type):
         w = _make_worker(loss_type)
@@ -836,6 +880,7 @@ class TestFinish:
         w._train_step_state = {
             "gbs": 4,
             "total_num_microbatches": 2,
+            "loss_fn": w._test_loss_fn,
             "global_valid_seqs": torch.tensor(4.0),
             "global_valid_toks": torch.tensor(8.0),
             "mimo_losses_reduced": [{"loss": 0.5}, {"loss": 1.0}],
@@ -906,6 +951,7 @@ class TestFinish:
             w._train_step_state = {
                 "gbs": 4,
                 "total_num_microbatches": 4,
+                "loss_fn": w._test_loss_fn,
                 "global_valid_seqs": torch.tensor(2.0),
                 "global_valid_toks": torch.tensor(4.0),
                 "mimo_losses_reduced": ([{"loss": 0.5}] if role == "language" else []),
