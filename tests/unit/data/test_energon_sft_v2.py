@@ -630,7 +630,8 @@ def test_single_owner_keeps_pixels_local_and_releases_both_views(release, role) 
         return
     language_meta = envelope.role_metas["language"]
     assert not is_local_batch_meta(language_meta)
-    assert language_meta.partition_id != envelope.meta.partition_id
+    assert language_meta.partition_id == "sft_v2_train_encoder_dp0_language"
+    assert language_meta.sample_ids == ["sft_v2_train_encoder_dp0_batch0_row0"]
     assert language_meta.sequence_lengths == envelope.meta.sequence_lengths
     assert language_meta.extra_info["pad_to_multiple"] == 2
     published = remote.put_samples.call_args.kwargs["fields"]

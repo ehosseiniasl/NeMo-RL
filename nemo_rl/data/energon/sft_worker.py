@@ -620,9 +620,8 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         )
         split = "val" if validation else "train"
         role = self._sft_partition_role()
-        partition_id = (
-            f"sft_v2_{split}{role}_dp{self._sft_logical_rank}_batch{batch_index}"
-        )
+        prefix = f"sft_v2_{split}{role}_dp{self._sft_logical_rank}"
+        partition_id = f"{prefix}_batch{batch_index}"
         sample_ids = [f"{partition_id}_row{row}" for row in range(batch_size)]
         # Source IDs are controller metadata carried by the envelope and tags.
         # Policy workers do not consume them, and replica broadcasts reject
@@ -676,7 +675,8 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         role_metas = {}
         if publish_language:
             language_client = super()._require_dp_client()
-            language_partition = f"{partition_id}_language"
+            # One partition per replica, so the TQ schema warm-up runs only once.
+            language_partition = f"{prefix}_language"
             publish_phase_started = time.monotonic()
             language_client.register_partition(
                 partition_id=language_partition,
