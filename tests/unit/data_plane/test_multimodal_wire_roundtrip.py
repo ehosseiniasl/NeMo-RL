@@ -384,6 +384,7 @@ def _stub_tq_policy(monkeypatch, captured: dict[str, KVBatchMeta]):
 
     pol = object.__new__(_StubTQPolicy)
     pol.cfg = {}
+    pol.mimo_config = None
     pol._router_replay_enabled = False
     pol._opd_full_field = None  # opd_full off, as __init__ leaves it
     pol._opd_full_teacher_index_field = None

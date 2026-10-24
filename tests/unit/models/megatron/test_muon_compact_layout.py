@@ -1,5 +1,6 @@
 """Check compact-layout wiring before the paired NM4 production experiments."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -50,17 +51,20 @@ def test_bridge_default_preserves_padded_layout(monkeypatch):
 @pytest.mark.parametrize(
     "distributed,layerwise", [(False, True), (False, False), (True, True)]
 )
-def test_nm4_compact_configuration_validation(distributed, layerwise):
+def test_nm4_compact_configuration_validation(distributed, layerwise, monkeypatch):
     from omegaconf import OmegaConf
 
     from nemo_rl.algorithms.sft_v2 import MasterConfig
     from nemo_rl.models.megatron.setup import setup_model_config
     from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
+    # The recipe also references precision configs relative to the repository root.
+    monkeypatch.chdir(Path(__file__).resolve().parents[4])
     register_omegaconf_resolvers()
     data = OmegaConf.to_container(
         load_config(
-            "examples/configs/sft_v2_tests/nm4_generalist_128n_mxfp8_cp64ep64_gbs32_compactmuon_nooffload.yaml"
+            Path(__file__).resolve().parents[4]
+            / "examples/configs/sft_v2_tests/nm4_generalist_128n_mxfp8_cp64ep64_gbs32_compactmuon_nooffload.yaml"
         ),
         resolve=True,
     )

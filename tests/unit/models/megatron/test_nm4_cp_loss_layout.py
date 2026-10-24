@@ -59,8 +59,9 @@ def _check_layout_loss(
         "max_seqlen": torch.tensor([192], dtype=torch.int32, device="cuda"),
     }
     cfg = yaml.safe_load(
-        Path(
-            "examples/configs/sft_v2_tests/nm4_generalist_16n_mxfp8_cp64ep64_gbs4.yaml"
+        (
+            Path(__file__).resolve().parents[4]
+            / "examples/configs/sft_v2_tests/nm4_generalist_16n_mxfp8_cp64ep64_gbs4.yaml"
         ).read_text()
     )
     overrides = cfg["policy"]["megatron_cfg"]["model_overrides"]
