@@ -92,7 +92,9 @@ from nemo_rl.distributed.virtual_cluster import (
     TOPO_RANK_UNKNOWN,
     ClusterConfig,
     RayVirtualCluster,
+    get_node_block_counts,
     get_ray_cluster_topology,
+    mimo_grpo_node_constraints,
     prepare_segment_topology,
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
@@ -1277,7 +1279,24 @@ def setup(
         node_resource_constraints = None
         inference_node_resource_constraints = None
         inference_segment_size = None
-        if segment_size is not None:
+        mimo = (policy_config.get("megatron_cfg") or {}).get("mimo")
+        if mimo is not None and get_node_block_counts():
+            if train_gpus_per_node != inference_gpus_per_node:
+                raise ValueError(
+                    "MIMO node-block placement requires separate full-node fleets."
+                )
+            node_resource_constraints, inference_node_resource_constraints = (
+                mimo_grpo_node_constraints(
+                    mimo,
+                    train_nodes=train_nodes,
+                    generation_nodes=inference_nodes,
+                    gpus_per_node=train_gpus_per_node,
+                    segment_size=segment_size,
+                )
+            )
+            # Exact constraints already select segments; encoder nodes are exempt.
+            segment_size = None
+        elif segment_size is not None:
             topology = get_ray_cluster_topology()
             num_alive_nodes = len(topology)
             required_nodes = train_nodes + inference_nodes

@@ -115,6 +115,8 @@ from nemo_rl.distributed.virtual_cluster import (
     RayVirtualCluster,
     _get_free_port_local,
     _get_node_ip_local,
+    get_node_block_counts,
+    mimo_grpo_node_constraints,
     prepare_segment_topology,
     reserve_disjoint_clusters,
 )
@@ -527,7 +529,21 @@ def _build_clusters(
     train_segment_size = None
     inference_segment_size = None
     teacher_topology = None
-    if segment_size is not None:
+    mimo = (master_config.policy.get("megatron_cfg") or {}).get("mimo")
+    if mimo is not None and get_node_block_counts():
+        if teacher_nodes or train_gpus_per_node != inference_gpus_per_node:
+            raise ValueError(
+                "MIMO node-block placement requires full-node policy/generation fleets "
+                "without separate teacher nodes."
+            )
+        train_constraints, inference_constraints = mimo_grpo_node_constraints(
+            mimo,
+            train_nodes=train_nodes,
+            generation_nodes=inference_nodes,
+            gpus_per_node=train_gpus_per_node,
+            segment_size=segment_size,
+        )
+    elif segment_size is not None:
         if policy_nodes == 1:
             # Train and inference intentionally split one physical node by GPU.
             shared_constraints, remaining_ids, topology = prepare_segment_topology(

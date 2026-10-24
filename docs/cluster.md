@@ -266,8 +266,10 @@ GPUS_PER_NODE=4 \
 sbatch $COMPONENT --nodes=2 --segment=2 : $COMPONENT --nodes=16 --segment=16 ray.sub
 ```
 
-- `cluster.num_nodes` is the GPU-node total of all components, and
-  `cluster.segment_size` must be `null`.
+- `cluster.num_nodes` is the GPU-node total of all components. For the SFT v2
+  block placement shown above, `cluster.segment_size` must be `null`. MIMO GRPO
+  can use a non-null segment size for its shared language/generation block
+  (see below).
 - With `DEDICATED_RAY_HEAD=1`, give the head its own 1-node component first and
   leave it out of `cluster.num_nodes`:
   `sbatch $COMPONENT --nodes=1 : $COMPONENT --nodes=2 --segment=2 : $COMPONENT --nodes=16 --segment=16 ray.sub`.
@@ -281,9 +283,40 @@ sbatch $COMPONENT --nodes=2 --segment=2 : $COMPONENT --nodes=16 --segment=16 ray
 - Every GPU component must use the same node type (same GPUs and CPUs per node):
   `ray.sub` reads the CPU count and GPU GRES from one component only.
 - The sandbox sidecar and the `attach.sh` worker shells cover component 0 only.
-- Only SFT v2 places ranks by node block (one block per component). Other
-  algorithms (GRPO, DPO, distillation, ...) run on a heterogeneous job but place
-  ranks as in a normal job, and log a warning that the node blocks are ignored.
+- SFT v2 and MIMO GRPO use node blocks for placement. Non-MIMO GRPO and other
+  algorithms (DPO, distillation, ...) retain normal-job placement and log a
+  warning that the node blocks are ignored.
+
+#### MIMO GRPO: separate encoder and shared language/generation blocks
+
+Both standard and single-controller GRPO support two GPU node blocks for MIMO:
+one for `images`, and one shared by `language` and generation. Ascending block
+order follows the modules' ascending `rank_offset` values, as in SFT. Module
+rank spans must be contiguous and cover whole nodes. The encoder block must
+contain exactly the encoder nodes; the shared block must contain the language
+nodes plus generation nodes.
+
+`cluster.segment_size` is measured in **nodes** and applies only when selecting
+disjoint language and generation fleets from the shared block. It does not
+constrain the encoder block. With `null`, the fleets still stay in their assigned
+blocks, but segment selection is disabled.
+
+For example,
+[`grpo_clevr_9n_mimo_cp4_8k_het.yaml`](../examples/configs/nm4_nano_rl/grpo_clevr_9n_mimo_cp4_8k_het.yaml)
+uses 4 GPUs per node, 4 language nodes at rank offset 0, 1 encoder node at rank
+offset 16, and 4 generation nodes. Its `cluster.segment_size: 4` selects separate
+four-node segments for language and generation. Submit the shared block first:
+
+```sh
+COMMAND="uv run ./examples/run_grpo_single_controller.py --config examples/configs/nm4_nano_rl/grpo_clevr_9n_mimo_cp4_8k_het.yaml" \
+CONTAINER=YOUR_CONTAINER \
+MOUNTS="$PWD:$PWD" \
+GPUS_PER_NODE=4 \
+sbatch $COMPONENT --nodes=8 --segment=4 : $COMPONENT --nodes=1 ray.sub
+```
+
+The encoder component has no explicit Slurm segment requirement. Non-MIMO
+recipes keep their existing placement behavior.
 
 #### Choosing a layout
 

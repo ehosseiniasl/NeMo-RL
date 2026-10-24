@@ -17,7 +17,7 @@ import random
 import socket
 import sys
 import time
-from typing import NamedTuple, Optional, Sequence
+from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
 
 import ray
 from pydantic import BaseModel
@@ -34,6 +34,9 @@ from nemo_rl.telemetry.instrumentation import (
     setup_span,
 )
 from nemo_rl.utils.venvs import add_hf_modules_cache_to_pythonpath
+
+if TYPE_CHECKING:
+    from nemo_rl.models.megatron.mimo import MIMOSFTConfig
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -836,6 +839,133 @@ def get_node_block_counts() -> dict[int, int]:
     return dict(sorted(counts.items()))
 
 
+def mimo_grpo_node_constraints(
+    mimo: "dict | MIMOSFTConfig",
+    *,
+    train_nodes: int,
+    generation_nodes: int,
+    gpus_per_node: int,
+    segment_size: int | None,
+) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    """Place a MIMO encoder block beside a shared language/generation block.
+
+    Slurm owns block allocation. The optional cluster segment size applies
+    only to language/generation selection. Exact node constraints split the block without
+    allowing Ray to swap encoder and language ranks during topology sorting.
+    """
+    parallelism = mimo["parallelism"] if isinstance(mimo, dict) else mimo.parallelism
+    modules = parallelism["module_parallelisms"]
+    if set(modules) != {"language", "images"}:
+        raise ValueError("MIMO block placement requires language and images modules.")
+    role_nodes = {}
+    offset = 0
+    for role, module in sorted(
+        modules.items(), key=lambda item: item[1]["rank_offset"]
+    ):
+        size = (
+            module["tensor_model_parallel_size"]
+            * module["pipeline_model_parallel_size"]
+            * module["context_parallel_size"]
+            * module["data_parallel_size"]
+        )
+        if size <= 0 or size % gpus_per_node or module["rank_offset"] != offset:
+            raise ValueError(
+                "MIMO rank spans must be contiguous and cover whole nodes."
+            )
+        role_nodes[role] = size // gpus_per_node
+        offset += size
+    if sum(role_nodes.values()) != train_nodes:
+        raise ValueError("MIMO rank spans do not match the training node count.")
+    encoder_dp = modules["images"]["data_parallel_size"]
+    language_dp = modules["language"]["data_parallel_size"]
+    if encoder_dp < language_dp or encoder_dp % language_dp:
+        raise ValueError("MIMO encoder DP must be a positive multiple of language DP.")
+
+    nodes = {
+        node["NodeID"]: node
+        for node in ray.nodes()
+        if node.get("Alive")
+        and node.get("Resources", {}).get("GPU", 0) >= gpus_per_node
+    }
+    blocks = {}
+    for nid, info in nodes.items():
+        labels = [
+            int(key.removeprefix("node_block_"))
+            for key, value in info["Resources"].items()
+            if key.startswith("node_block_") and value > 0
+        ]
+        if len(labels) != 1:
+            raise ValueError("Each MIMO node must belong to exactly one node block.")
+        blocks.setdefault(labels[0], []).append(nid)
+    if len(blocks) != len(role_nodes):
+        raise ValueError("MIMO placement requires one node block per module rank span.")
+    # As in SFT, ascending block order follows ascending module rank offsets.
+    # Only the language block includes additional nodes reserved for generation.
+    role_blocks = dict(zip(role_nodes, sorted(blocks)))
+    encoder_block = role_blocks["images"]
+    shared_block = role_blocks["language"]
+    encoder_ids = [
+        n
+        for n, info in nodes.items()
+        if info["Resources"].get(f"node_block_{encoder_block}", 0) > 0
+    ]
+    shared_ids = [
+        n
+        for n, info in nodes.items()
+        if info["Resources"].get(f"node_block_{shared_block}", 0) > 0
+    ]
+    if set(encoder_ids) & set(shared_ids):
+        raise ValueError("A Ray node belongs to both MIMO placement blocks.")
+    if (
+        len(encoder_ids) != role_nodes["images"]
+        or len(shared_ids) != role_nodes["language"] + generation_nodes
+    ):
+        raise ValueError(
+            "MIMO node-block sizes do not match encoder/language/generation counts."
+        )
+    topology = get_ray_cluster_topology()
+    shared_topology = {n: topology[n] for n in shared_ids}
+    selected = {}
+    if segment_size is not None and (
+        type(segment_size) is not int or segment_size <= 0
+    ):
+        raise ValueError(
+            "cluster.segment_size must be a positive number of nodes or null."
+        )
+    for role, count in [
+        ("language", role_nodes["language"]),
+        ("generation", generation_nodes),
+    ]:
+        if segment_size is None:
+            ordered = sorted(shared_topology, key=lambda n: (shared_topology[n], n))
+            selected[role], remaining = ordered[:count], ordered[count:]
+        else:
+            selected[role], remaining = select_segment_nodes(
+                shared_topology, segment_size, count
+            )
+        shared_topology = {n: shared_topology[n] for n in remaining}
+    selected["images"] = sorted(encoder_ids, key=lambda n: (topology[n], n))
+    training_ids = [n for role in role_nodes for n in selected[role]]
+    constraints = []
+    for ids in [training_ids, selected["generation"]]:
+        fleet = []
+        for n in ids:
+            key = "node:" + nodes[n]["NodeManagerAddress"]
+            if nodes[n]["Resources"].get(key, 0) <= 0:
+                raise ValueError(
+                    f"Ray node {n} does not advertise its node resource {key}."
+                )
+            fleet.append({key: 0.001})
+        constraints.append(fleet)
+    logger.info(
+        "MIMO placement: language=%s encoder=%s generation=%s",
+        selected["language"],
+        selected["images"],
+        selected["generation"],
+    )
+    return constraints[0], constraints[1]
+
+
 def node_block_constraints(
     block_node_counts: dict[int, int],
     num_nodes: int,
@@ -1358,6 +1488,18 @@ class RayVirtualCluster:
             f"into each domain's node count and that node_resource_constraints are set "
             f"to pin nodes to complete segments before creating this cluster."
         )
+        if self.node_resource_constraints and all(
+            any(key.startswith("node:") for key in constraint)
+            for constraint in self.node_resource_constraints
+        ):
+            # Explicit node order defines MIMO rank spans. Retain topology's
+            # GPU order within each node, but never sort across those spans.
+            logical_nodes = [
+                node
+                for node, count in enumerate(self._bundle_ct_per_node_list)
+                for _ in range(count)
+            ]
+            reordered_bundle_indices.sort(key=lambda index: logical_nodes[index])
         return reordered_bundle_indices
 
     def get_topology_sorted_pg_indices(self) -> list[int]:

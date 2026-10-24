@@ -1,0 +1,38 @@
+# Two Slurm hetgroups: 8 shared nodes with --segment=4, then 1 encoder node.
+# Language: 16 GPUs TP1/CP4/DP4/EP8; encoder: 4 GPUs DP4.
+# Remaining 4 nodes run vLLM TP2. Other settings inherit the 8-node CLEVR CI.
+defaults: ../nm4_CI/grpo_clevr_8n_mimo_cp2_8k.yaml
+cluster:
+  num_nodes: 9
+  gpus_per_node: 4
+  segment_size: 4
+checkpointing:
+  pretrained_checkpoint:
+    path: /scratch/fsw/portfolios/nemotron/projects/nemotron_sw_pre/users/sauramishra/nt4-nano/models/nt4-nano-sft-mimo-bridge
+    format: megatron_bridge
+policy:
+  model_name: /scratch/fsw/portfolios/nemotron/projects/nemotron_sw_pre/users/sauramishra/nt4-nano/models/nt4-nano-sft-vllm
+  tokenizer:
+    name: /scratch/fsw/portfolios/nemotron/projects/nemotron_sw_pre/users/sauramishra/nt4-nano/models/processor
+  generation:
+    vllm_cfg:
+      env_vars:
+        # Match dense MCore attention independently of the inherited CI recipe.
+        VLLM_SDSA_CONFIG: '{"debug_full_attention": true}'
+  megatron_cfg:
+    context_parallel_size: 4
+    mimo:
+      parallelism:
+        module_parallelisms:
+          language:
+            context_parallel_size: 4
+            data_parallel_size: 4
+            rank_offset: 0
+          images:
+            data_parallel_size: 4
+            rank_offset: 16
+logger:
+  wandb:
+    entity: nvidia
+    project: nemo-rl-nt4nano
+    name: nt4-clevr-9n-mimo-cp4-het
