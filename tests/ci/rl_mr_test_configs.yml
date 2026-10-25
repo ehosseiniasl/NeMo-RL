@@ -1,0 +1,28 @@
+schema_version: 1
+configs:
+  - name: rl_mr_unit_model
+    test_type: unit
+    group: model
+    timeout_minutes: 60
+    gpus_per_script: 4
+    max_concurrent_scripts: 1
+    scripts:
+      - tools/run_changed_unit_tests.sh
+
+  - name: rl_mr_unit_data
+    test_type: unit
+    group: data
+    timeout_minutes: 60
+    gpus_per_script: 4
+    max_concurrent_scripts: 1
+    scripts:
+      - tools/run_changed_unit_tests.sh
+
+  - name: rl_mr_unit_other
+    test_type: unit
+    group: other
+    timeout_minutes: 60
+    gpus_per_script: 4
+    max_concurrent_scripts: 1
+    scripts:
+      - tools/run_changed_unit_tests.sh

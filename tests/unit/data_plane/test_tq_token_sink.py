@@ -35,12 +35,18 @@ nemo_gym = pytest.importorskip("nemo_gym.token_id_capture.staging")
 
 # The request-metadata keys the Megatron chat endpoint writes for the prompt
 # preparer; the tests below play that endpoint.
-from megatron.core.inference.inference_request import (  # noqa: E402
-    PREFIX_EOS_TOKEN_ID_FIELD,
-    PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
-    PREFIX_MEDIA_COUNT_FIELD,
-    PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
-)
+try:
+    from megatron.core.inference.inference_request import (  # noqa: E402
+        PREFIX_EOS_TOKEN_ID_FIELD,
+        PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
+        PREFIX_MEDIA_COUNT_FIELD,
+        PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
+    )
+except ImportError as exc:
+    pytest.skip(
+        f"Megatron inference request metadata is unavailable: {exc}",
+        allow_module_level=True,
+    )
 from nemo_gym.token_id_capture.staging.protocols import (  # noqa: E402
     StagingSink as TokenSinkProtocol,
 )

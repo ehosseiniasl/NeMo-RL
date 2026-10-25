@@ -23,6 +23,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
+# Collection happens before pytest applies the mcore marker filter.
+pytest.importorskip("megatron.bridge")
+
 pytestmark = pytest.mark.mcore
 
 from megatron.core.pipeline_parallel import bridge_communicator  # noqa: E402

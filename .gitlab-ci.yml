@@ -25,7 +25,7 @@ variables:
     description: "Slurm partition for NeMo-RL merge-request unit tests"
     value: "batch"
   TEST_IMAGE:
-    description: "Optional prebuilt image for NeMo-RL merge-request image builds"
+    description: "Optional prebuilt image for NeMo-RL merge-request tests"
     value: ""
   POSTTRAINING_SCRIPT_SUITE:
     description: "Post-Training script suite from tests/ci/posttraining_script_suites.yml"
@@ -126,7 +126,8 @@ rl_lint:
     TEST_NT4: "False"
     RL_CI_TRIGGER: "True"
 
-# Build a private RL image for each MR without running the RL test suite.
+# Build a private RL image for each MR, then run its selected unit-test suite.
+# A supplied TEST_IMAGE skips the image build but still runs the selected suite.
 # Read cache from the target branch first, then from this MR's previous build.
 rl_image_build_on_merge_request:
   extends: .rl_nemo_ci_bridge
@@ -138,8 +139,8 @@ rl_image_build_on_merge_request:
     BUILD_IMAGE_REF: "mr-$CI_MERGE_REQUEST_IID"
     BUILD_CACHE_FROM_REFS: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME,mr-$CI_MERGE_REQUEST_IID"
     USE_GYM_CONTAINER: "False"
-    TEST_NEMO_RL_MODULE: "False"
-    TESTS_TO_RUN_ON_THIS_COMMIT: "NONE"
+    TEST_NEMO_RL_MODULE: "True"
+    TESTS_TO_RUN_ON_THIS_COMMIT: "rl_mr_unit"
     TEST_REGEX_ON_THIS_COMMIT: "NONE"
     TEST_CLUSTER_REGEX: "$RL_MR_TEST_CLUSTER_REGEX"
     RL_CLUSTER_TAG: "$RL_MR_TEST_CLUSTER_REGEX"
@@ -147,7 +148,7 @@ rl_image_build_on_merge_request:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
 
-# Pushes to nt4-posttraining refresh its RL image, including MR merge commits.
+# Pushes to nt4-posttraining refresh its branch image, including MR merge commits.
 rl_image_build_on_branch_push:
   extends: .rl_nemo_ci_bridge
   variables:

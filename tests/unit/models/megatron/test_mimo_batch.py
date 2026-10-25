@@ -16,6 +16,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+# Collection happens before pytest applies the mcore marker filter.
+pytest.importorskip("megatron.bridge")
+
 from nemo_rl.data.energon.mimo_image_split import (
     assign_images_to_encoder_ranks,
     image_token_placement,

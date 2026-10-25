@@ -25,6 +25,11 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+
+# This test is collected by non-Megatron shards too; Energon is only available
+# in the mcore environment.
+pytest.importorskip("megatron.energon")
+
 from megatron.energon.errors import ErrorContext, FatalSampleError
 
 from nemo_rl.data.energon.mimo_image_split import (
