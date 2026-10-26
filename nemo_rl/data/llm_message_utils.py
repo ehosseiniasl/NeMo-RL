@@ -428,6 +428,21 @@ def batched_message_log_to_flat_message(
                 )
                 for value in values
             ]
+            if key == "pixel_values":
+                # Without dedup, flattening patchifies immediately; apply each
+                # conversation's sizes before its padded frame shape is lost.
+                for i, (value, seq) in enumerate(zip(aligned_values, sequenced_lists)):
+                    sizes = seq.get("imgs_sizes")
+                    if (
+                        value.preprocess_mode == "patchify"
+                        and not value.deduplication_enabled
+                        and isinstance(sizes, PackedTensor)
+                    ):
+                        aligned_values[i] = PackedTensor(
+                            [value.as_tensor(imgs_sizes=sizes.as_tensor(device="cpu"))],
+                            value.dim_to_pack,
+                            **value._preprocess_spec,
+                        )
             result[key] = PackedTensor.flattened_concat(aligned_values)
             continue
         if not values or not isinstance(values[0], Tensor):

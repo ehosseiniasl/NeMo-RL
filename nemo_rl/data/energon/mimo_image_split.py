@@ -313,7 +313,9 @@ def assign_microbatches_to_replicas(
     ]
 
 
-def _row_value(value: PackedTensor, row: int) -> Optional[torch.Tensor]:
+def _row_value(
+    value: PackedTensor, row: int, imgs_sizes: Optional[torch.Tensor] = None
+) -> Optional[torch.Tensor]:
     """Return one logical row as a tensor without copying a single segment."""
     row_value = value.slice([row])
     if len(row_value.tensors) == 1:
@@ -323,7 +325,7 @@ def _row_value(value: PackedTensor, row: int) -> Optional[torch.Tensor]:
         # Pixel rows are usually one pre-patchified [1, patches, features] segment.
         if value.preprocess_mode != "patchify" or tensor.ndim == 3:
             return tensor
-    return row_value.as_tensor()
+    return row_value.as_tensor(imgs_sizes=imgs_sizes)
 
 
 def _rebuilt(value: PackedTensor, rows: list[Optional[torch.Tensor]]) -> PackedTensor:
@@ -487,7 +489,7 @@ def select_encoder_shard_media(
             row_sizes = _row_value(sizes, row)
             row_frames = _row_value(frames, row)
             if (
-                _row_value(pixels, row) is None
+                _row_value(pixels, row, row_sizes) is None
                 or row_sizes is None
                 or row_frames is None
             ):
@@ -518,7 +520,7 @@ def select_encoder_shard_media(
         key: [] for key in SPLIT_MEDIA_KEYS if batch.get(key) is not None
     }
     for row in range(num_rows):
-        row_pixels = _row_value(pixels, row)
+        row_pixels = _row_value(pixels, row, _row_value(sizes, row))
         if row_pixels is None:
             for rows in selected.values():
                 rows.append(None)
