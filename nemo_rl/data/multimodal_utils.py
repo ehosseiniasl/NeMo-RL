@@ -402,7 +402,12 @@ def reassemble_packed_multimodal(
         )
 
 
-def _patchify_segments(segments: list[torch.Tensor], *, patch_dim: int) -> torch.Tensor:
+def _patchify_segments(
+    segments: list[torch.Tensor],
+    *,
+    patch_dim: int,
+    imgs_sizes: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Cut pixel segments into vision patches and pack them into one sequence.
 
     Each ``[N, channels, H, W]`` segment is processed at its native resolution
@@ -410,10 +415,40 @@ def _patchify_segments(segments: list[torch.Tensor], *, patch_dim: int) -> torch
     ``P²`` is the flattened patch width (``channels * patch_dim**2``). Blocks
     are packed along dimension zero, then a batch dimension is added to produce
     ``[1, total_C, P²]``. Already-patchified segments in that final layout are
-    accepted so repeated materialization is safe.
+    accepted so repeated materialization is safe. With raw pixels, optional
+    imgs_sizes selects each image's valid top-left region before patchification.
     """
     if patch_dim <= 0:
         raise ValueError(f"patch_dim must be positive, got {patch_dim}")
+
+    if imgs_sizes is not None:
+        if any(segment.ndim != 4 for segment in segments):
+            raise ValueError("imgs_sizes cropping requires raw [N, C, H, W] segments")
+        if imgs_sizes.ndim != 2 or imgs_sizes.shape[1] != 2:
+            raise ValueError("imgs_sizes must have shape [num_images, 2]")
+        image_total = sum(segment.shape[0] for segment in segments)
+        if imgs_sizes.shape[0] != image_total:
+            raise ValueError(
+                f"imgs_sizes describes {imgs_sizes.shape[0]} images but "
+                f"pixel_values holds {image_total}"
+            )
+        cropped = []
+        images = (image for segment in segments for image in segment)
+        for image, (height, width) in zip(images, imgs_sizes.tolist(), strict=True):
+            if (
+                height <= 0
+                or width <= 0
+                or height > image.shape[-2]
+                or width > image.shape[-1]
+            ):
+                raise ValueError(
+                    "imgs_sizes must fit inside each pixel_values frame "
+                    "and be positive; "
+                    f"got {(height, width)} for frame {tuple(image.shape[-2:])}"
+                )
+            cropped.append(image[:, :height, :width].unsqueeze(0))
+        # Views live only until patch concatenation; no per-frame storage copies.
+        segments = cropped
 
     patch_features = 3 * patch_dim**2
     flattened: list[torch.Tensor] = []
@@ -756,8 +791,21 @@ class PackedTensor:
         return copied
 
     def as_tensor(
-        self, device: torch.device | None = None, mode: str | None = None
+        self,
+        device: torch.device | None = None,
+        mode: str | None = None,
+        *,
+        imgs_sizes: torch.Tensor | None = None,
     ) -> Optional[torch.Tensor]:
+        """Materialize segments using the requested preprocessing mode.
+
+        Args:
+            imgs_sizes: Optional ``[num_images, 2]`` (height, width) of each
+                image's valid top-left region. In patchify mode, raw
+                ``[N, C, H, W]`` frames are cropped before cutting patches.
+                Already-patchified segments are unchanged; mixing raw and
+                already-patchified segments with sizes is unsupported.
+        """
         mode = mode or self.preprocess_mode
         if device is not None:
             # Move only non-None tensors to device, preserve Nones
@@ -776,9 +824,23 @@ class PackedTensor:
                 raise ValueError(
                     f"patchify requires dim_to_pack=0, got {self.dim_to_pack}"
                 )
-            return _patchify_segments(non_none_tensors, **self.preprocess_kwargs).to(
-                device
-            )
+            # Already-patchified segments cannot be matched to size rows.
+            raw_pixels = all(t.ndim == 4 for t in non_none_tensors)
+            if (
+                imgs_sizes is not None
+                and not raw_pixels
+                and any(t.ndim == 4 for t in non_none_tensors)
+            ):
+                raise ValueError(
+                    "pixel_values mixes raw and already-patchified segments "
+                    f"{[tuple(t.shape) for t in non_none_tensors]}; keep all "
+                    "segments raw so imgs_sizes can crop them before patchification"
+                )
+            return _patchify_segments(
+                non_none_tensors,
+                imgs_sizes=imgs_sizes if raw_pixels else None,
+                **self.preprocess_kwargs,
+            ).to(device)
 
         # Some multimodal processors produce a different shape per prompt,
         # such as dynamic-resolution images, variable-frame videos, or audio

@@ -225,10 +225,22 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                 if pixel_dtype is not None and k in self._PIXEL_DTYPE_CAST_KEYS:
                     v = v.to_dtype(pixel_dtype)
                 preprocess_mode = pixel_preprocess_mode if k == "pixel_values" else None
+                # Sizes follow the same logical rows as pixels through packing,
+                # deduplication and slicing. Resolve them only at materialization.
+                imgs_sizes = None
+                if (
+                    as_tensors
+                    and k == "pixel_values"
+                    and (preprocess_mode or v.preprocess_mode) == "patchify"
+                ):
+                    imgs_sizes = self.data.get("imgs_sizes")
+                    if isinstance(imgs_sizes, PackedTensor):
+                        imgs_sizes = imgs_sizes.as_tensor(device="cpu")
                 result[k] = (
                     v.as_tensor(
                         device="cpu" if k in HOST_MULTIMODAL_FIELDS else device,
                         mode=preprocess_mode,
+                        imgs_sizes=imgs_sizes,
                     )
                     if as_tensors
                     else v
