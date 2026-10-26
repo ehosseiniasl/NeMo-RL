@@ -21,6 +21,7 @@ from nemo_rl.data.energon.mimo_image_split import (
     apply_encoder_media_split,
     attach_mimo_media_output_counts,
     encoder_shard_for_rank,
+    select_encoder_shard_media,
 )
 from nemo_rl.data.multimodal_utils import (
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
@@ -311,3 +312,76 @@ def test_encoder_shard_for_rank_lays_ranks_out_in_lanes():
 def test_encoder_shard_for_rank_requires_a_whole_multiple():
     with pytest.raises(ValueError, match="multiple of"):
         encoder_shard_for_rank(dp_rank=0, dp_size=6, language_dp_size=4)
+
+
+@pytest.mark.parametrize("patchified", [False, True])
+@pytest.mark.parametrize("generations", [1, 16])
+def test_single_shard_preserves_shared_rollout_media(patchified, generations):
+    one = _two_image_rollout_batch(patchified=patchified)
+    attach_mimo_media_output_counts(one, patch_dim=NT4_PATCH_DIM)
+    batch = {
+        key: PackedTensor.concat([value.enable_deduplication()] * generations)
+        for key, value in one.items()
+    }
+    batch["input_ids"] = torch.full((generations, 2 * OUTPUTS_PER_IMAGE), 99)
+    selected = select_encoder_shard_media(
+        batch,
+        shard=EncoderShard(index=0, count=1),
+        patch_dim=NT4_PATCH_DIM,
+        temporal_patch_size=2,
+        frame_weight=165,
+        image_token_id=99,
+        row_groups=[(0, generations)],
+    )
+    for key in one:
+        # Identity preserves physical storage and provenance, not only values.
+        assert selected[key] is batch[key]
+        assert selected[key].deduplication_enabled
+        for row in range(generations):
+            torch.testing.assert_close(
+                selected[key].slice([row]).as_tensor(), one[key].as_tensor()
+            )
+
+
+def test_single_shard_still_checks_image_placeholders():
+    batch = _two_image_rollout_batch(patchified=False)
+    attach_mimo_media_output_counts(batch, patch_dim=NT4_PATCH_DIM)
+    batch["input_ids"] = torch.full((1, 2 * OUTPUTS_PER_IMAGE - 1), 99)
+    with pytest.raises(ValueError, match="placeholders"):
+        select_encoder_shard_media(
+            batch,
+            shard=EncoderShard(index=0, count=1),
+            patch_dim=NT4_PATCH_DIM,
+            temporal_patch_size=2,
+            frame_weight=165,
+            image_token_id=99,
+        )
+
+
+def test_single_shard_keeps_media_objects_after_a_wire_round_trip():
+    # GRPO workers receive media through TQ, which expands shared rows.
+    batch = {}
+    for key, value in _two_image_rollout_batch(patchified=False).items():
+        shared = PackedTensor.concat([value.enable_deduplication()] * 16)
+        nested, shapes = shared.to_wire()
+        batch[key] = PackedTensor.from_wire(
+            nested,
+            shapes,
+            preprocess_mode=shared.preprocess_mode,
+            preprocess_kwargs=shared.preprocess_kwargs,
+        )
+    received = dict(batch)
+    batch["input_ids"] = torch.full((16, 2 * OUTPUTS_PER_IMAGE), 99)
+    apply_encoder_media_split(
+        batch,
+        EncoderMediaSplit(
+            shard=EncoderShard(index=0, count=1),
+            patch_dim=NT4_PATCH_DIM,
+            temporal_patch_size=2,
+            frame_weight=165,
+            image_token_id=99,
+        ),
+        row_groups=[(0, 16)],
+    )
+    for key, value in received.items():
+        assert batch[key] is value

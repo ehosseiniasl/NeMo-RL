@@ -439,8 +439,10 @@ def select_encoder_shard_media(
     """Return the media fields of ``batch`` reduced to this shard's range per pack.
 
     ``batch`` is a prepared packed batch with one row per pack. Text fields are
-    not changed by the caller: every shard keeps the full token stream. Pixel
-    rows of the kept range are copied, so a batch carries only its own pixels.
+    not changed by the caller: every shard keeps the full token stream. With
+    more than one shard, each shard's pixel rows are copied, so a batch carries
+    only its own pixels. With one shard, the media fields are returned as they
+    are, without a copy.
     A pack with no media, or with fewer units than shards, gives empty rows.
 
     The placeholder check compares the whole pack: the sum of its output counts
@@ -571,6 +573,11 @@ def select_encoder_shard_media(
                         f"placeholders={placeholders}."
                     )
 
+        # One encoder per lane keeps all media, so return the media as is
+        # instead of copying every row.
+        if shard.count == 1:
+            continue
+
         start, end = row_ranges[row]
         if start == end:
             for rows in selected.values():
@@ -605,6 +612,8 @@ def select_encoder_shard_media(
             selected[MIMO_MEDIA_OUTPUT_COUNTS_KEY].append(
                 row_counts.reshape(-1)[start:end].clone()
             )
+    if shard.count == 1:
+        return {key: batch[key] for key in selected}
     return {key: _rebuilt(batch[key], rows) for key, rows in selected.items()}
 
 
