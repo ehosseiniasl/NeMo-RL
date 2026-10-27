@@ -67,7 +67,9 @@ def _encoder(
     role: str | None, dtype: torch.dtype | None = None
 ) -> Nemotron4MultiModalTaskEncoder:
     processor = SimpleNamespace(
-        tokenizer=SimpleNamespace(pad_token_id=0),
+        tokenizer=SimpleNamespace(
+            pad_token_id=0, convert_tokens_to_ids=lambda token: 18
+        ),
         apply_chat_template=lambda *args, **kwargs: "",
     )
     adapter = HFMultimodalSFTProcessorAdapter(

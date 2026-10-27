@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import json
 import logging
 import math
@@ -44,6 +45,8 @@ from nemo_rl.data.energon.multimodal.task_encoders.generic_sft import (
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import (
     MM_MARKER,
     NoTrainableTokensError,
+    _processor_image_token_id,
+    _token_id,
     tokenize_nemotron_conversation,
     validate_text_content,
 )
@@ -125,6 +128,15 @@ class NemotronVisualPlan:
     patch_sizes: tuple[tuple[int, int], ...]
     embedding_widths: tuple[int, ...]
     frame_timestamps: tuple[float, ...] = ()
+    # HF row delimiters are text tokens, not projected image embeddings.
+    row_widths: tuple[int, ...] = ()
+
+    @property
+    def num_visual_tokens(self) -> int:
+        return self.num_embeddings + sum(
+            width // row_width - 1
+            for width, row_width in zip(self.embedding_widths, self.row_widths)
+        )
 
     @property
     def num_embeddings(self) -> int:
@@ -346,28 +358,13 @@ def _render_compact_messages(
     return messages, occurrences
 
 
-def _token_id(tokenizer: Any, token: str) -> int:
-    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
-    if not callable(convert):
-        raise TypeError("Nemotron tokenizer must expose convert_tokens_to_ids().")
-    token_id = convert(token)
-    unknown_id = getattr(tokenizer, "unk_token_id", None)
-    if (
-        isinstance(token_id, bool)
-        or not isinstance(token_id, int)
-        or token_id < 0
-        or token_id == unknown_id
-    ):
-        raise ValueError(f"Nemotron tokenizer does not define token {token!r}.")
-    return token_id
-
-
 def _tokenize_nemotron_sample(
     sample: CanonicalSFTSample,
     messages: list[dict[str, Any]],
     *,
     processor: Any,
     prompt_format: str,
+    image_token_id: int,
 ) -> list[dict[str, Any]]:
     if sample.tools is not None:
         raise ValueError(
@@ -406,19 +403,25 @@ def _tokenize_nemotron_sample(
         ),
         assistant_turn_loss=assistant_turn_loss,
         complete_conversation=sample.messages,
+        image_token_id=image_token_id,
     )
 
 
 def _expand_visual_placeholders(
     message_log: list[dict[str, Any]],
-    occurrences: Sequence[tuple[int, tuple[int, ...]]],
+    visual_plans: Sequence[NemotronVisualPlan],
     *,
     image_token_id: int,
+    image_break_token_id: int | None = None,
 ) -> None:
     """Replace each compact visual token with its measured feature width."""
+    row_widths_by_message: defaultdict[int, list[int]] = defaultdict(list)
     widths_by_message: defaultdict[int, list[int]] = defaultdict(list)
-    for message_index, widths in occurrences:
-        widths_by_message[message_index].extend(widths)
+    for plan in visual_plans:
+        widths_by_message[plan.message_index].extend(plan.embedding_widths)
+        row_widths_by_message[plan.message_index].extend(
+            plan.row_widths or (0,) * len(plan.embedding_widths)
+        )
 
     for message_index, widths in widths_by_message.items():
         token_ids = message_log[message_index].get("token_ids")
@@ -451,20 +454,26 @@ def _expand_visual_placeholders(
         token_pieces: list[torch.Tensor] = []
         mask_pieces: list[torch.Tensor] = []
         start = 0
-        for position, width in zip(placeholder_positions, widths, strict=True):
+        row_widths = row_widths_by_message[message_index]
+        for position, width, row_width in zip(
+            placeholder_positions, widths, row_widths, strict=True
+        ):
             if width <= 0:
                 raise ValueError("Nemotron visual expansion widths must be positive.")
             token_pieces.append(token_ids[start:position])
-            token_pieces.append(
-                torch.full(
-                    (width,),
-                    image_token_id,
-                    dtype=token_ids.dtype,
-                    device=token_ids.device,
-                )
+            visual_tokens = torch.full(
+                (width,), image_token_id, dtype=token_ids.dtype, device=token_ids.device
             )
+            if row_width:
+                if image_break_token_id is None or width % row_width:
+                    raise ValueError("Invalid HF image row delimiter geometry.")
+                rows = visual_tokens.reshape(-1, row_width)
+                delimiters = rows.new_full((len(rows), 1), image_break_token_id)
+                # The compact placeholder already retains the final </img>.
+                visual_tokens = torch.cat((rows, delimiters), dim=1).flatten()[:-1]
+            token_pieces.append(visual_tokens)
             mask_pieces.append(token_loss_mask[start:position])
-            mask_pieces.append(token_loss_mask[position].expand(width))
+            mask_pieces.append(token_loss_mask[position].expand(len(visual_tokens)))
             start = position + 1
         token_pieces.append(token_ids[start:])
         mask_pieces.append(token_loss_mask[start:])
@@ -624,6 +633,41 @@ class _NemotronVisualProcessorAdapter:
         self.patch_dim = patch_dim
         self.temporal_patch_size = temporal_patch_size
         self.prompt_format = prompt_format
+        self._image_token_id = _processor_image_token_id(processor)
+        self._image_break_token_id: int | None = None
+        if prompt_format == "processor_chat_template":
+            if (
+                processor.patch_size != patch_dim
+                or processor.spatial_merge_size != 2
+                or temporal_patch_size != 1
+            ):
+                raise ValueError(
+                    "HF NM4 visual path requires matching patches, spatial merge 2, temporal patch 1."
+                )
+            size = processor.image_processor.size
+            self._hf_longest_edge = (
+                size["longest_edge"] if isinstance(size, dict) else size.longest_edge
+            )
+            self._image_break_token_id = _token_id(
+                processor.tokenizer, processor.image_break_token
+            )
+            self._hf_resize_shape = importlib.import_module(
+                type(processor.image_processor).__module__
+            ).get_resize_output_image_size
+            parameters = inspect.signature(self._hf_resize_shape).parameters
+            if {"height", "width", "longest_edge", "multiple"} <= parameters.keys():
+                self._hf_resize_uses_image = False
+            elif {
+                "input_image",
+                "size",
+                "patch_size",
+                "input_data_format",
+            } <= parameters.keys():
+                self._hf_resize_uses_image = True
+            else:
+                raise ValueError(
+                    f"Unsupported processor resize helper: {self._hf_resize_shape}"
+                )
         self.thinking_trace_format = thinking_trace_format
         self.relax_thinking_trace_check = relax_thinking_trace_check
         self.video_min_num_frames = video_min_num_frames
@@ -789,6 +833,84 @@ class _NemotronVisualProcessorAdapter:
             selections[media_index] = self._select_video_frames(ref)
         return selections
 
+    def _plan_hf_visual_occurrences(
+        self,
+        occurrences: Sequence[tuple[int, MediaRef]],
+        *,
+        video_selections: dict[int, _VideoSelection],
+        media_indexes: Sequence[int] | None,
+    ) -> tuple[NemotronVisualPlan, ...]:
+        """Plan HF geometry from media metadata, without decoding media.
+
+        Ignores the token budget and ``data_augment`` to match the HF processor.
+        """
+        merge = self.processor.spatial_merge_size
+        patch = self.processor.patch_size
+        plans = []
+        for index, (message_index, ref) in enumerate(occurrences):
+            media_index = index if media_indexes is None else media_indexes[index]
+            if ref.modality == "image":
+                height, width = (
+                    _required_metadata_int(ref, k) for k in ("height", "width")
+                )
+                timestamps = ()
+                count = 1
+            else:
+                height, width = (
+                    _required_metadata_int(ref, k)
+                    for k in ("video_height", "video_width")
+                )
+                if ref.modality == "video":
+                    timestamps = video_selections[media_index].timestamps
+                elif ref.modality == "video_frame":
+                    timestamp = _optional_metadata_float(ref, "timestamp")
+                    if timestamp is None:
+                        raise ValueError("Video frame requires timestamp metadata.")
+                    timestamps = (timestamp,)
+                else:
+                    raise ValueError(f"Unsupported visual modality {ref.modality!r}.")
+                count = len(timestamps)
+            if self._hf_resize_uses_image:
+                # The Pixtral helper only reads the shape; broadcasting avoids
+                # decoding media or allocating an image during cost planning.
+                shape_only_image = np.broadcast_to(
+                    np.zeros((), dtype=np.uint8), (3, height, width)
+                )
+                height, width = self._hf_resize_shape(
+                    input_image=shape_only_image,
+                    size=self._hf_longest_edge,
+                    patch_size=patch * merge,
+                    input_data_format="channels_first",
+                )
+            else:
+                height, width = self._hf_resize_shape(
+                    height=height,
+                    width=width,
+                    longest_edge=self._hf_longest_edge,
+                    multiple=patch * merge,
+                )
+            # Reject during preencode so Energon skips this row before packing.
+            if height < patch * merge or width < patch * merge:
+                raise ValueError(
+                    f"{ref.modality} resizes to {width}x{height}, which has no "
+                    "full patch row."
+                )
+            plans.append(
+                NemotronVisualPlan(
+                    message_index=message_index,
+                    media_index=media_index,
+                    modality=ref.modality,
+                    patch_sizes=((width // patch, height // patch),) * count,
+                    embedding_widths=(
+                        (height // (patch * merge)) * (width // (patch * merge)),
+                    )
+                    * count,
+                    frame_timestamps=timestamps,
+                    row_widths=(width // (patch * merge),) * count,
+                )
+            )
+        return tuple(plans)
+
     def _plan_visual_occurrences(
         self,
         occurrences: Sequence[tuple[int, MediaRef]],
@@ -798,7 +920,13 @@ class _NemotronVisualProcessorAdapter:
         data_augment: bool,
         media_indexes: Sequence[int] | None = None,
     ) -> tuple[NemotronVisualPlan, ...]:
-        """Port Megatron dynamic-resolution planning and joint budgeting."""
+        """Use HF processor geometry or legacy dynamic-resolution budgeting."""
+        if self.prompt_format == "processor_chat_template":
+            return self._plan_hf_visual_occurrences(
+                occurrences,
+                video_selections=video_selections,
+                media_indexes=media_indexes,
+            )
         image_processor = getattr(self.processor, "image_processor", None)
         min_num_patches = getattr(image_processor, "min_num_patches", None)
         max_num_patches = getattr(image_processor, "max_num_patches", None)
@@ -1086,6 +1214,7 @@ class _NemotronVisualProcessorAdapter:
             messages,
             processor=self.processor,
             prompt_format=self.prompt_format,
+            image_token_id=self._image_token_id,
         )
         flat_occurrences = [(0, ref) for _, ref in occurrences]
         length = sum(len(message["token_ids"]) for message in message_log)
@@ -1095,7 +1224,7 @@ class _NemotronVisualProcessorAdapter:
             num_tokens_available=self.max_sequence_length - length - 4,
             data_augment=bool(sample.__subflavors__.get("data_augment", False)),
         )
-        visual_embeddings = sum(plan.num_embeddings for plan in visual_plans)
+        visual_embeddings = sum(plan.num_visual_tokens for plan in visual_plans)
         compact_placeholders = sum(len(plan.embedding_widths) for plan in visual_plans)
         max_text_tokens = (
             self.packing_sequence_length - visual_embeddings + compact_placeholders
@@ -1295,7 +1424,11 @@ class _NemotronVisualProcessorAdapter:
                 value = value[0]
             if isinstance(value, (bytes, bytearray, memoryview)):
                 with Image.open(BytesIO(bytes(value))) as image:
-                    images = [image.convert("RGB")]
+                    images = [
+                        image.copy()
+                        if self.prompt_format == "processor_chat_template"
+                        else image.convert("RGB")
+                    ]
             elif isinstance(value, str):
                 images = [resolve_to_image(value)]
             elif isinstance(value, Image.Image):
@@ -1384,6 +1517,21 @@ class _NemotronVisualProcessorAdapter:
         ):
             width = patch_width * self.patch_dim
             height = patch_height * self.patch_dim
+            if self.prompt_format == "processor_chat_template":
+                # Honor processor-level overrides (Pixtral multiplies the
+                # resize patch size by its spatial merge factor here).
+                processed, _ = self.processor._process_images(
+                    images=[image], return_tensors="pt"
+                )
+                tensor = processed["pixel_values"][0]
+                if tuple(tensor.shape[-2:]) != (height, width):
+                    raise ValueError(
+                        f"HF image preprocessing gave {tuple(tensor.shape[-2:])}, "
+                        f"but the saved visual plan expects {(height, width)}."
+                    )
+                pixels.append(tensor)
+                sizes.append((height, width))
+                continue
             resized = image.convert("RGB").resize((width, height))
             array = np.array(resized, copy=True)
             tensor = (
@@ -1500,22 +1648,20 @@ class _NemotronVisualProcessorAdapter:
         inputs_by_message: defaultdict[int, defaultdict[str, list[PackedTensor]]] = (
             defaultdict(lambda: defaultdict(list))
         )
-        visual_occurrences: list[tuple[int, tuple[int, ...]]] = []
         for plan in visual_plans:
             ref = pending_sample.media[plan.media_index]
             media_inputs, _ = self._process_media(ref, plan, pending_sample)
             for key, value in media_inputs.items():
                 inputs_by_message[plan.message_index][key].append(value)
-            visual_occurrences.append((plan.message_index, plan.embedding_widths))
 
         # Expansion is driven by the saved plan alone, exactly as apply_params()
         # is in the Megatron reference, so the expanded width cannot drift from
         # the packing cost predicted for it.
-        image_token_id = _token_id(self.processor.tokenizer, "<image>")
         _expand_visual_placeholders(
             message_log,
-            visual_occurrences,
-            image_token_id=image_token_id,
+            visual_plans,
+            image_token_id=self._image_token_id,
+            image_break_token_id=self._image_break_token_id,
         )
         expanded_length = sum(len(message["token_ids"]) for message in message_log)
         for message_index, keyed_inputs in inputs_by_message.items():

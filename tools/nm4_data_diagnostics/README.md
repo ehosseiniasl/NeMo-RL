@@ -19,7 +19,7 @@ UV_CACHE_DIR=/tmp/codex-uv-cache uv --no-config pip install \
   'torch==2.11.0+cpu' 'torchvision==0.26.0+cpu' 'setuptools>=80.10.2,<82'
 UV_CACHE_DIR=/tmp/codex-uv-cache uv --no-config pip install \
   --python /tmp/nm4-cpu-diagnostics-venv/bin/python \
-  'transformers==5.12.1' 'megatron-energon[av-decode]==7.4.0' \
+  'transformers==5.16.1' 'megatron-energon[av-decode]==7.4.0' \
   omegaconf hydra-core datasets scipy soundfile librosa einops 'pydantic>=2' \
   'fsspec[http]==2026.6.0' 's3fs==2026.6.0'
 ```
