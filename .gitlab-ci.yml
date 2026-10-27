@@ -57,7 +57,7 @@ rl_lint:
   stage: lint
   interruptible: true
   tags:
-    - eos-nemo-ci
+    - vm-builder
   variables:
     GIT_SUBMODULE_STRATEGY: none
     UV_VERSION: "0.12.2"
