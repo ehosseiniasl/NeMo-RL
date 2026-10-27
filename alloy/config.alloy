@@ -1,5 +1,10 @@
 // Log export for ray.sub, enabled by setting LOKI_PUSH_URL. Endpoint and
-// credentials come from the environment; nothing cluster-specific is committed.
+// credentials come from the environment.
+//
+// Temporary patch: the cluster identity labels are pinned to oci-aga-slurm-1 so
+// that thinview and warthog select these streams, and log_file_path is
+// synthesized to satisfy warthog's APS filename matchers. log_file_path names no
+// real file; the true path is in the log_file_path_resolved structured metadata.
 logging {
   level  = "info"
   format = "logfmt"
@@ -13,11 +18,16 @@ loki.source.file "ray_internal" {
       __path__         = "/tmp/ray/session_[0-9]*/logs/**/*.{log,out,err}",
       __path_exclude__ = "/tmp/ray/session_[0-9]*/logs/**/*.{nsys-rep,qdstrm,sqlite,db}",
 
-      service_name = "nemo-rl-ray",
-      cluster      = sys.env("CLUSTER_NAME"),
-      role         = sys.env("RAY_NODE_ROLE"),
-      log_kind     = "ray-internal",
-      slurm_job_id = sys.env("SLURM_JOB_ID"),
+      service_name  = "oci-aga-slurm-1",
+      s_cluster     = "oci-aga-slurm-1",
+      p_cluster     = "oci-aga-slurm-1-v1",
+      cluster       = "oci-aga-slurm-1",
+      appName       = "slurm-app-log",
+      role          = sys.env("RAY_NODE_ROLE"),
+      log_kind      = "ray-internal",
+      slurm_job_id  = sys.env("SLURM_JOB_ID"),
+      job_id        = sys.env("SLURM_JOB_ID"),
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -41,11 +51,16 @@ loki.source.file "wrapper" {
     {
       __path__ = sys.env("RAY_WRAPPER_LOG_FILE"),
 
-      service_name = "nemo-rl-ray",
-      cluster      = sys.env("CLUSTER_NAME"),
-      role         = sys.env("RAY_NODE_ROLE"),
-      log_kind     = "wrapper",
-      slurm_job_id = sys.env("SLURM_JOB_ID"),
+      service_name  = "oci-aga-slurm-1",
+      s_cluster     = "oci-aga-slurm-1",
+      p_cluster     = "oci-aga-slurm-1-v1",
+      cluster       = "oci-aga-slurm-1",
+      appName       = "slurm-app-log",
+      role          = sys.env("RAY_NODE_ROLE"),
+      log_kind      = "wrapper",
+      slurm_job_id  = sys.env("SLURM_JOB_ID"),
+      job_id        = sys.env("SLURM_JOB_ID"),
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -69,11 +84,16 @@ loki.source.file "driver" {
     {
       __path__ = sys.env("RAY_DRIVER_LOG_FILE"),
 
-      service_name = "nemo-rl-ray",
-      cluster      = sys.env("CLUSTER_NAME"),
-      role         = sys.env("RAY_NODE_ROLE"),
-      log_kind     = "driver",
-      slurm_job_id = sys.env("SLURM_JOB_ID"),
+      service_name  = "oci-aga-slurm-1",
+      s_cluster     = "oci-aga-slurm-1",
+      p_cluster     = "oci-aga-slurm-1-v1",
+      cluster       = "oci-aga-slurm-1",
+      appName       = "slurm-app-log",
+      role          = sys.env("RAY_NODE_ROLE"),
+      log_kind      = "driver",
+      slurm_job_id  = sys.env("SLURM_JOB_ID"),
+      job_id        = sys.env("SLURM_JOB_ID"),
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -100,11 +120,16 @@ loki.source.file "sandbox" {
     {
       __path__ = sys.env("RAY_SANDBOX_LOG_GLOB"),
 
-      service_name = "nemo-rl-ray",
-      cluster      = sys.env("CLUSTER_NAME"),
-      role         = sys.env("RAY_NODE_ROLE"),
-      log_kind     = "sandbox",
-      slurm_job_id = sys.env("SLURM_JOB_ID"),
+      service_name  = "oci-aga-slurm-1",
+      s_cluster     = "oci-aga-slurm-1",
+      p_cluster     = "oci-aga-slurm-1-v1",
+      cluster       = "oci-aga-slurm-1",
+      appName       = "slurm-app-log",
+      role          = sys.env("RAY_NODE_ROLE"),
+      log_kind      = "sandbox",
+      slurm_job_id  = sys.env("SLURM_JOB_ID"),
+      job_id        = sys.env("SLURM_JOB_ID"),
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -126,12 +151,18 @@ loki.source.file "sandbox" {
 loki.process "nemo_rl" {
   stage.structured_metadata {
     values = {
-      slurm_job_name      = "",
-      slurm_restart_count = "",
-      slurm_procid        = "",
-      node                = "",
-      filename            = "",
+      slurm_job_name         = "",
+      slurm_restart_count    = "",
+      slurm_procid           = "",
+      node                   = "",
+      // Not "filename": warthog's watcher rewrites a filename attribute into
+      // log.file.path, overriding the synthesized log_file_path above.
+      log_file_path_resolved = "filename",
     }
+  }
+
+  stage.label_drop {
+    values = ["filename"]
   }
 
   forward_to = [loki.write.loki.receiver]
