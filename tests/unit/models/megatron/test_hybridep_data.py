@@ -322,3 +322,139 @@ def test_hybridep_prepadding_rejects_model_owned_cp_slicing():
             create_packed_seq_padding_mask=True,
             prepad_packed_seq_for_hybridep=True,
         )
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("mimo", [None, {"parallelism": {}}], ids=["non_mimo", "mimo"])
+@pytest.mark.parametrize("hybridep", [False, True])
+@pytest.mark.parametrize("explicit_mask", [False, True])
+def test_packed_iterator_mimo_hybridep_mask_policy(
+    mimo: dict | None, hybridep: bool, explicit_mask: bool
+) -> None:
+    from nemo_rl.models.megatron.data import get_microbatch_iterator, process_microbatch
+
+    cfg = {
+        "dynamic_batching": {"enabled": False},
+        "sequence_packing": {"enabled": True, "mask_padding_from_moe": explicit_mask},
+        "make_sequence_length_divisible_by": 128,
+        "megatron_cfg": {
+            "context_parallel_size": 4,
+            "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
+            "sequence_parallel": True,
+            "moe_token_dispatcher_type": "flex" if hybridep else "alltoall",
+            "moe_flex_dispatcher_backend": "hybridep" if hybridep else None,
+            "mimo": mimo,
+        },
+    }
+    data = MagicMock()
+    data.__contains__.return_value = False
+    data.make_microbatch_iterator_for_packable_sequences.return_value = iter([])
+    data.get_microbatch_iterator_for_packable_sequences_len.return_value = (1, 1024)
+    with (
+        patch(
+            "nemo_rl.models.megatron.data.get_and_validate_seqlen",
+            return_value=(2, 512),
+        ),
+        patch(
+            "nemo_rl.models.megatron.data.make_processed_microbatch_iterator",
+            return_value=iter([]),
+        ) as make_iterator,
+    ):
+        get_microbatch_iterator(
+            data=data,
+            cfg=cfg,
+            mbs=1,
+            straggler_timer=None,
+            model_slices_context_parallel_inputs=mimo is not None,
+        )
+    kwargs = make_iterator.call_args.kwargs
+    expected_mask = explicit_mask or (hybridep and mimo is None)
+    assert kwargs["create_packed_seq_padding_mask"] is expected_mask
+    # Disabling router masks must not remove the dispatch alignment requirement.
+    if hybridep:
+        assert kwargs["pad_packed_seq_to_multiple_of"] == 1024
+    if mimo is not None and explicit_mask:
+        with pytest.raises(NotImplementedError, match="HybridEP padding masks"):
+            process_microbatch(
+                {},
+                create_packed_seq_padding_mask=kwargs["create_packed_seq_padding_mask"],
+                model_slices_context_parallel_inputs=True,
+            )
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize(
+    "model_overrides", [None, {}, {"moe_hybridep_pad_uneven_dispatch_inputs": False}]
+)
+def test_mimo_hybridep_packing_requires_mcore_padding(
+    model_overrides: dict[str, bool] | None,
+) -> None:
+    # HybridEP imports optional MCore dependencies.
+    from nemo_rl.models.megatron.hybridep import configure_hybridep_packed_input_padding
+
+    config = {
+        "megatron_cfg": {
+            "mimo": {},
+            "moe_flex_dispatcher_backend": "hybridep",
+            "model_overrides": model_overrides,
+        },
+        "sequence_packing": {"enabled": True},
+    }
+    with pytest.raises(
+        ValueError, match="moe_hybridep_pad_uneven_dispatch_inputs=true"
+    ):
+        configure_hybridep_packed_input_padding(MagicMock(), config)
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("mcore_padding", [False, True])
+def test_mimo_hybridep_packing_rejects_nemorl_prepadding(mcore_padding: bool) -> None:
+    # HybridEP imports optional MCore dependencies.
+    from nemo_rl.models.megatron.hybridep import configure_hybridep_packed_input_padding
+
+    config = {
+        "megatron_cfg": {
+            "mimo": {},
+            "moe_flex_dispatcher_backend": "hybridep",
+            "moe_hybridep_prepad_packed_inputs": True,
+            "model_overrides": {
+                "moe_hybridep_pad_uneven_dispatch_inputs": mcore_padding,
+            },
+        },
+        "sequence_packing": {"enabled": True},
+    }
+    with pytest.raises(
+        ValueError, match="prepad_packed_inputs is not supported with MIMO"
+    ):
+        configure_hybridep_packed_input_padding(MagicMock(), config)
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize(
+    ("mimo", "backend", "packing", "mcore_padding"),
+    [
+        ({}, "hybridep", True, True),
+        (None, "hybridep", True, False),
+        ({}, "deepep", True, False),
+        ({}, "hybridep", False, False),
+        ({}, "hybridep", None, False),
+    ],
+)
+def test_hybridep_padding_accepts_supported_configs(
+    mimo: dict | None, backend: str, packing: bool | None, mcore_padding: bool
+) -> None:
+    # HybridEP imports optional MCore dependencies.
+    from nemo_rl.models.megatron.hybridep import configure_hybridep_packed_input_padding
+
+    config = {
+        "megatron_cfg": {
+            "mimo": mimo,
+            "moe_flex_dispatcher_backend": backend,
+            "model_overrides": {
+                "moe_hybridep_pad_uneven_dispatch_inputs": mcore_padding,
+            },
+        },
+        "sequence_packing": None if packing is None else {"enabled": packing},
+    }
+    configure_hybridep_packed_input_padding(MagicMock(), config)
