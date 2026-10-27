@@ -30,6 +30,8 @@ project-includes = [
   "nemo_rl/environments/call_selection.py",
   "nemo_rl/algorithms/single_controller_utils/logical_advantage.py",
 
+
+  "tests/unit/data/test_nm4_hf_processor_geometry.py",
   "tests/unit/data/test_energon_nemotron4_mimo.py",
   "nemo_rl/data/captured_media.py",
   "nemo_rl/experience/reward_penalties.py",

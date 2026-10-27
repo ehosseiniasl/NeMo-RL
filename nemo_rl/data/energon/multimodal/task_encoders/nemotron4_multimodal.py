@@ -54,6 +54,7 @@ from nemo_rl.data.energon.multimodal.task_encoders.media import (
     decode_selected_av_bytes,
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import (
+    _token_id,
     validate_text_content,
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
@@ -62,7 +63,6 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
     _expand_visual_placeholders,
     _NemotronVisualProcessorAdapter,
     _normalize_assistant_thinking,
-    _token_id,
     _tokenize_nemotron_sample,
     _truncate_message_log,
     _video_prompt,
@@ -578,6 +578,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             messages,
             processor=self.processor,
             prompt_format=self.prompt_format,
+            image_token_id=self._image_token_id,
         )
         audio_occurrences = [
             (0, ref, self._plan_audio(ref, media_index=media_index))
@@ -607,7 +608,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             data_augment=bool(sample.__subflavors__.get("data_augment", False)),
             media_indexes=visual_media_indexes,
         )
-        visual_embeddings = sum(plan.num_embeddings for plan in visual_plans)
+        visual_embeddings = sum(plan.num_visual_tokens for plan in visual_plans)
         visual_placeholders = sum(len(plan.embedding_widths) for plan in visual_plans)
         audio_embeddings = sum(
             plan.total_embeddings for _, _, plan in audio_occurrences
@@ -844,7 +845,6 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         inputs_by_message: defaultdict[int, defaultdict[str, list[PackedTensor]]] = (
             defaultdict(lambda: defaultdict(list))
         )
-        visual_occurrences: list[tuple[int, tuple[int, ...]]] = []
 
         # Apply the plans saved during pre-encoding, mirroring the Megatron
         # reference's postencode_sample: load the selected media and run
@@ -862,18 +862,17 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
                 images_decoded = images_decoded and decoded
             for key, value in media_inputs.items():
                 inputs_by_message[plan.message_index][key].append(value)
-            visual_occurrences.append((plan.message_index, plan.embedding_widths))
 
         for plan in sample.audio_plans:
             ref = pending_sample.media[plan.media_index]
             for key, value in self._process_audio(ref, plan).items():
                 inputs_by_message[0][key].append(value)
 
-        image_token_id = _token_id(self.processor.tokenizer, "<image>")
         _expand_visual_placeholders(
             message_log,
-            visual_occurrences,
-            image_token_id=image_token_id,
+            sample.visual_plans,
+            image_token_id=self._image_token_id,
+            image_break_token_id=self._image_break_token_id,
         )
         add_answer_diagnostics(
             message_log=message_log,
@@ -1034,7 +1033,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
             else encoder_media_split_frame_weight
         )
         self._image_token_id = (
-            _token_id(omni_adapter.processor.tokenizer, "<image>")
+            omni_adapter._image_token_id
             if self._mimo_encoder_shard is not None
             else None
         )

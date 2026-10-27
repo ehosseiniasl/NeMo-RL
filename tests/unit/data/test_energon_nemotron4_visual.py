@@ -36,7 +36,7 @@ pytestmark = pytest.mark.mcore
 @pytest.fixture
 def adapter() -> _NemotronVisualProcessorAdapter:
     processor = SimpleNamespace(
-        tokenizer=SimpleNamespace(),
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda token: 18),
         apply_chat_template=lambda *args, **kwargs: "",
         image_processor=SimpleNamespace(
             min_num_patches=1,

@@ -159,49 +159,53 @@ def main():
         OmegaConf.to_container(config.data.energon, resolve=True)
     )
     capacity = int(config.policy.max_total_sequence_length)
-    adapter = build_processor_adapter(
-        processor_adapter=loader_config.processor_adapter,
-        processor=processor,
-        max_sequence_length=capacity,
-        add_bos=config.data.get("add_bos", True),
-        add_eos=config.data.get("add_eos", True),
-        add_generation_prompt=config.data.get("add_generation_prompt", False),
-    )
-    encoder = _task_encoder(
-        loader_config=loader_config,
-        adapter=adapter,
-        include_source_ids=True,
-        max_sequence_length=capacity,
-        tokenizer=processor.tokenizer,
-        only_unmask_final=config.sft.only_unmask_final,
-    )
-    if args.implementation == "nm4_copies":
-        from megatron.energon import Cooker
-
-        from nemo_rl.data.energon.multimodal.cookers import (
-            nemotron4 as nemotron4_cookers,
+    encoders = {}
+    for prompt in args.prompt_formats.split(","):
+        loader_config.task_encoder.options["prompt_format"] = prompt
+        adapter = build_processor_adapter(
+            processor_adapter=loader_config.processor_adapter,
+            processor=processor,
+            max_sequence_length=capacity,
+            add_bos=config.data.get("add_bos", True),
+            add_eos=config.data.get("add_eos", True),
+            add_generation_prompt=config.data.get("add_generation_prompt", False),
         )
-        from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_multimodal import (
-            Nemotron4MultiModalTaskEncoder,
-        )
-
-        copied_cookers = [
-            Cooker(
-                getattr(nemotron4_cookers, cooker.cook.__name__),
-                has_subflavors=cooker.has_subflavors,
-            )
-            for cooker in encoder.cookers
-        ]
-        encoder = Nemotron4MultiModalTaskEncoder(
+        encoder = _task_encoder(
+            loader_config=loader_config,
             adapter=adapter,
-            cooker_functions=copied_cookers,
             include_source_ids=True,
-            packer=encoder.packer,
+            max_sequence_length=capacity,
             tokenizer=processor.tokenizer,
-            sequence_length_pad_multiple=encoder.sequence_length_pad_multiple,
             only_unmask_final=config.sft.only_unmask_final,
-            **loader_config.task_encoder.options.model_dump(),
         )
+        if args.implementation == "nm4_copies":
+            from megatron.energon import Cooker
+
+            from nemo_rl.data.energon.multimodal.cookers import (
+                nemotron4 as nemotron4_cookers,
+            )
+            from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_multimodal import (
+                Nemotron4MultiModalTaskEncoder,
+            )
+
+            copied_cookers = [
+                Cooker(
+                    getattr(nemotron4_cookers, cooker.cook.__name__),
+                    has_subflavors=cooker.has_subflavors,
+                )
+                for cooker in encoder.cookers
+            ]
+            encoder = Nemotron4MultiModalTaskEncoder(
+                adapter=adapter,
+                cooker_functions=copied_cookers,
+                include_source_ids=True,
+                packer=encoder.packer,
+                tokenizer=processor.tokenizer,
+                sequence_length_pad_multiple=encoder.sequence_length_pad_multiple,
+                only_unmask_final=config.sft.only_unmask_final,
+                **loader_config.task_encoder.options,
+            )
+        encoders[prompt] = encoder
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
@@ -383,7 +387,7 @@ def main():
                         random.seed(42)
                         torch.manual_seed(42)
                         os.environ["NRL_SFT_MULTIMODAL_DIAGNOSTICS"] = diagnostic
-                        encoder.adapter.prompt_format = prompt
+                        encoder = encoders[prompt]
                         encoder.adapter._logged_multimodal_diagnostic = (
                             diagnostic_states.get((prompt, diagnostic), False)
                         )

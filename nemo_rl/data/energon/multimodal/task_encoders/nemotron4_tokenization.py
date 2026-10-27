@@ -300,15 +300,40 @@ def _encode_with_marker_splices(
     return torch.tensor(ids, dtype=torch.long), positions
 
 
+def _token_id(tokenizer: Any, token: str) -> int:
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if not callable(convert):
+        raise TypeError("Nemotron tokenizer must expose convert_tokens_to_ids().")
+    token_id = convert(token)
+    unknown_id = getattr(tokenizer, "unk_token_id", None)
+    if (
+        isinstance(token_id, bool)
+        or not isinstance(token_id, int)
+        or token_id < 0
+        or token_id == unknown_id
+    ):
+        raise ValueError(f"Nemotron tokenizer does not define token {token!r}.")
+    return token_id
+
+
+def _processor_image_token_id(processor: Any) -> int:
+    """Resolve the checkpoint's visual token, retaining legacy NM4 spelling."""
+    token = getattr(processor, "image_token", None) or "<image>"
+    return _token_id(processor.tokenizer, token)
+
+
 def _processor_template_tokens_and_mask(
     messages: list[dict[str, Any]],
     processor: Any,
     *,
     train_only_on_last_assistant_turn: bool,
     assistant_turn_loss: list[bool] | None,
+    image_token_id: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     """Render the configured processor template without materializing media."""
     tokenizer = processor.tokenizer
+    if image_token_id is None:
+        image_token_id = _processor_image_token_id(processor)
     chunks: list[torch.Tensor] = []
     masks: list[torch.Tensor] = []
     placeholder_positions: list[int] = []
@@ -337,6 +362,9 @@ def _processor_template_tokens_and_mask(
                     "Processor chat template returned several conversations."
                 )
             formatted = formatted[0]
+        # The processor's image expansion supplies the complete image token
+        # sequence. Remove our internal opening delimiter before splicing it.
+        formatted = formatted.replace(f"<img>{MM_MARKER}", MM_MARKER)
         boundary = next(
             (
                 index
@@ -350,7 +378,7 @@ def _processor_template_tokens_and_mask(
         chunk, positions = _encode_with_marker_splices(
             formatted[boundary:],
             tokenizer,
-            image_token_id=tokenizer.convert_tokens_to_ids("<image>"),
+            image_token_id=image_token_id,
         )
         train_turn = message["role"] == "assistant"
         if train_turn and assistant_turn_loss is not None:
@@ -377,9 +405,12 @@ def tokenize_nemotron_conversation(
     tool_response_as_turn_boundary: bool,
     assistant_turn_loss: list[bool] | None,
     complete_conversation: list[dict[str, Any]] | None = None,
+    image_token_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """Tokenize once and return the exact reference target as a binary mask."""
     tokenizer = processor.tokenizer
+    if image_token_id is None:
+        image_token_id = _processor_image_token_id(processor)
     rendered_messages = _renderable_messages(messages)
     if assistant_turn_loss is not None and tool_response_as_turn_boundary:
         raise ValueError(
@@ -454,6 +485,7 @@ def tokenize_nemotron_conversation(
                         train_only_on_last_assistant_turn
                     ),
                     assistant_turn_loss=assistant_turn_loss,
+                    image_token_id=image_token_id,
                 )
             )
         elif prompt_format == "nemotron6-moe":
@@ -477,7 +509,7 @@ def tokenize_nemotron_conversation(
             tokens, placeholder_positions = _encode_with_marker_splices(
                 rendered_text,
                 tokenizer,
-                image_token_id=tokenizer.convert_tokens_to_ids("<image>"),
+                image_token_id=image_token_id,
             )
 
         if prompt_format == "nemotron-h-5p5-reasoning":
@@ -549,6 +581,18 @@ def tokenize_nemotron_conversation(
                 ):
                     raise ValueError("Invalid Nemotron 6 assistant end boundary.")
                 token_loss_mask[lower + 2 : upper + 1] = 1
+
+    # Source text must not forge the checkpoint's positive media token ID.
+    # In newer HF processors that token is <img>, rather than legacy <image>.
+    # Reject at sample encoding, where Energon can skip the row, before packing
+    # makes the unmatched placeholder a fatal encoder-sharding inconsistency.
+    image_positions = torch.where(tokens == image_token_id)[0]
+    if image_positions.tolist() != placeholder_positions:
+        raise ValueError(
+            f"Source text has {len(image_positions)} reserved image tokens "
+            f"({tokenizer.convert_ids_to_tokens(image_token_id)!r}) for "
+            f"{len(placeholder_positions)} attached-media placeholders."
+        )
 
     if len(tokens) == 0 or not bool(token_loss_mask.any()):
         target = tokens.clone()
