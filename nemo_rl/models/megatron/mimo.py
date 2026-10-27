@@ -51,6 +51,14 @@ def resolve_mimo_sft_config(policy_config: Mapping[str, Any]) -> MIMOSFTConfig |
     return MIMOSFTConfig.model_validate(raw_config)
 
 
+def mimo_loads_hf_directly(policy_config: Mapping[str, Any]) -> bool:
+    """Load HF weights after building MIMO's component groups, without conversion."""
+    return (
+        policy_config.get("pretrained_checkpoint") is None
+        and resolve_mimo_sft_config(policy_config) is not None
+    )
+
+
 def validate_mimo_parallelism(
     mimo_config: MIMOSFTConfig,
     *,

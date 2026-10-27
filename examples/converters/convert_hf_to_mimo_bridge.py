@@ -28,13 +28,11 @@ from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 """Convert a Hugging Face checkpoint into a MegatronMIMO bridge checkpoint.
 
-A MIMO run cannot start from Hugging Face weights. ``setup_megatron_mimo``
-only ever restores a dist-checkpoint, and the HF->Megatron conversion cache
-that ordinary Megatron policies rely on is written before the MIMO provider
-replaces the standard one, so it holds the flat ``vision_model.*`` layout
-rather than ``modality_submodules.images.*``. Every MIMO recipe in this repo
-therefore points ``checkpointing.pretrained_checkpoint`` at a checkpoint
-produced here.
+MIMO training can initialize directly from HF through Bridge's component-local
+initializer. This standalone converter remains useful for creating reusable
+Megatron checkpoints before training. Ordinary flat-model HF conversion caches
+use ``vision_model.*`` rather than MIMO's ``modality_submodules.images.*`` layout
+and cannot substitute for this component-aware conversion.
 
 The MIMO parallelism is read from the recipe that will consume the checkpoint,
 so the conversion lays weights out exactly as training will ask for them. Run

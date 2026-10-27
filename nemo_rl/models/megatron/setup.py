@@ -576,6 +576,7 @@ from nemo_rl.models.megatron.hybridep import (
 )
 from nemo_rl.models.megatron.memory_saver import inference_model_alloc_region
 from nemo_rl.models.megatron.mimo import (
+    mimo_loads_hf_directly,
     resolve_mimo_sft_config,
     validate_mimo_parallelism,
 )
@@ -1146,7 +1147,8 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
           the specific iteration directory (via ``latest_checkpointed_iteration.txt``
           or by scanning ``iter_*`` subdirs if a root dir is provided, since the
           bridge does not resolve iterations itself).  For the default HF path
-          this is the Megatron-Bridge cache directory.
+          this is the Megatron-Bridge cache directory; for MIMO it is the HF
+          model path, which Bridge loads after building the component groups.
         * ``pt_checkpoint_exists`` is ``True`` when the checkpoint at
           ``pretrained_path`` is already present and does not need to be
           created.
@@ -1221,6 +1223,11 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
                 "Expected 'megatron_bridge' or 'megatron_lm'."
             )
 
+    if mimo_loads_hf_directly(config):
+        # MIMO loads HF weights after constructing its per-component process groups.
+        # The ordinary converter would initialize CP/EP against the whole world.
+        return config["model_name"], config["model_name"], False
+
     # Existing HF path: cfg["model_name"] is an HF model name or local HF checkpoint.
     hf_model_name = config["model_name"]
     hf_config_overrides = config.get("hf_config_overrides", {}) or {}
@@ -1268,7 +1275,8 @@ def setup_model_config(
         rank: Global rank (used in error messages).
         dtype: Training dtype.
         hf_model_name: HF model id (or local path).
-        pretrained_path: Path to the pretrained Megatron checkpoint.
+        pretrained_path: Path to the pretrained Megatron checkpoint, or for MIMO
+            with no pretrained_checkpoint, the HF model path.
         weights_path: Path to save/load training weights.
         optimizer_path: Path to the optimizer state (None if not resuming).
         skip_weight_load: This policy never loads the checkpoint (weights arrive via refit).
@@ -1277,8 +1285,10 @@ def setup_model_config(
     fmt = pretrained_ckpt["format"] if pretrained_ckpt is not None else None
     validate_router_replay_config(config)
 
-    derive_provider_from_hf = fmt == "megatron_lm" or (
-        skip_weight_load and fmt != "megatron_bridge"
+    derive_provider_from_hf = (
+        fmt == "megatron_lm"
+        or (skip_weight_load and fmt != "megatron_bridge")
+        or mimo_loads_hf_directly(config)
     )
 
     if derive_provider_from_hf:
@@ -1441,7 +1451,7 @@ def setup_model_config(
         load_main_params_from_ckpt,
         ckpt_cfg=None if skip_weight_load else config["megatron_cfg"].get("checkpoint"),
     )
-    if random_init:
+    if random_init or mimo_loads_hf_directly(config):
         # Nothing loads from the pretrained path. A fresh run with async_save still
         # uses it above as the save placeholder.
         checkpoint_config.pretrained_checkpoint = None
@@ -3491,6 +3501,25 @@ def setup_mimo_model_and_optimizer(
     # Pass the configured layout as is; unset keeps Bridge's default.
     layout = policy_cfg["megatron_cfg"].get("use_layer_wise_param_layout")
     kwargs = {} if layout is None else {"use_layer_wise_param_layout": layout}
+    direct_hf = mimo_loads_hf_directly(policy_cfg)
+    resume_exists = megatron_cfg.checkpoint.load is not None and checkpoint_exists(
+        megatron_cfg.checkpoint.load
+    )
+    if direct_hf and not resume_exists:
+
+        def initialize_hf(model, infra):
+            from megatron.bridge.models.megatron_mimo import MegatronMIMOBridge
+
+            bridge = MegatronMIMOBridge.from_hf_pretrained(
+                policy_cfg["model_name"],
+                parallelism_config=megatron_cfg.model.megatron_mimo_parallelism_config,
+                trust_remote_code=True,
+                torch_dtype=megatron_cfg.model.standard_provider.params_dtype,
+                **(policy_cfg.get("hf_config_overrides") or {}),
+            )
+            bridge.load_hf_weights(model, infra=infra)
+
+        kwargs["model_init_fn"] = initialize_hf
     output = setup_megatron_mimo(state, build_data_iterators_fn=None, **kwargs)
     local_scheduler = output.schedulers.get(output.active_module_name)
     if local_scheduler is None and output.schedulers:
@@ -3558,6 +3587,10 @@ def handle_model_import(
         # megatron_bridge: user-supplied checkpoint is already in bridge format.
         # megatron_lm: bridge loads the checkpoint directly (no conversion needed).
         # validate_model_paths() already confirmed both exist, so nothing to do.
+        return
+
+    if mimo_loads_hf_directly(config):
+        # Direct HF initialization is performed by setup_mimo_model_and_optimizer.
         return
 
     force_reconvert = config["megatron_cfg"].get("force_reconvert_from_hf", False)

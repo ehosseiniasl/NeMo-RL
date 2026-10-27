@@ -23,8 +23,12 @@ export CONTAINER=${CONTAINER:-/lustre/fsw/portfolios/nemotron/projects/nemotron_
 # Pin the starting weights; use the pretraining sibling for the original embedding/output rows.
 # Explicit Hydra overrides below take precedence over this launcher default.
 MIMO_PRETRAINED_CHECKPOINT=${MIMO_PRETRAINED_CHECKPOINT:-/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/ykarnati/nm4_sft/embedding_reinitialized/iter_0568125}
+# Set MIMO_PRETRAINED_CHECKPOINT=null to use the YAML's direct-HF settings.
+if [[ "$MIMO_PRETRAINED_CHECKPOINT" != null ]]; then
+  set -- "checkpointing.pretrained_checkpoint.path=$MIMO_PRETRAINED_CHECKPOINT" "$@"
+fi
 printf -v COMMAND '%q ' uv run --no-sync examples/run_sft_v2.py --config "$config" \
-  "checkpointing.pretrained_checkpoint.path=$MIMO_PRETRAINED_CHECKPOINT" "$@"
+  "$@"
 export COMMAND
 args=()
 for nodes in "${blocks[@]}"; do

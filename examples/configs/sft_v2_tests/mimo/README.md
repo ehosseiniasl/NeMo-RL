@@ -53,6 +53,56 @@ then `MIMO_PRETRAINED_CHECKPOINT`, then the launcher's pinned default. This cont
 an existing saved run under `checkpointing.checkpoint_dir` takes precedence for automatic resume.
 Use a fresh output directory when comparing starting checkpoint versions.
 
+## Starting directly from HF
+
+Set both `policy.pretrained_checkpoint` and `checkpointing.pretrained_checkpoint`
+to `null` and point `policy.model_name` at the full HF MIMO checkpoint (a local
+directory or Hub ID). Bridge initializes weights after building the encoder and
+language process groups, before optimizer master weights are created. An existing
+run checkpoint takes precedence on resume. Use a fresh checkpoint directory for a
+fresh HF initialization. This requires the Bridge support merged in
+[Bridge !41](https://gitlab-master.nvidia.com/dl/nemo/Megatron-Bridge/-/merge_requests/41);
+this MR pins that support from Bridge `nt4-posttraining` at `ceb9b4d44a`.
+
+The [18-node sparse-HF recipe](vlm_sft-mimo-nm4-18n4g-512k-hf.yaml) records the
+18-node validation geometry and settings (8 encoder + 64 language GPUs, CP64/EP64,
+MXFP8, GBS4, 512K capacity, packing buffer 500). Its sparse processor and real-token
+handling additionally require NeMo-RL !425 and !426, and the worker environment
+needs `simplified_sparse_attention>=0.1.0.dev6`. Model/data paths require AGA project
+access; adjust them and install runtime dependencies in the container before use.
+The recipe does not embed the original experiment's private Python overlay path.
+
+`launch.sh` normally adds a native-checkpoint path override. Disable that default
+with `MIMO_PRETRAINED_CHECKPOINT=null` when using the direct-HF recipe; the YAML
+already sets both pretrained-checkpoint fields to null:
+
+```bash
+CONFIGS=examples/configs/sft_v2_tests/mimo
+MIMO_PRETRAINED_CHECKPOINT=null \
+  bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-18n4g-512k-hf.yaml" 2,16 \
+  checkpointing.checkpoint_dir=/data/nemorl-runs/hf-validation \
+  sft.max_num_steps=10
+```
+
+For a direct invocation inside a running allocation, the YAML already clears both
+settings:
+
+```bash
+uv run --no-sync examples/run_sft_v2.py \
+  --config examples/configs/sft_v2_tests/mimo/vlm_sft-mimo-nm4-18n4g-512k-hf.yaml \
+  checkpointing.checkpoint_dir=/data/nemorl-runs/hf-validation sft.max_num_steps=10
+```
+
+After verifying `/data/nemorl-runs/hf-validation/step_10/training_info.json`, repeat
+with the same checkpoint directory and `sft.max_num_steps=200` to resume. The
+historical validation required that exact checkpoint using
+`NEMO_RL_REQUIRE_RESUME=1` and
+`NEMO_RL_EXPECTED_RESUME_CHECKPOINT=/data/nemorl-runs/hf-validation/step_10`.
+The resumed invocation also used
+`+policy.megatron_cfg.scheduler.use_checkpoint_opt_param_scheduler=true`.
+The 10-step save and resume-to-200 GPU run validated the combined !424/!425/!426
+patches; it is not an isolated validation of !424 or of subsequent review edits.
+
 ## Notes
 
 - `CONTAINER` defaults to `high_stripe/rl-nt4.73975125.sqsh`, the 128-stripe copy of CI build 73975125
