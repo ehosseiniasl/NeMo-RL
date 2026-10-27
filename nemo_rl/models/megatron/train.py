@@ -68,7 +68,7 @@ from nemo_rl.distributed.model_utils import (
     from_parallel_logits_to_logprobs_packed_sequences,
 )
 from nemo_rl.models.megatron.config import MegatronModule
-from nemo_rl.models.megatron.data import ProcessedMicrobatch
+from nemo_rl.models.megatron.data import ProcessedMicrobatch, _prepacked_boundary
 from nemo_rl.models.megatron.draft.hidden_capture import (
     get_capture_context,
 )
@@ -666,6 +666,34 @@ def _mimo_language_batch(
     if labels.shape != input_ids.shape:
         raise ValueError("MIMO language masks do not match the processed input batch.")
 
+    packing_kwargs = _mimo_packing_kwargs(packed_seq_params)
+    adapter = getattr(mimo_model, "partition_adapter", None)
+    if (
+        packed_seq_params is not None
+        and adapter is not None
+        and adapter.cfg.pad_packed_documents
+    ):
+        # SSA excludes padding from indexer selection using logical lengths.
+        # Shared PackedSeqParams keep physical spans for dense attention and loss
+        # reconstruction; only the MIMO partitioner receives the logical view.
+        if "cu_seqlens" in data:
+            logical = _prepacked_boundary(data, "cu_seqlens", input_ids.device)
+        else:
+            lengths = torch.tensor(
+                [int(length) for length in data[_MIMO_SEQ_LENGTH_KEY]],
+                device=input_ids.device,
+                dtype=torch.int32,
+            )
+            logical = torch.cat(
+                (lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32))
+            )
+        padded = packed_seq_params.cu_seqlens_q_padded
+        if logical.shape != padded.shape:
+            raise ValueError(
+                "MIMO logical and padded boundaries must describe the same sequences."
+            )
+        packing_kwargs["cu_seqlens"] = logical.unsqueeze(0)
+
     return {
         "input_ids": input_ids,
         "labels": labels if with_labels else None,
@@ -673,7 +701,7 @@ def _mimo_language_batch(
         "position_ids": microbatch.position_ids,
         "attention_mask": None,
         "modality_inputs": {},
-        **_mimo_packing_kwargs(microbatch.packed_seq_params),
+        **packing_kwargs,
         **mimo_modality_token_indices(input_ids, data, mimo_model.special_token_ids),
     }
 
