@@ -44,6 +44,21 @@ def configure_hybridep_packed_input_padding(
         sequence_packing is not None and sequence_packing["enabled"]
     )
     prepad_packed_inputs = megatron_cfg.get("moe_hybridep_prepad_packed_inputs")
+    if megatron_cfg.get("mimo") is not None and sequence_packing_enabled:
+        # MIMO has no router padding mask, so NeMo-RL prepadding never runs.
+        # MCore must align token counts across HybridEP ranks instead.
+        if prepad_packed_inputs:
+            raise ValueError(
+                "moe_hybridep_prepad_packed_inputs is not supported with MIMO; "
+                "set it to false."
+            )
+        model_overrides = megatron_cfg.get("model_overrides") or {}
+        if not model_overrides.get("moe_hybridep_pad_uneven_dispatch_inputs"):
+            raise ValueError(
+                "MIMO packing with HybridEP requires "
+                "policy.megatron_cfg.model_overrides."
+                "moe_hybridep_pad_uneven_dispatch_inputs=true."
+            )
     if prepad_packed_inputs:
         if megatron_cfg["moe_token_dispatcher_type"] != "flex":
             raise ValueError(

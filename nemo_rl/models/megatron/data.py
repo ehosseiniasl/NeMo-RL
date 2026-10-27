@@ -460,15 +460,16 @@ def get_microbatch_iterator(
         raw_iterator = data.make_microbatch_iterator_with_dynamic_shapes()
         data_iterator_len = data.get_microbatch_iterator_dynamic_shapes_len()
     elif cfg["sequence_packing"]["enabled"]:
+        is_mimo = cfg["megatron_cfg"].get("mimo") is not None
         uses_hybridep = uses_hybridep_flex_dispatcher(cfg["megatron_cfg"])
         # Alignment padding between packed sequences must not reach expert-bias
         # statistics with any dispatcher, not only HybridEP. A self-packing model
         # never receives a caller-built mask, so HybridEP alone requests none
         # there; an expert-bias request still does and is rejected downstream.
         create_packed_seq_padding_mask = (
-            uses_hybridep and not delegate_pack_to_model
+            uses_hybridep and not delegate_pack_to_model and not is_mimo
         ) or create_router_padding_mask or cfg["sequence_packing"].get("mask_padding_from_moe", False)
-        prepad_packed_seq_for_hybridep = uses_hybridep and cfg["megatron_cfg"].get(
+        prepad_packed_seq_for_hybridep = uses_hybridep and not is_mimo and cfg["megatron_cfg"].get(
             "moe_hybridep_prepad_packed_inputs"
         )
         raw_iterator = data.make_microbatch_iterator_for_packable_sequences()
