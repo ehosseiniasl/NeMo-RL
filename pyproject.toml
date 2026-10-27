@@ -187,7 +187,7 @@ vllm = [
   # Custom build from gitlab-internal-pypi (see [tool.uv.sources]). vllm only
   # appears in this extra, so no cross-extra version conflict to reconcile --
   # pinned directly here rather than via override-dependencies.
-  "vllm==0.29.0+g807a8caa08d9.cu132",
+  "vllm==0.30.0+g116da885561b.cu132",
   "num2words>=0.5.14",
   # Custom builds from gitlab-internal-pypi, paired with the vllm build
   # above. No [tool.uv.sources] entry for these -- Megatron-Bridge's own
@@ -206,7 +206,7 @@ vllm = [
   # direct requirement anywhere -- needs to be declared directly for its
   # [tool.uv.sources] index routing to actually apply (uv otherwise reports
   # "not found in the package registry" despite it being published there).
-  "flashinfer-jit-cache-sm100f",
+  "flashinfer-jit-cache-sm103a",
   "nvidia-cutlass-dsl[cu13]==4.7.1",
   "quack-kernels==0.6.5",
   "opencv-python-headless",
@@ -235,7 +235,7 @@ sglang = [
   "flashinfer-python",
   "flashinfer-cubin",
   "flashinfer-jit-cache",
-  "flashinfer-jit-cache-sm100f",
+  "flashinfer-jit-cache-sm103a",
   "transformers==5.12.1",
   "tilelang==0.1.11; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
@@ -285,7 +285,7 @@ mcore = [
   "flashinfer-python",
   "flashinfer-cubin",
   "flashinfer-jit-cache",
-  "flashinfer-jit-cache-sm100f",
+  "flashinfer-jit-cache-sm103a",
   "flash_mla ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # Keep mcore on this PyPI release independently of vllm's CUTLASS pin.
   "nvidia-cutlass-dsl[cu13]==4.6.2",
@@ -316,6 +316,8 @@ mcore = [
   # av is needed for Nemotron but we should not include in public container
   # because it includes ffmpeg
   "av==18.1.0",
+  # Custom nemotron package for sparse attention
+  "simplified-sparse-attention==0.1.0.dev6",
 ]
 # TRT-LLM is built from source via 3rdparty/TensorRT-LLM-workspace's custom PEP 517
 # backend (_backend.py). The path source lets uv lock resolve the dep graph
@@ -451,13 +453,13 @@ nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext
 # Versions pinned in override-dependencies, forced across every extra that
 # declares these packages (including sglang, which otherwise has its own,
 # incompatible nvidia-cutlass-dsl pin -- see override-dependencies).
-# flashinfer-jit-cache-sm100f is flashinfer-jit-cache's own transitive
+# flashinfer-jit-cache-sm103a is flashinfer-jit-cache's own transitive
 # dependency (not declared anywhere else), also only published here.
 vllm = { index = "gitlab-internal-pypi" }
 flashinfer-python = { index = "gitlab-internal-pypi" }
 flashinfer-cubin = { index = "gitlab-internal-pypi" }
 flashinfer-jit-cache = { index = "gitlab-internal-pypi" }
-flashinfer-jit-cache-sm100f = { index = "gitlab-internal-pypi" }
+flashinfer-jit-cache-sm103a = { index = "gitlab-internal-pypi" }
 # nvidia-cutlass-dsl deliberately has NO entry here: it stays a normal PyPI
 # dependency everywhere (vllm, mcore, transitively via flash-attn-4/
 # flashinfer-python/megatron-core). nvidia-cutlass-dsl-internal below is an
@@ -467,6 +469,7 @@ flashinfer-jit-cache-sm100f = { index = "gitlab-internal-pypi" }
 # comment for why the real one still has to stay installed too.
 gdp-attn-fused = { index = "gitlab-internal-pypi" }
 nvidia-cutlass-dsl-internal = { index = "gitlab-internal-pypi" }
+simplified-sparse-attention = { index = "gitlab-internal-pypi" }
 # Prebuilt CUDA 13.2 wheels; exact versions are pinned in override-dependencies.
 flash-attn = { index = "gitlab-internal-pypi" }
 transformer-engine = { index = "gitlab-internal-pypi" }
@@ -666,9 +669,9 @@ override-dependencies = [
   # flashinfer-python==0.6.18.post1 pin (in its own pyproject.toml, not ours)
   # with the version we actually want for vllm/mcore. It also sweeps sglang
   # onto this build, since override-dependencies can't be scoped per-extra.
-  "flashinfer-python==0.7.0+g7ea4d520a166.cu132",
-  "flashinfer-cubin==0.7.0+g7ea4d520a166.cu132",
-  "flashinfer-jit-cache==0.7.0+g7ea4d520a166.cu132",
+  "flashinfer-python==0.7.0+g37b688d2e589.cu132",
+  "flashinfer-cubin==0.7.0+g37b688d2e589.cu132",
+  "flashinfer-jit-cache==0.7.0+g37b688d2e589.cu132",
   # The flashinfer-python build above requires nvidia-cutlass-dsl>=4.6.2a0,
   # conflicting with sglang's nvidia-cutlass-dsl[cu13]==4.6.0 pin. Override
   # only sglang's requirement so vllm's 4.7.1 and mcore's 4.6.2 pins remain
