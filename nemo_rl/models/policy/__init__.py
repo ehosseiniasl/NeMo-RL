@@ -815,7 +815,7 @@ class PolicyConfig(TypedDict):
     automodel_cfg: NotRequired[AutomodelConfig | AutomodelConfigDisabled]
     megatron_cfg: NotRequired[MegatronConfig | MegatronConfigDisabled]
     draft: NotRequired[DraftConfig]
-    pretrained_checkpoint: NotRequired[PretrainedCheckpointConfig]
+    pretrained_checkpoint: NotRequired[PretrainedCheckpointConfig | None]
     # Resolved once by the driver and carried to the student workers and (via
     # deepcopy) to the teacher group. Absent means full-vocabulary MOPD is off.
     on_policy_distillation_full: NotRequired[OnPolicyDistillationFullTransport]

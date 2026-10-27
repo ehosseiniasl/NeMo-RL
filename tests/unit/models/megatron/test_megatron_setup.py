@@ -4472,6 +4472,51 @@ class TestSetupModelConfig:
         model_cfg.__post_init__ = MagicMock()
         return model_cfg
 
+    @pytest.mark.parametrize("async_save", [False, True])
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_mimo_hub_id_cleared_before_runtime_validation(
+        self, request: pytest.FixtureRequest, async_save: bool, resume: bool
+    ) -> None:
+        from nemo_rl.models.megatron.setup import (
+            _create_checkpoint_config,
+            setup_model_config,
+        )
+
+        mocks = self._apply_patches(request)
+        mocks["_create_checkpoint_config"].side_effect = _create_checkpoint_config
+        model_cfg = self._make_model_cfg_mock()
+        config = {
+            "model_name": "org/model",
+            "pretrained_checkpoint": None,
+            "megatron_cfg": {
+                "mimo": {"parallelism": {}},
+                "checkpoint": {"async_save": async_save},
+            },
+        }
+        with (
+            patch("transformers.AutoConfig.from_pretrained"),
+            patch("nemo_rl.models.megatron.setup.AutoBridge") as bridge,
+        ):
+            bridge.from_hf_config.return_value.to_megatron_provider.return_value = (
+                model_cfg
+            )
+            setup_model_config(
+                config,
+                0,
+                torch.bfloat16,
+                "org/model",
+                "org/model",
+                weights_path="/resume" if resume else None,
+                optimizer_path="/resume" if resume else None,
+            )
+
+        checkpoint = mocks["_create_megatron_config"].call_args.args[1]
+        assert checkpoint.pretrained_checkpoint is None
+        assert checkpoint.load == ("/resume" if resume else None)
+        assert checkpoint.async_save is async_save
+        if async_save:
+            assert checkpoint.save == ("/resume" if resume else "org/model")
+
     def test_pretrained_fp8_without_optimizer_does_not_load_main_params_from_checkpoint(
         self, request
     ):
@@ -5537,13 +5582,229 @@ def test_mimo_setup_forwards_layer_wise_param_layout(layout, expected) -> None:
         ),
     ):
         setup_mimo_model_and_optimizer(
-            {"megatron_cfg": megatron_cfg},
+            {
+                "megatron_cfg": megatron_cfg,
+                "pretrained_checkpoint": {"format": "megatron_bridge", "path": "/ckpt"},
+            },
             MagicMock(),
             load_optimizer=True,
             load_weights=True,
         )
 
     assert calls == [expected]
+
+
+@pytest.mark.mcore
+def test_mimo_validate_model_paths_skips_conversion_cache() -> None:
+    """MIMO loads HF weights itself; the flat-model cache must not be consulted."""
+    from nemo_rl.models.megatron.setup import validate_model_paths
+
+    with (
+        patch(
+            "nemo_rl.models.megatron.mimo.resolve_mimo_sft_config",
+            return_value=object(),
+        ),
+        patch(
+            "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
+            side_effect=AssertionError("conversion cache accessed"),
+        ),
+    ):
+        assert validate_model_paths({"model_name": "/hf/model"}) == (
+            "/hf/model",
+            "/hf/model",
+            False,
+        )
+
+
+@pytest.mark.mcore
+@patch("nemo_rl.models.megatron.setup.import_model_from_hf_name")
+def test_mimo_handle_model_import_skips_flat_converter(mock_import: MagicMock) -> None:
+    from nemo_rl.models.megatron.setup import handle_model_import
+
+    config = {
+        "model_name": "/hf/model",
+        "megatron_cfg": {"force_reconvert_from_hf": True},
+    }
+    with patch(
+        "nemo_rl.models.megatron.mimo.resolve_mimo_sft_config",
+        return_value=object(),
+    ):
+        handle_model_import(config, "/hf/model", "/hf/model", False)
+
+    mock_import.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mimo", "pretrained", "expected"),
+    [
+        (None, None, False),
+        ({"parallelism": {}}, None, True),
+        ({"parallelism": {}}, {"format": "megatron_bridge", "path": "/ckpt"}, False),
+        (
+            {"parallelism": {}},
+            {"format": "megatron_lm", "path": "/ckpt", "load_weights": False},
+            False,
+        ),
+    ],
+)
+def test_mimo_direct_hf_requires_no_native_checkpoint(
+    mimo: dict[str, Any] | None, pretrained: dict[str, Any] | None, expected: bool
+) -> None:
+    from nemo_rl.models.megatron.mimo import mimo_loads_hf_directly
+
+    assert (
+        mimo_loads_hf_directly(
+            {"megatron_cfg": {"mimo": mimo}, "pretrained_checkpoint": pretrained}
+        )
+        is expected
+    )
+
+
+@pytest.mark.mcore
+class TestMimoDirectHfInit:
+    """setup_mimo_model_and_optimizer: when and how Bridge's HF initializer runs."""
+
+    @staticmethod
+    def _run(
+        policy_cfg: dict[str, Any], *, resume: bool
+    ) -> tuple[list[Any], MagicMock, MagicMock, MagicMock]:
+        from nemo_rl.models.megatron.setup import setup_mimo_model_and_optimizer
+
+        events = []
+        megatron_cfg = MagicMock()
+        policy_cfg["megatron_cfg"]["mimo"] = {"parallelism": {}}
+        pretrained = policy_cfg.get("pretrained_checkpoint")
+        # setup_model_config has already cleared the direct-HF path.
+        megatron_cfg.checkpoint.pretrained_checkpoint = (
+            pretrained["path"] if pretrained is not None else None
+        )
+        megatron_cfg.checkpoint.load = "/resume"
+        bridge = MagicMock()
+        bridge.load_hf_weights.side_effect = lambda *a, **k: events.append("hf-load")
+
+        def setup_megatron_mimo(
+            state: Any, build_data_iterators_fn: Any = None, **kwargs: Any
+        ) -> SimpleNamespace:
+            # Bridge must not see the HF dir as a pretrained Megatron checkpoint.
+            events.append(("pretrained", megatron_cfg.checkpoint.pretrained_checkpoint))
+            if kwargs.get("model_init_fn") is not None:
+                kwargs["model_init_fn"]("model", "infra")
+            events.append("optimizer")
+            return SimpleNamespace(
+                schedulers={},
+                active_module_name="language",
+                global_state=state,
+                model=[],
+                optimizer=None,
+            )
+
+        with (
+            patch("nemo_rl.models.megatron.setup.GlobalState"),
+            patch(
+                "nemo_rl.models.megatron.setup._patch_bridge_signal_handler_for_worker_threads"
+            ),
+            patch(
+                "nemo_rl.models.megatron.setup._register_mistral_pretokenized_config_safe_global"
+            ),
+            patch(
+                "nemo_rl.models.megatron.setup.checkpoint_exists",
+                return_value=resume,
+            ),
+            patch(
+                "megatron.bridge.training.setup_megatron_mimo.setup_megatron_mimo",
+                new=setup_megatron_mimo,
+            ),
+            patch(
+                "megatron.bridge.models.megatron_mimo.MegatronMIMOBridge.from_hf_pretrained",
+                return_value=bridge,
+            ) as from_hf,
+        ):
+            setup_mimo_model_and_optimizer(
+                policy_cfg, megatron_cfg, load_optimizer=True, load_weights=True
+            )
+
+        return events, from_hf, bridge, megatron_cfg
+
+    def test_fresh_run_loads_hf_after_build_before_optimizer(self) -> None:
+        policy_cfg = {
+            "model_name": "/hf/model",
+            "megatron_cfg": {},
+            "hf_config_overrides": {"rope_theta": 1.0},
+        }
+        events, from_hf, bridge, megatron_cfg = self._run(policy_cfg, resume=False)
+
+        assert events == [("pretrained", None), "hf-load", "optimizer"]
+        from_hf.assert_called_once_with(
+            "/hf/model",
+            parallelism_config=megatron_cfg.model.megatron_mimo_parallelism_config,
+            trust_remote_code=True,
+            torch_dtype=megatron_cfg.model.standard_provider.params_dtype,
+            rope_theta=1.0,
+        )
+        bridge.load_hf_weights.assert_called_once_with("model", infra="infra")
+
+    def test_resume_skips_hf_init(self) -> None:
+        policy_cfg = {"model_name": "/hf/model", "megatron_cfg": {}}
+        events, from_hf, _, _ = self._run(policy_cfg, resume=True)
+
+        assert events == [("pretrained", None), "optimizer"]
+        from_hf.assert_not_called()
+
+    def test_native_checkpoint_keeps_pretrained_path(self) -> None:
+        policy_cfg = {
+            "model_name": "/hf/model",
+            "megatron_cfg": {},
+            "pretrained_checkpoint": {"format": "megatron_bridge", "path": "/ckpt"},
+        }
+        events, from_hf, _, _ = self._run(policy_cfg, resume=False)
+
+        assert events == [("pretrained", "/ckpt"), "optimizer"]
+        from_hf.assert_not_called()
+
+
+@pytest.mark.mcore
+def test_mimo_setup_model_config_derives_provider_from_hf() -> None:
+    """Without a pretrained checkpoint, MIMO has no converted run_config.yaml to read."""
+    from nemo_rl.models.megatron.setup import setup_model_config
+
+    provider = object()
+
+    class _ReachedProvider(Exception):
+        pass
+
+    def stop_at_provider(model_cfg: Any, config: Any) -> None:
+        assert model_cfg is provider
+        raise _ReachedProvider
+
+    with (
+        patch(
+            "nemo_rl.models.megatron.mimo.resolve_mimo_sft_config",
+            return_value=object(),
+        ),
+        patch("nemo_rl.models.megatron.setup.validate_router_replay_config"),
+        patch(
+            "transformers.AutoConfig.from_pretrained", return_value="hf-config"
+        ) as from_pretrained,
+        patch("nemo_rl.models.megatron.setup.AutoBridge") as auto_bridge,
+        patch(
+            "nemo_rl.models.megatron.setup._apply_parallelism_config",
+            side_effect=stop_at_provider,
+        ),
+        pytest.raises(_ReachedProvider),
+    ):
+        auto_bridge.from_hf_config.return_value.to_megatron_provider.return_value = (
+            provider
+        )
+        setup_model_config(
+            {"model_name": "/hf/model", "megatron_cfg": {}},
+            0,
+            torch.bfloat16,
+            "/hf/model",
+            "/hf/model",
+        )
+
+    from_pretrained.assert_called_once_with("/hf/model", trust_remote_code=True)
+    auto_bridge.from_hf_config.assert_called_once_with("hf-config")
 
 
 @pytest.mark.mcore

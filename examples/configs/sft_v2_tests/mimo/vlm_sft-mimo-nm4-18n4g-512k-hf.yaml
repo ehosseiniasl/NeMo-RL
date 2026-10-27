@@ -1,0 +1,72 @@
+# 18-node sparse-HF save/resume validation from !424 (8 encoder + 64 language GPUs).
+# Requires Bridge !41 and NeMo-RL !425/!426 for the processor and logical lengths.
+# Install simplified_sparse_attention >= 0.1.0.dev6 in the worker environment.
+defaults: ../nm4_generalist_16n_mxfp8_cp64ep64_gbs4.yaml
+cluster:
+  num_nodes: 18
+  segment_size: null
+checkpointing:
+  pretrained_checkpoint: null
+  checkpoint_dir: /data/nemorl-runs/nt4-posttraining-ssa-upstream/nm4-post-nano-heartbeat-ssa18
+  save_period: 10
+  keep_top_k: 2
+policy:
+  megatron_cfg:
+    gradient_accumulation_fusion: false
+    model_overrides:
+      moe_hybridep_max_num_tokens_per_rank: 8192
+      cp_comm_type: all_gather
+    distributed_data_parallel_config:
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+    mimo:
+      single_owner_loader: true
+      async_finish: false
+      parallelism:
+        module_parallelisms:
+          images:
+            tensor_model_parallel_size: 1
+            pipeline_model_parallel_size: 1
+            context_parallel_size: 1
+            expert_model_parallel_size: 1
+            expert_tensor_parallel_size: 1
+            data_parallel_size: 8
+            rank_offset: 0
+          language:
+            tensor_model_parallel_size: 1
+            pipeline_model_parallel_size: 1
+            context_parallel_size: 64
+            expert_model_parallel_size: 64
+            expert_tensor_parallel_size: 1
+            data_parallel_size: 1
+            rank_offset: 8
+    use_layer_wise_param_layout: true
+    env_vars:
+      NCCL_NET_PLUGIN: none
+  model_name: /scratch/fsw/portfolios/nemotron/projects/nemotron_sw_post/users/bobchen/nm4/experiments/nm4_hf/hf_checkpoints/nemotron4-nano-ssa-stage2-iter500-vlm
+  pretrained_checkpoint: null
+  tokenizer:
+    name: ${policy.model_name}
+data_plane:
+  impl: transfer_queue
+  backend: simple
+  claim_meta_poll_interval_s: 0.5
+  simple:
+    storage_capacity: 1000000
+    num_storage_units: ${mul:2, ${cluster.num_nodes}}
+logger:
+  wandb:
+    project: nt4-posttraining-ssa-upstream
+    name: nm4-post-nano-heartbeat-ssa18
+  log_dir: artifacts/nm4-post-nano-heartbeat-ssa18/logs
+  tensorboard:
+    log_dir: artifacts/nm4-post-nano-heartbeat-ssa18/tensorboard
+data:
+  energon:
+    task_encoder:
+      options:
+        prompt_format: processor_chat_template
+      packing:
+        buffer_size: 500
+sft:
+  max_num_steps: 200
