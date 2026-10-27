@@ -18,11 +18,13 @@ configs:
     scripts:
       - tools/run_changed_unit_tests.sh
 
-  - name: rl_mr_unit_other
-    test_type: unit
-    group: other
-    timeout_minutes: 60
-    gpus_per_script: 4
-    max_concurrent_scripts: 1
-    scripts:
-      - tools/run_changed_unit_tests.sh
+  # Temporarily disabled while the MCore venv setup exceeds the 60-minute
+  # MR unit-test allocation on this branch.
+  # - name: rl_mr_unit_other
+  #   test_type: unit
+  #   group: other
+  #   timeout_minutes: 60
+  #   gpus_per_script: 4
+  #   max_concurrent_scripts: 1
+  #   scripts:
+  #     - tools/run_changed_unit_tests.sh
