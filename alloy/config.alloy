@@ -2,9 +2,12 @@
 // credentials come from the environment.
 //
 // Temporary patch: the cluster identity labels are pinned to oci-aga-slurm-1 so
-// that thinview and warthog select these streams, and log_file_path is
-// synthesized to satisfy warthog's APS filename matchers. log_file_path names no
-// real file; the true path is in the log_file_path_resolved structured metadata.
+// that thinview and warthog select these streams, and log_file_path and
+// log_file_name are synthesized to satisfy warthog's APS filename matchers. Set
+// APS_LOG_STAMP to the stamp in the job's --output name
+// (<job_name>_<job_id>_date_<APS_LOG_STAMP>.log) so log_file_name matches the log
+// path warthog records; unset, it falls back to "x". The true path of each file
+// is in the log_file_path_resolved structured metadata.
 logging {
   level  = "info"
   format = "logfmt"
@@ -27,7 +30,8 @@ loki.source.file "ray_internal" {
       log_kind      = "ray-internal",
       slurm_job_id  = sys.env("SLURM_JOB_ID"),
       job_id        = sys.env("SLURM_JOB_ID"),
-      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
+      log_file_name = sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -60,7 +64,8 @@ loki.source.file "wrapper" {
       log_kind      = "wrapper",
       slurm_job_id  = sys.env("SLURM_JOB_ID"),
       job_id        = sys.env("SLURM_JOB_ID"),
-      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
+      log_file_name = sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -93,7 +98,8 @@ loki.source.file "driver" {
       log_kind      = "driver",
       slurm_job_id  = sys.env("SLURM_JOB_ID"),
       job_id        = sys.env("SLURM_JOB_ID"),
-      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
+      log_file_name = sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -129,7 +135,8 @@ loki.source.file "sandbox" {
       log_kind      = "sandbox",
       slurm_job_id  = sys.env("SLURM_JOB_ID"),
       job_id        = sys.env("SLURM_JOB_ID"),
-      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_x.log",
+      log_file_path = "/logs/otelfilelog_paths/prod/" + sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
+      log_file_name = sys.env("SLURM_JOB_NAME") + "_" + coalesce(sys.env("SLURM_ARRAY_JOB_ID"), sys.env("SLURM_JOB_ID")) + "_date_" + coalesce(sys.env("APS_LOG_STAMP"), "x") + ".log",
 
       slurm_job_name      = sys.env("SLURM_JOB_NAME"),
       slurm_restart_count = sys.env("SLURM_RESTART_COUNT"),
@@ -155,6 +162,8 @@ loki.process "nemo_rl" {
       slurm_restart_count    = "",
       slurm_procid           = "",
       node                   = "",
+      // warthog's watcher discards records without a file name.
+      log_file_name          = "",
       // Not "filename": warthog's watcher rewrites a filename attribute into
       // log.file.path, overriding the synthesized log_file_path above.
       log_file_path_resolved = "filename",
