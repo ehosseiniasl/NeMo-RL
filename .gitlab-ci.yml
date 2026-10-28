@@ -126,7 +126,7 @@ rl_lint:
     TEST_NT4: "False"
     RL_CI_TRIGGER: "True"
 
-# Build a private RL image for each MR, then run its selected unit-test suite.
+# Build a private RL image for each MR, then run its selected test suite.
 # A supplied TEST_IMAGE skips the image build but still runs the selected suite.
 # Read cache from the target branch first, then from this MR's previous build.
 rl_image_build_on_merge_request:

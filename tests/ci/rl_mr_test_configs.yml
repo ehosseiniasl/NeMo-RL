@@ -28,3 +28,27 @@ configs:
   #   max_concurrent_scripts: 1
   #   scripts:
   #     - tools/run_changed_unit_tests.sh
+
+  - name: rl_mr_functional_singlecontroller_1
+    test_type: functional
+    timeout_minutes: 60
+    gpus_per_script: 4
+    max_concurrent_scripts: 1
+    scripts:
+      - tests/functional/L1_Functional_Tests_SingleController_1.sh
+
+  - name: rl_mr_functional_singlecontroller_2
+    test_type: functional
+    timeout_minutes: 60
+    gpus_per_script: 4
+    max_concurrent_scripts: 1
+    scripts:
+      - tests/functional/L1_Functional_Tests_SingleController_2_NoMegatronGeneration.sh
+
+  - name: rl_mr_functional_singlecontroller_3
+    test_type: functional
+    timeout_minutes: 60
+    gpus_per_script: 4
+    max_concurrent_scripts: 1
+    scripts:
+      - tests/functional/L1_Functional_Tests_SingleController_3_NoMegatronGeneration.sh

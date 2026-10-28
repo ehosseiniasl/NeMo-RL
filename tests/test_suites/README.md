@@ -2,7 +2,7 @@
 
 ## Test Suites
 
-Most test suites are defined in `.txt` files that list the test scripts to run:
+Test suites are defined in `.txt` files that list the test scripts to run:
 
 - `nightly.txt` - H100 tests for nightly CI (8 GPUs per node)
 - `release.txt` - H100 tests for release CI (8 GPUs per node)
@@ -14,23 +14,6 @@ Most test suites are defined in `.txt` files that list the test scripts to run:
 - `nightly_mlm_gb200.txt` - GB200 tests for the MLM nightly CI suite (4 GPUs per node)
 - `nightly_gym.txt` - H100 tests for the nightly Gym-bump CI lane (8 GPUs per node)
 - `nightly_gym_gb200.txt` - GB200 tests for the nightly Gym-bump CI lane (4 GPUs per node)
-
-- `tests/ci/rl_mr_test_configs.yml` - MR unit-test group definitions
-
-For MR unit tests, `nemo-ci` compares the checked-out commit with `main` and
-generates a job for each nonempty group: model (`tests/unit/models/`), data
-(`tests/unit/data/` and `tests/unit/data_plane/`), and other unit tests. Each
-job reserves one 4-GPU node for at most 60 minutes and passes only the changed
-test files in that group to `tests/run_unit.sh`. If no unit test files changed,
-the generated pipeline reports that the test shards were skipped.
-
-Each job uses `tools/run_changed_unit_tests.sh`, the common unit-test launcher,
-and an isolated Git worktree with the checked-out submodules linked in. The
-runner sets `FAST=1` and pytest's `--maxfail=0` so the selected files report all
-failures before the job exits. The suite is selected with
-`TESTS_TO_RUN_ON_THIS_COMMIT=rl_mr_unit`; its cluster is chosen through
-`RL_MR_TEST_CLUSTER_REGEX`. `TEST_NT4` nightly pipelines use their independent
-selector and do not use these jobs.
 
 ## Naming
 
