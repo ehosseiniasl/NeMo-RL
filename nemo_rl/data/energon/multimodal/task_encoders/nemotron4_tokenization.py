@@ -20,6 +20,8 @@ from typing import Any
 
 import torch
 
+from nemo_rl.data.multimodal_utils import resolve_image_token_id
+
 # Unicode Private Use Area. Tokenizing prose never produces it, and text parts
 # containing it are rejected, so a media placeholder cannot be forged by source
 # text. Mirrors the reference's _MM_MARKER (multimodal_tokenizer.py:514).
@@ -317,9 +319,14 @@ def _token_id(tokenizer: Any, token: str) -> int:
 
 
 def _processor_image_token_id(processor: Any) -> int:
-    """Resolve the checkpoint's visual token, retaining legacy NM4 spelling."""
-    token = getattr(processor, "image_token", None) or "<image>"
-    return _token_id(processor.tokenizer, token)
+    """Resolve the checkpoint's visual token id from the processor itself.
+
+    Shares ``resolve_image_token_id`` with the GRPO media split so SFT and GRPO
+    cannot disagree about which token the encoder's placeholders are counted
+    against. The legacy ``<image>`` literal is gone: the NM4 omni, Pixtral and
+    nemotron4 SSA processors all resolve ``image_token_id`` in ``__init__``.
+    """
+    return resolve_image_token_id(processor, processor.tokenizer)
 
 
 def _processor_template_tokens_and_mask(

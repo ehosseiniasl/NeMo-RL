@@ -148,7 +148,10 @@ def test_hf_plan_matches_processor_tokens(
 
 
 def test_legacy_token_and_format_remain_unchanged(processor: PixtralProcessor) -> None:
+    # A legacy NM4 export declares "<image>"; its processor resolves the id at
+    # construction, which is what the shared helper reads.
     processor.image_token = "<image>"
+    processor.image_token_id = 4
     adapter = _NemotronVisualProcessorAdapter(
         processor=processor,
         max_sequence_length=524288,
@@ -161,8 +164,12 @@ def test_legacy_token_and_format_remain_unchanged(processor: PixtralProcessor) -
 
 
 def test_invalid_image_token_fails_at_construction(processor: PixtralProcessor) -> None:
+    # A processor caches unk when its own token lookup fails; the adapter has to
+    # reject that at construction rather than scan the prompt for unk and find
+    # nothing.
     processor.image_token = "not_in_vocab"
-    with pytest.raises(ValueError, match="does not define token"):
+    processor.image_token_id = processor.tokenizer.unk_token_id
+    with pytest.raises(ValueError, match="image_token_id"):
         _NemotronVisualProcessorAdapter(
             processor=processor,
             max_sequence_length=524288,

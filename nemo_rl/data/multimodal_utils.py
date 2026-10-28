@@ -90,6 +90,9 @@ _PLACEHOLDER_STYLE_PROCESSOR_NAMES = frozenset(
         # Expands <image> into per-patch tokens with break/end markers through
         # __call__, and reports native per-image sizes for dynamic resolution.
         "PixtralProcessor",
+        # Remote-code nemotron4 SSA processor: same placeholder contract as
+        # Pixtral (per-patch image tokens with break/end markers, image_sizes).
+        "Nemotron4Processor",
     }
 )
 _DEFAULT_IMAGE_PATCH_DIM = 16
@@ -127,6 +130,48 @@ def uses_image_placeholder(processor: Any) -> bool:
         rather than tokenized ``apply_chat_template``.
     """
     return type(processor).__name__ in _PLACEHOLDER_STYLE_PROCESSOR_NAMES
+
+
+def resolve_image_token_id(processor: Any, tokenizer: Any) -> int:
+    """Return the vocabulary id of the processor's image placeholder.
+
+    The spelling belongs to the checkpoint, not to the codebase: nemotron4 SSA
+    exports declare ``<img>`` where the earlier ones declared ``<image>``. Every
+    placeholder-style processor resolves that spelling itself during
+    construction, so ``processor.image_token_id`` is the one source of truth and
+    an absent or unusable id is a metadata fault to report rather than a cue to
+    guess a literal.
+
+    ``unk`` is rejected rather than returned: a processor caches it when its own
+    token lookup fails, and scanning the prompt for ``unk`` matches nothing,
+    which surfaces much later as a placeholder count of zero.
+
+    Args:
+        processor: Multimodal processor carrying the checkpoint's image token.
+        tokenizer: Tokenizer whose ``unk_token_id`` the id is checked against.
+
+    Returns:
+        The image placeholder's token id.
+
+    Raises:
+        ValueError: If the processor exposes no usable integer image token id.
+    """
+    token_id = getattr(processor, "image_token_id", None)
+    unk_token_id = getattr(tokenizer, "unk_token_id", None)
+    # bool is an int subclass, so True would otherwise pass as id 1.
+    if (
+        isinstance(token_id, bool)
+        or not isinstance(token_id, int)
+        or token_id < 0
+        or (unk_token_id is not None and token_id == unk_token_id)
+    ):
+        raise ValueError(
+            f"{type(processor).__name__} must expose a non-negative integer "
+            f"image_token_id distinct from unk_token_id ({unk_token_id!r}), "
+            f"got {token_id!r}. Check the checkpoint's processor and tokenizer "
+            "metadata."
+        )
+    return token_id
 
 
 def image_patch_dim(processor: Any) -> int:
