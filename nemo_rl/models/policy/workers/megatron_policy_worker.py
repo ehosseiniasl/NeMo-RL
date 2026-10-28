@@ -74,6 +74,7 @@ from nemo_rl.data.energon.mimo_image_split import (
 )
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
+    resolve_image_token_id,
 )
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -3413,12 +3414,13 @@ class MegatronPolicyWorkerImpl(
                 f"tower's patch_dim, which {type(provider).__name__} does not "
                 "carry."
             )
+        image_token_id = resolve_image_token_id(self.processor, self.tokenizer)
         return EncoderMediaSplit(
             shard=shard,
             patch_dim=int(patch_dim),
             temporal_patch_size=mimo_config.encoder_media_split_temporal_patch_size,
             frame_weight=mimo_config.encoder_media_split_frame_weight,
-            image_token_id=self.tokenizer.convert_tokens_to_ids("<image>"),
+            image_token_id=image_token_id,
         )
 
     def _get_logprobs_mimo(

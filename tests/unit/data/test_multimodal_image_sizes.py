@@ -232,6 +232,7 @@ def test_real_pixtral_image_processor_matches_individual_images(
         "NemotronH_Nano_Omni_Reasoning_V3Processor",
         "NemotronH_Super_Omni_Reasoning_V3Processor",
         "NemotronH_Omni_Reasoning_V3Processor",
+        "Nemotron4Processor",
     ],
 )
 @pytest.mark.parametrize("layout", ["raw", "ragged", "prepatchified"])

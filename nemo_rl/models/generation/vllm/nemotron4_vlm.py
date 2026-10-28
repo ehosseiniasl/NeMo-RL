@@ -56,6 +56,24 @@ NEMOTRON4_VLM_ARCH = "Nemotron4ForConditionalGeneration"
 NEMOTRON4_TEXT_ARCH = "Nemotron4ForCausalLM"
 _MODEL_CLS_NAME = "Nemotron4VLMForConditionalGeneration"
 
+# How the scaled side is rounded belongs to the image processor, not to this
+# grid, and NT4 exports do not agree on which processor they resolve: the SSA
+# export registers its nemotron4 remote code through auto_map, while the dense
+# one ships the same files with no auto_map at all and so resolves plain
+# Pixtral. The nemotron4 processors round before aligning up to the merged
+# patch; HF's Pixtral processors deliberately floor, "to ensure the image is
+# always smaller than the given longest_edge". The two differ by a whole patch
+# row on the ~1.8% of geometries whose scaled side lands just past a multiple of
+# the merged patch, so a grid hardcoded to either one misstates the placeholder
+# count for half the checkpoints. Each family's Pil variant is the PIL/NumPy
+# backend of the same transform and rounds identically.
+_IMAGE_PROCESSOR_SIDE_ROUNDING = {
+    "Nemotron4ImageProcessor": round,
+    "Nemotron4ImageProcessorPil": round,
+    "PixtralImageProcessor": math.floor,
+    "PixtralImageProcessorPil": math.floor,
+}
+
 _model_cls: type | None = None
 
 
@@ -75,14 +93,27 @@ def _build_nemotron4_vlm_cls() -> type:
     class _Nemotron4HFEncoderInfo(Mistral3HFEncoderInfo):
         """Mistral3's encoder info without its config type assertion."""
 
+        def __init__(self, *args: Any, round_side: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._round_side = round_side
+
         def get_patch_grid_size(
             self, *, image_width: int, image_height: int
         ) -> tuple[int, int]:
             max_size = self.get_image_size()
             ratio = max(image_width / max_size, image_height / max_size)
             if ratio > 1:
-                image_width = math.floor(image_width / ratio)
-                image_height = math.floor(image_height / ratio)
+                # This grid has to agree token-for-token with the resize the
+                # resolved image processor actually performs, so the rounding
+                # comes from that processor rather than being fixed here.
+                # Flooring where the processor rounds -- or the reverse --
+                # differs by a whole patch row whenever the scaled side lands
+                # just past an exact multiple of the merged patch: floor keeps
+                # 28k and aligns to k rows where round gives 28k+1 and aligns to
+                # k+1, so the prompt would carry one row of placeholders fewer
+                # (or more) than the pixels the encoder emits.
+                image_width = self._round_side(image_width / ratio)
+                image_height = self._round_side(image_height / ratio)
 
             merged_patch_size = (
                 self.vision_config.patch_size * self.hf_config.spatial_merge_size
@@ -103,11 +134,27 @@ def _build_nemotron4_vlm_cls() -> type:
             self, mm_processor_kwargs: Mapping[str, object] | None = None
         ) -> Any:
             processor = self.get_hf_processor()
-            size = processor.image_processor.size
+            image_processor = processor.image_processor
+            image_processor_name = type(image_processor).__name__
+            round_side = _IMAGE_PROCESSOR_SIDE_ROUNDING.get(image_processor_name)
+            if round_side is None:
+                raise ValueError(
+                    f"{NEMOTRON4_VLM_ARCH} resolved {image_processor_name}, "
+                    "whose resize rounding this grid does not know. The patch "
+                    "grid must round the scaled image side exactly as the image "
+                    "processor does, or the prompt's placeholder rows disagree "
+                    "with the features the encoder emits. Add "
+                    f"{image_processor_name} to the rounding table in "
+                    f"{__name__} once its get_resize_output_image_size is "
+                    "confirmed."
+                )
+            size = image_processor.size
             merged_kwargs = self.ctx.get_merged_mm_kwargs(mm_processor_kwargs or {})
             if override_size := merged_kwargs.get("size"):
                 size = size | override_size
-            return _Nemotron4HFEncoderInfo(self.get_hf_config(), size["longest_edge"])
+            return _Nemotron4HFEncoderInfo(
+                self.get_hf_config(), size["longest_edge"], round_side=round_side
+            )
 
     @MULTIMODAL_REGISTRY.register_processor(
         Mistral3MultiModalProcessor,

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -22,6 +24,7 @@ from nemo_rl.data.multimodal_utils import (
     chunks_accept_media_token_validity_mask,
     image_counts_by_row,
     media_placeholder_token_id_from_chunks,
+    resolve_image_token_id,
 )
 
 IMG = 7  # stand-in media token id
@@ -206,3 +209,45 @@ def test_attach_ignores_a_batch_whose_input_ids_are_not_2d():
     batch = {"input_ids": torch.tensor([TXT, IMG])}
     attach_media_token_validity_mask(batch, IMG)
     assert "media_token_validity_mask" not in batch
+
+
+def _tokenizer(unk_token_id=0):
+    return SimpleNamespace(unk_token_id=unk_token_id)
+
+
+def test_resolver_returns_the_id_the_processor_resolved():
+    # The nemotron4 SSA exports spell the token "<img>" and resolve it to 18
+    # themselves; a hardcoded "<image>" lookup landed on unk instead.
+    processor = SimpleNamespace(image_token="<img>", image_token_id=18)
+    assert resolve_image_token_id(processor, _tokenizer()) == 18
+
+
+def test_resolver_accepts_an_id_when_the_tokenizer_has_no_unk():
+    processor = SimpleNamespace(image_token_id=18)
+    assert resolve_image_token_id(processor, _tokenizer(unk_token_id=None)) == 18
+
+
+@pytest.mark.parametrize(
+    "token_id",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("18", id="string"),
+        pytest.param(18.0, id="float"),
+        # bool subclasses int, so True would otherwise resolve as id 1.
+        pytest.param(True, id="bool"),
+        pytest.param(-1, id="negative"),
+    ],
+)
+def test_resolver_rejects_an_unusable_id(token_id):
+    processor = SimpleNamespace(image_token="<img>", image_token_id=token_id)
+    with pytest.raises(ValueError, match="image_token_id"):
+        resolve_image_token_id(processor, _tokenizer())
+
+
+def test_resolver_rejects_a_cached_unk_id():
+    # Processor construction caches unk when its own token lookup fails. Scanning
+    # the prompt for unk matches nothing, which used to surface much later as a
+    # placeholder count of zero instead of at the point of resolution.
+    processor = SimpleNamespace(image_token="<image>", image_token_id=0)
+    with pytest.raises(ValueError, match="unk_token_id"):
+        resolve_image_token_id(processor, _tokenizer(unk_token_id=0))
