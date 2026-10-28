@@ -7,6 +7,18 @@ image as cache sources. These builds do not run RL tests. Pushes to protected
 branches run lint and refresh that branch's RL-Gym image. Pushes to branches
 with an open MR use the MR pipeline, avoiding duplicate runs.
 
+## NeMo-RL merge-request tests
+
+Merge request test jobs are configured in `tests/ci/rl_mr_test_configs.yml`.
+They run the changed-file unit-test shards plus the SingleController 1, 2, and
+3 functional suites. Each functional suite reserves a four-GPU node and uses
+the NeMo-Gym runtime. Unit shards run only when the MR changes unit-test files;
+the functional suites run independently of those file changes.
+
+The suite is selected with `TESTS_TO_RUN_ON_THIS_COMMIT=rl_mr_unit`, and the
+cluster is selected with `RL_MR_TEST_CLUSTER_REGEX`. The `TEST_NT4` selector
+controls the separate post-training test pipeline documented below.
+
 ## Post-training script suites
 
 Nightly and manually selected post-training suites are configured in
