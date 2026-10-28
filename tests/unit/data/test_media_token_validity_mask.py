@@ -244,6 +244,15 @@ def test_resolver_rejects_an_unusable_id(token_id):
         resolve_image_token_id(processor, _tokenizer())
 
 
+def test_resolver_names_the_caller_when_no_processor_was_supplied():
+    # The nt4_fullgeneralist MIMO SFT nightly failed here reading
+    # "NoneType must expose ... Check the checkpoint's processor and tokenizer
+    # metadata", which pointed at a checkpoint that was fine. An absent
+    # processor is the caller's fault and has to say so.
+    with pytest.raises(ValueError, match="requires a multimodal processor"):
+        resolve_image_token_id(None, _tokenizer())
+
+
 def test_resolver_rejects_a_cached_unk_id():
     # Processor construction caches unk when its own token lookup fails. Scanning
     # the prompt for unk matches nothing, which used to surface much later as a
