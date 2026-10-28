@@ -154,8 +154,20 @@ def resolve_image_token_id(processor: Any, tokenizer: Any) -> int:
         The image placeholder's token id.
 
     Raises:
-        ValueError: If the processor exposes no usable integer image token id.
+        ValueError: If no processor was supplied, or if the one supplied exposes
+            no usable integer image token id.
     """
+    # Separated from the metadata check below because the two have different
+    # owners: no processor at all is a caller that has not plumbed one through,
+    # while a processor with an unusable id is a checkpoint to go and inspect.
+    # Reporting both as the latter sends the reader to the wrong place -- the
+    # message said "NoneType" and named the checkpoint when the real fault was
+    # an SFT worker that never forwarded its processor.
+    if processor is None:
+        raise ValueError(
+            "resolve_image_token_id requires a multimodal processor, got None. "
+            "The caller did not supply one; the checkpoint is not implicated."
+        )
     token_id = getattr(processor, "image_token_id", None)
     unk_token_id = getattr(tokenizer, "unk_token_id", None)
     # bool is an int subclass, so True would otherwise pass as id 1.

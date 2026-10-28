@@ -2433,7 +2433,7 @@ class MegatronPolicyWorkerImpl(
             if split_encoder_media and self.mimo_encoder_media_split is not None:
                 apply_encoder_media_split(
                     data,
-                    self.mimo_encoder_media_split,
+                    self._encoder_media_split_for_use(),
                     row_groups=get_microbatch_row_ranges(data, self.cfg, state["mbs"]),
                 )
             (
@@ -3414,14 +3414,39 @@ class MegatronPolicyWorkerImpl(
                 f"tower's patch_dim, which {type(provider).__name__} does not "
                 "carry."
             )
-        image_token_id = resolve_image_token_id(self.processor, self.tokenizer)
+        # image_token_id is deliberately left unresolved here. Only GRPO splits
+        # media through this worker -- it is the one caller that passes
+        # split_encoder_media=True -- while SFT arrives with the Energon task
+        # encoder's split already applied. Resolving it in __init__ therefore
+        # buys SFT nothing and costs it the run: SFTMegatronPolicyWorker takes
+        # ``processor`` as its own keyword and does not forward it to super(),
+        # so self.processor is None on every SFT worker and the resolve raised
+        # before the first step. See _encoder_media_split_for_use.
         return EncoderMediaSplit(
             shard=shard,
             patch_dim=int(patch_dim),
             temporal_patch_size=mimo_config.encoder_media_split_temporal_patch_size,
             frame_weight=mimo_config.encoder_media_split_frame_weight,
-            image_token_id=image_token_id,
         )
+
+    def _encoder_media_split_for_use(self) -> EncoderMediaSplit:
+        """Return this rank's media split with its image placeholder resolved.
+
+        The spelling of that placeholder belongs to the checkpoint, so it has to
+        come from the processor rather than a literal, and the processor is only
+        guaranteed to be on the worker by the time media is actually split.
+        Resolving on first use keeps the id authoritative for GRPO without
+        making every MIMO worker, SFT included, depend on it at construction.
+        """
+        split = self.mimo_encoder_media_split
+        assert split is not None
+        if split.image_token_id is None:
+            split = replace(
+                split,
+                image_token_id=resolve_image_token_id(self.processor, self.tokenizer),
+            )
+            self.mimo_encoder_media_split = split
+        return split
 
     def _get_logprobs_mimo(
         self,
@@ -3469,7 +3494,7 @@ class MegatronPolicyWorkerImpl(
             if split_encoder_media and self.mimo_encoder_media_split is not None:
                 apply_encoder_media_split(
                     data,
-                    self.mimo_encoder_media_split,
+                    self._encoder_media_split_for_use(),
                     row_groups=get_microbatch_row_ranges(
                         data, self.cfg, logprob_batch_size
                     ),
