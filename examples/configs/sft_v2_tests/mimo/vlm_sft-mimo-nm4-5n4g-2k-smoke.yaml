@@ -16,6 +16,9 @@ policy:
     context_parallel_size: 4
     expert_model_parallel_size: 16
     hybridep_num_ranks_per_nvlink_domain: 16
+    model_overrides:
+      # EP16 spans four CP4 replicas, whose packs differ in length.
+      moe_hybridep_pad_uneven_dispatch_inputs: true
     mimo:
       parallelism:
         module_parallelisms:

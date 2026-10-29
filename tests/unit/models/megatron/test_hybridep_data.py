@@ -398,6 +398,11 @@ def test_mimo_hybridep_packing_requires_mcore_padding(
             "mimo": {},
             "moe_flex_dispatcher_backend": "hybridep",
             "model_overrides": model_overrides,
+            # 5n smoke: EP16 spans four CP4 replicas, whose packs differ.
+            "tensor_model_parallel_size": 1,
+            "context_parallel_size": 4,
+            "expert_tensor_parallel_size": 1,
+            "expert_model_parallel_size": 16,
         },
         "sequence_packing": {"enabled": True},
     }
@@ -405,6 +410,27 @@ def test_mimo_hybridep_packing_requires_mcore_padding(
         ValueError, match="moe_hybridep_pad_uneven_dispatch_inputs=true"
     ):
         configure_hybridep_packed_input_padding(MagicMock(), config)
+
+
+@pytest.mark.mcore
+def test_mimo_hybridep_packing_needs_no_padding_when_ep_is_one_replica() -> None:
+    # HybridEP imports optional MCore dependencies.
+    from nemo_rl.models.megatron.hybridep import configure_hybridep_packed_input_padding
+
+    config = {
+        "megatron_cfg": {
+            "mimo": {},
+            "moe_flex_dispatcher_backend": "hybridep",
+            "model_overrides": {"moe_hybridep_pad_uneven_dispatch_inputs": False},
+            # 19n recipe: EP64 is the CP64 group of one language replica.
+            "tensor_model_parallel_size": 1,
+            "context_parallel_size": 64,
+            "expert_tensor_parallel_size": 1,
+            "expert_model_parallel_size": 64,
+        },
+        "sequence_packing": {"enabled": True},
+    }
+    configure_hybridep_packed_input_padding(MagicMock(), config)
 
 
 @pytest.mark.mcore

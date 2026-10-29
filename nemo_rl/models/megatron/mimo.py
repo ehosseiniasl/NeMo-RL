@@ -54,6 +54,23 @@ def mimo_loads_hf_directly(policy_config: Mapping[str, Any]) -> bool:
     )
 
 
+def hybridep_group_is_one_mimo_replica(megatron_config: Mapping[str, Any]) -> bool:
+    """Whether each HybridEP group is exactly one MIMO language replica.
+
+    The MIMO grid orders ranks tp-cp-dp-pp and its expert view expt_tp-ep-expt_dp-pp,
+    so the expert TP x EP group is the TP x CP group when the sizes match. Its ranks
+    share one pack, and packing alignment (128 x 2 CP, x TP with SP) gives each rank
+    the same 64-aligned token count, so MCore's uneven-dispatch padding adds no row.
+    The worker checks these first-class sizes against the language module's.
+    """
+    return megatron_config.get("mimo") is not None and (
+        megatron_config["expert_tensor_parallel_size"]
+        * megatron_config["expert_model_parallel_size"]
+        == megatron_config["tensor_model_parallel_size"]
+        * megatron_config["context_parallel_size"]
+    )
+
+
 def validate_mimo_parallelism(
     mimo_config: MIMOSFTConfig,
     *,
