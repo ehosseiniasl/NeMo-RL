@@ -594,7 +594,7 @@ def _deferred_save_controller(tmp_path: Path) -> object:
     controller._save_state.total_steps = 10
     controller._defer_checkpoint_finalize = True
     controller._trainer = create_autospec(Policy, instance=True)
-    controller._placement_plan = SimpleNamespace(logical_world_size=2)
+    controller._placement_plan = SimpleNamespace(logical_world_size=2, copies=[0, 1])
     controller._loader_state_dicts = MagicMock(return_value=[{}, {}])
     controller._checkpointer = MagicMock()
     controller._checkpointer.init_tmp_checkpoint.return_value = str(tmp_path)
@@ -602,15 +602,16 @@ def _deferred_save_controller(tmp_path: Path) -> object:
     return controller
 
 
-def test_save_checkpoint_finalizes_in_background_by_default(tmp_path: Path) -> None:
+def test_save_checkpoint_finalizes_in_line_by_default(tmp_path: Path) -> None:
     controller = _deferred_save_controller(tmp_path)
     controller._defer_checkpoint_finalize = False
+    order = MagicMock()
+    order.attach_mock(controller._trainer.finalize_async_save, "finalize")
+    order.attach_mock(controller._checkpointer.begin_finalization, "publish")
 
     controller._save_checkpoint({})
 
-    controller._checkpointer.begin_finalization.assert_called_once_with(
-        str(tmp_path), wait_fn=controller._trainer.finalize_async_save
-    )
+    assert order.mock_calls == [call.finalize(), call.publish(str(tmp_path))]
     assert controller._pending_checkpoint_path is None
 
 
@@ -819,6 +820,19 @@ def test_checkpoint_metric_rejects_a_metric_no_step_produces() -> None:
         (
             {"sft_overrides": {"val_period": 10}},
             "data.validation is null",
+        ),
+        (
+            {"sft_overrides": {"defer_async_checkpoint_finalize": True}},
+            "requires policy.megatron_cfg.checkpoint.async_save",
+        ),
+        (
+            {
+                "sft_overrides": {"defer_async_checkpoint_finalize": True},
+                "policy_overrides": {
+                    "megatron_cfg": {"checkpoint": {"async_save": False}}
+                },
+            },
+            "requires policy.megatron_cfg.checkpoint.async_save",
         ),
         (
             {"data_overrides": {"max_input_seq_length": None}},

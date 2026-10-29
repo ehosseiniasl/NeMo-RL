@@ -3385,6 +3385,56 @@ class TestCreateCheckpointConfig:
         assert checkpoint_config.async_save is False
         assert checkpoint_config.ckpt_assume_constant_structure is True
 
+    @pytest.mark.parametrize(
+        ("ckpt_cfg", "message"),
+        [
+            (
+                {"empty_cache_before_save": "never"},
+                "must be 'every_save' or 'first_save'",
+            ),
+            (
+                {"empty_cache_before_save": "first_save"},
+                "requires ckpt_assume_constant_structure=true",
+            ),
+            (
+                {
+                    "empty_cache_before_save": "first_save",
+                    "ckpt_assume_constant_structure": False,
+                },
+                "requires ckpt_assume_constant_structure=true",
+            ),
+        ],
+    )
+    def test_empty_cache_before_save_rejects_unsafe_values(
+        self, tmp_path, ckpt_cfg, message
+    ):
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        with pytest.raises(ValueError, match=message):
+            _create_checkpoint_config(
+                str(tmp_path / "pretrained"),
+                str(tmp_path / "weights"),
+                str(tmp_path / "optimizer"),
+                ckpt_cfg=ckpt_cfg,
+            )
+
+    def test_empty_cache_before_save_first_save_with_constant_structure(self, tmp_path):
+        """first_save is accepted with a cached save plan and stays NeMo RL-side."""
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        checkpoint_config = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            str(tmp_path / "weights"),
+            str(tmp_path / "optimizer"),
+            ckpt_cfg={
+                "empty_cache_before_save": "first_save",
+                "ckpt_assume_constant_structure": True,
+            },
+        )
+
+        assert checkpoint_config.ckpt_assume_constant_structure is True
+        assert not hasattr(checkpoint_config, "empty_cache_before_save")
+
     def test_absent_ckpt_assume_constant_structure_uses_bridge_default(self, tmp_path):
         """ckpt_assume_constant_structure is omitted unless set in YAML."""
         from megatron.bridge.training.config import (

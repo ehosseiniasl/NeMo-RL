@@ -2518,6 +2518,22 @@ def _create_checkpoint_config(
         if field in cfg:
             kwargs[field] = cfg[field]
 
+    # NeMo RL-only knob, read by the policy worker; validated here with its siblings.
+    if "empty_cache_before_save" in cfg:
+        if cfg["empty_cache_before_save"] not in ("every_save", "first_save"):
+            raise ValueError(
+                "megatron_cfg.checkpoint.empty_cache_before_save must be "
+                f"'every_save' or 'first_save', got {cfg['empty_cache_before_save']!r}."
+            )
+        if cfg["empty_cache_before_save"] == "first_save" and not cfg.get(
+            "ckpt_assume_constant_structure"
+        ):
+            raise ValueError(
+                "megatron_cfg.checkpoint.empty_cache_before_save='first_save' "
+                "requires ckpt_assume_constant_structure=true: without a cached "
+                "save plan every save rebuilds it and needs the cache released."
+            )
+
     # Megatron-Bridge requires checkpoint.save != None when async_save is enabled.
     # On a fresh run (no prior checkpoint), weights_path is None, so fall back to
     # pretrained_path as a placeholder — save_checkpoint() overwrites it with the

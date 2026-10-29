@@ -2621,6 +2621,44 @@ def test_megatron_save_checkpoint_records_scheduler_position(monkeypatch):
     assert saved_consumed_samples == [96]
 
 
+def _release_cache_worker(checkpoint_cfg):
+    import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+
+    worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+    worker.cfg = {"megatron_cfg": {"enabled": True}}
+    if checkpoint_cfg is not None:
+        worker.cfg["megatron_cfg"]["checkpoint"] = checkpoint_cfg
+    worker.rank = 0
+    return worker
+
+
+@pytest.mark.parametrize(
+    "checkpoint_cfg",
+    [None, {}, {"empty_cache_before_save": "every_save"}],
+)
+def test_megatron_release_cache_before_every_save_by_default(checkpoint_cfg):
+    worker = _release_cache_worker(checkpoint_cfg)
+
+    for saves_done in range(3):
+        worker._num_checkpoint_saves = saves_done
+        assert worker._release_cache_before_save() is True
+
+
+def test_megatron_release_cache_before_first_save_only():
+    worker = _release_cache_worker(
+        {
+            "empty_cache_before_save": "first_save",
+            "ckpt_assume_constant_structure": True,
+        }
+    )
+
+    assert worker._release_cache_before_save() is True
+    worker._num_checkpoint_saves = 1
+    assert worker._release_cache_before_save() is False
+    worker._num_checkpoint_saves = 5
+    assert worker._release_cache_before_save() is False
+
+
 @pytest.mark.parametrize("cache_active", [True, False])
 def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
     monkeypatch, cache_active
@@ -2934,6 +2972,7 @@ def _poll_worker(monkeypatch, *, async_save=True, queue_sizes=(1, 1)):
 
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
     worker.cfg = {"generation": None}
+    worker.mimo_runtime = None
     worker.mcore_state = SimpleNamespace(
         cfg=SimpleNamespace(
             checkpoint=SimpleNamespace(
@@ -2941,6 +2980,7 @@ def _poll_worker(monkeypatch, *, async_save=True, queue_sizes=(1, 1)):
                 use_persistent_ckpt_worker=True,
                 ckpt_assume_constant_structure=True,
                 async_ckpt_use_cpu_shm=True,
+                custom_manager_class=None,
             )
         )
     )
@@ -2977,6 +3017,34 @@ def test_megatron_poll_async_save_finalizes_without_blocking(monkeypatch, finish
 
     assert events == [("finalize", False)]
     assert done is finished
+
+
+def test_megatron_poll_async_save_finalizes_mimo_through_its_checkpoint_manager(
+    monkeypatch,
+):
+    worker_module, worker, events = _poll_worker(monkeypatch, queue_sizes=(1, 0))
+    worker.mimo_runtime = SimpleNamespace(
+        checkpoint_manager=SimpleNamespace(
+            finalize_async_saves=lambda **kwargs: events.append(
+                ("mimo_finalize", kwargs["blocking"])
+            )
+        )
+    )
+
+    assert worker_module.MegatronPolicyWorkerImpl.poll_async_save(worker) is True
+    assert events == [("mimo_finalize", False)]
+
+
+def test_megatron_poll_async_save_keeps_blocking_finalize_for_custom_manager(
+    monkeypatch,
+):
+    worker_module, worker, events = _poll_worker(monkeypatch, queue_sizes=(1,))
+    worker.mcore_state.cfg.checkpoint.custom_manager_class = "pkg.module.Manager"
+    worker.finalize_async_save = MagicMock()
+
+    assert worker_module.MegatronPolicyWorkerImpl.poll_async_save(worker) is True
+    worker.finalize_async_save.assert_called_once_with()
+    assert events == []
 
 
 def test_megatron_poll_async_save_keeps_blocking_finalize_for_unsafe_ipc_cache(

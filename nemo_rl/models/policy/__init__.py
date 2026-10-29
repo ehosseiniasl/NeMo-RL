@@ -420,6 +420,15 @@ class MegatronCheckpointConfig(TypedDict, total=False):
     # Skip metadata recomputation after the first two saves when the sharded
     # state structure is constant across steps.
     ckpt_assume_constant_structure: bool
+    # NeMo RL only (not forwarded to Megatron Bridge). When to release the PyTorch
+    # allocator cache before a save: "every_save" (default) or "first_save". The
+    # release leaves room for the NCCL buffers the first save's plan exchange
+    # allocates outside the cache, but the next training step then regrows the
+    # cache. With ckpt_assume_constant_structure only the first save in a process
+    # builds the plan, so "first_save" avoids that cost on later saves; it
+    # requires ckpt_assume_constant_structure=true. Recommended: "first_save" when
+    # ckpt_assume_constant_structure is true.
+    empty_cache_before_save: Literal["every_save", "first_save"]
     # Field names match megatron.bridge CheckpointConfig (ckpt_ prefix).
     ckpt_fully_parallel_save_process_group: str  # "dp" | "ep_dp"
     ckpt_fully_parallel_load_process_group: str  # "dp" | "ep_dp"
