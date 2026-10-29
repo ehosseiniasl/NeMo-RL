@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1451,6 +1452,97 @@ def test_setup_charges_the_placement_wait_to_cluster_init() -> None:
         "policy_init must cover the policy build alone, not the placement wait"
     )
     assert timing.total_setup_time_s == 10.0
+
+@pytest.mark.parametrize(
+    ("expert_parallel_size", "message"),
+    [
+        # EP == CP: past the padding gate to the next alignment check.
+        (2, "max_input_seq_length to be divisible"),
+        # EP spans two CP replicas with different packs: padding stays required.
+        (4, "moe_hybridep_pad_uneven_dispatch_inputs=true"),
+    ],
+)
+def test_mimo_hybridep_needs_dispatch_padding_only_across_replicas(
+    expert_parallel_size: int, message: str
+) -> None:
+    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
+
+    config = _valid_setup_config(
+        data_overrides={
+            "max_input_seq_length": 130,
+            "energon": SimpleNamespace(packing_buffer_size=64),
+        },
+        policy_overrides={
+            "megatron_cfg": {
+                "context_parallel_size": 2,
+                "expert_model_parallel_size": expert_parallel_size,
+                "expert_tensor_parallel_size": 1,
+                "moe_token_dispatcher_type": "flex",
+                "moe_flex_dispatcher_backend": "hybridep",
+                "model_overrides": {"moe_hybridep_pad_uneven_dispatch_inputs": False},
+                "mimo": {"parallelism": {"module_parallelisms": {}}},
+            },
+            "sequence_packing": {
+                "enabled": True,
+                "fuse_loss": True,
+                "algorithm": "greedy_knapsack",
+            },
+        },
+    )
+    config.data_plane = {"impl": "transfer_queue"}
+    config.data["energon"].topology_mapper = "default"
+    config.policy["train_micro_batch_size"] = 1
+    config.policy["make_sequence_length_divisible_by"] = 4
+    config.data["energon"].task_encoder.packing.options.sequence_length_pad_multiple = 4
+    with pytest.raises(ValueError, match=re.escape(message)):
+        setup_sft_v2(config, MagicMock())
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize(
+    ("recipe", "needs_padding"),
+    [
+        ("vlm_sft-mimo-nm4-19n4g-512k.yaml", False),
+        ("vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml", False),
+        # EP16 spans four CP4 replicas.
+        ("vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml", True),
+    ],
+)
+def test_mimo_recipes_meet_driver_and_worker_padding_guards(
+    recipe: str, needs_padding: bool
+) -> None:
+    from omegaconf import OmegaConf
+
+    from nemo_rl.algorithms.sft_v2 import MasterConfig, setup_sft_v2
+
+    # HybridEP imports optional MCore dependencies.
+    from nemo_rl.models.megatron.hybridep import configure_hybridep_packed_input_padding
+    from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
+
+    register_omegaconf_resolvers()
+    recipe_dir = Path(__file__).parents[3] / "examples/configs/sft_v2_tests/mimo"
+    resolved = OmegaConf.to_container(load_config(recipe_dir / recipe), resolve=True)
+    model_overrides = resolved["policy"]["megatron_cfg"]["model_overrides"]
+    assert model_overrides["moe_hybridep_pad_uneven_dispatch_inputs"] is needs_padding
+    model_overrides["moe_hybridep_pad_uneven_dispatch_inputs"] = False
+    config = MasterConfig.model_validate(resolved)
+    rejected = "moe_hybridep_pad_uneven_dispatch_inputs=true"
+
+    # The driver validates the whole config before its first checkpoint read.
+    with (
+        patch(
+            "nemo_rl.algorithms.sft_v2.CheckpointManager",
+            side_effect=RuntimeError("validated"),
+        ),
+        pytest.raises(
+            (ValueError, RuntimeError),
+            match=rejected if needs_padding else "validated",
+        ),
+    ):
+        setup_sft_v2(config, MagicMock())
+    with pytest.raises(ValueError, match=rejected) if needs_padding else nullcontext():
+        configure_hybridep_packed_input_padding(MagicMock(), config.policy)
+
 
 @pytest.mark.parametrize(
     "difference",

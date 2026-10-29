@@ -21,6 +21,8 @@ policy:
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
     model_overrides:
       cp_comm_type: all_gather
+      # EP64 = CP64: every EP rank holds an equal shard of the same pack.
+      moe_hybridep_pad_uneven_dispatch_inputs: false
       # 524288 tokens / language CP 64
       moe_hybridep_max_num_tokens_per_rank: 8192
       vision_bias_activation_fusion: true
