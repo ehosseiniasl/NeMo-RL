@@ -901,9 +901,29 @@ class SFTSingleControllerActor:
             if self._defer_checkpoint_finalize:
                 self._pending_checkpoint_path = checkpoint_path
             else:
-                self._checkpointer.begin_finalization(
-                    checkpoint_path, wait_fn=self._trainer.finalize_async_save
-                )
+                # Finalize on this thread before a step-ahead update can run.
+                self._trainer.finalize_async_save()
+                self._checkpointer.begin_finalization(checkpoint_path)
+
+    def _finish_pending_save(self, *, blocking: bool) -> None:
+        """Finalize and publish an async save deferred by defer_async_checkpoint_finalize.
+
+        Runs between steps, and once more at teardown so a run that raises after a
+        save still publishes it. A non-blocking poll finalizes the save on every
+        policy worker only once all ranks' background writes are done, so the write
+        overlaps training rather than holding back the next step. Finalization runs
+        collectives on the training communicator, so it stays on the workers' step
+        boundaries rather than in a background thread. tmp_step_N becomes step_N only
+        after it.
+        """
+        if self._pending_checkpoint_path is None:
+            return
+        if blocking:
+            self._trainer.finalize_async_save()
+        elif not self._trainer.poll_async_save():
+            return
+        self._checkpointer.begin_finalization(self._pending_checkpoint_path)
+        self._pending_checkpoint_path = None
 
     def _finish_pending_save(self, *, blocking: bool) -> None:
         """Finalize and publish an async save deferred by defer_async_checkpoint_finalize.

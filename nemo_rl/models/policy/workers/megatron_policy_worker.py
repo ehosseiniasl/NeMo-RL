@@ -860,6 +860,8 @@ class MegatronPolicyWorkerImpl(
     _train_step_state: Optional[dict[str, Any]] = None
     _remote_sparse_refit: Any = None
     _async_checkpoint_cuda_cache_active: bool = False
+    # Completed save_checkpoint calls in this process (empty_cache_before_save).
+    _num_checkpoint_saves: int = 0
     # Training updates completed since manual GC started; None while
     # automatic GC is active.
     _manual_gc_steps: Optional[int] = None
@@ -6388,13 +6390,16 @@ class MegatronPolicyWorkerImpl(
             ):
                 self.move_optimizer("cuda")
             torch.cuda.synchronize()
+            release_cache = self._release_cache_before_save()
             # Checkpoint NCCL collectives allocate outside the PyTorch cache.
             # Release unused training buffers while keeping live state resident.
-            torch.cuda.empty_cache()
+            if release_cache:
+                torch.cuda.empty_cache()
 
             self.mcore_state.cfg.checkpoint.save = weights_path
             # Free allocator cache before checkpoint staging allocates buffers.
-            torch.cuda.empty_cache()
+            if release_cache:
+                torch.cuda.empty_cache()
 
             optimizer_to_save = None
             scheduler_to_save = None
@@ -6435,6 +6440,7 @@ class MegatronPolicyWorkerImpl(
             if not is_async:
                 # Sync path: finalize immediately (runs finalize_fns + barrier).
                 self._finalize_checkpoint_save(blocking=True)
+            self._num_checkpoint_saves += 1
             if self.should_disable_forward_pre_hook:
                 self.enable_forward_pre_hook()
 
@@ -6446,6 +6452,29 @@ class MegatronPolicyWorkerImpl(
             raise
         finally:
             self.mcore_state.cfg.checkpoint.save = original_save_path
+
+    def _release_cache_before_save(self) -> bool:
+        """Whether save_checkpoint releases the allocator cache before this save.
+
+        megatron_cfg.checkpoint.empty_cache_before_save="first_save" keeps the
+        release for the first save in this process, which builds the save plan,
+        and skips it afterwards; otherwise every save releases the cache.
+        """
+        checkpoint_cfg = self.cfg["megatron_cfg"].get("checkpoint")
+        if (
+            checkpoint_cfg is None
+            or checkpoint_cfg.get("empty_cache_before_save") != "first_save"
+        ):
+            return True
+        if self._num_checkpoint_saves == 0:
+            return True
+        if self.rank == 0:
+            log.info(
+                "Skipping pre-save torch.cuda.empty_cache() for save %d "
+                "(empty_cache_before_save=first_save).",
+                self._num_checkpoint_saves + 1,
+            )
+        return False
 
     def _requires_nvrx_cuda_cache_release(self) -> bool:
         """Whether checkpoint finalization must also drop cached CUDA IPC handles."""
@@ -6524,12 +6553,14 @@ class MegatronPolicyWorkerImpl(
         if (
             self._async_checkpoint_cuda_cache_active
             and self._requires_nvrx_cuda_cache_release()
-        ):
-            # The colocated CUDA IPC cache must be released with the write; keep
-            # the blocking path for that case.
+        ) or ckpt_cfg.custom_manager_class is not None:
+            # Keep the blocking path when the colocated CUDA IPC cache must be
+            # released with the write, or when a custom checkpoint manager may track
+            # its saves outside Bridge's async queue checked below.
             self.finalize_async_save()
             return True
-        maybe_finalize_async_save(self.mcore_state, ckpt_cfg=ckpt_cfg, blocking=False)
+        # Same backend dispatch (MIMO or Bridge) as every other finalize here.
+        self._finalize_checkpoint_save(blocking=False)
         return is_empty_async_queue(self.mcore_state)
 
     def load_checkpoint(self, weights_path: str, optimizer_path: Optional[str] = None):

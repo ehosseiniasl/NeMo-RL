@@ -15,6 +15,8 @@ policy:
       async_save: false
       ckpt_assume_constant_structure: false
       parallel_read_threads: 4  # threads per rank reading torch_dist checkpoints; 1 = off
+
+      empty_cache_before_save: every_save  # or first_save (needs ckpt_assume_constant_structure); NeMo RL only
   make_sequence_length_divisible_by: ${policy.megatron_cfg.tensor_model_parallel_size}
   optimizer: null
   scheduler: null
@@ -31,6 +33,8 @@ value:
       async_save: false
       ckpt_assume_constant_structure: false
       parallel_read_threads: 4  # threads per rank reading torch_dist checkpoints; 1 = off
+
+      empty_cache_before_save: every_save  # or first_save (needs ckpt_assume_constant_structure); NeMo RL only
   make_sequence_length_divisible_by: ${value.megatron_cfg.tensor_model_parallel_size}
   optimizer: null
   scheduler: null
