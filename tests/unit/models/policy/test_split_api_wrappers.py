@@ -180,7 +180,6 @@ def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
     p._opd_full_field = None
     p._opd_full_teacher_index_field = None
     p.flops_tracker = None
-    p._queued_finish_refs = None
     wg = MagicMock()
     wg.run_all_workers_single_data.return_value = ["f0", "f1"]
     p.worker_group = wg

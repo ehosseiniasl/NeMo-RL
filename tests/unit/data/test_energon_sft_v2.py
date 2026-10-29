@@ -47,6 +47,7 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict  # noqa: E402
 from nemo_rl.distributed.ray_actor_environment_registry import (  # noqa: E402
     get_actor_python_env,
 )
+from nemo_rl.telemetry.instrumentation import TRACE_CARRIER_KWARG  # noqa: E402
 
 
 def _v2_fingerprint(
@@ -271,6 +272,36 @@ def test_setup_sft_dataloader_calls_current_loader_api(restored: bool) -> None:
     assert worker._sft_logical_rank == 1
     assert worker._sft_logical_world_size == 2
 
+
+def test_train_loader_methods_run_on_the_loader_thread() -> None:
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    method_meta = SFTMegatronPolicyWorker.__ray_metadata__.method_meta
+    assert SFTMegatronPolicyWorker._default_options["concurrency_groups"] == {
+        "loader": 1
+    }
+    for name in (
+        "load_next_sft_batch",
+        "commit_sft_batch",
+        "abort_sft_batch",
+        "sft_dataloader_state_dict",
+        "close_sft_dataloader",
+    ):
+        # The group Ray records, which it reads from the unwrapped method.
+        assert method_meta.concurrency_group_for_methods.get(name) == "loader"
+
+
+def test_load_next_sft_batch_accepts_the_trace_carrier() -> None:
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    # _load_envelopes sends a carrier while a span records, and Ray checks each
+    # .remote() call against this recorded signature on the caller.
+    signature = SFTMegatronPolicyWorker.__ray_metadata__.method_meta.signatures[
+        "load_next_sft_batch"
+    ]
+    assert TRACE_CARRIER_KWARG in [parameter.name for parameter in signature]
+
+
 def test_sft_v2_worker_defers_processor_construction() -> None:
     from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
@@ -304,6 +335,7 @@ def test_sft_v2_worker_publishes_sequence_alignment() -> None:
     worker._sft_loader = MagicMock()
     worker._sft_loader_iterator = iter([{"message_log": []}])
     worker._sft_active_envelope = None
+    worker._sft_next_envelope = None
     worker._sft_logical_rank = 0
     worker._sft_logical_world_size = 2
     worker._sft_mimo_role = None
@@ -338,9 +370,13 @@ def test_sft_v2_worker_publishes_sequence_alignment() -> None:
         extra_info={"generation": 7},
     )
 
-    with patch(
-        "nemo_rl.data.energon.sft_worker.prepare_sft_batch",
-        return_value=prepared,
+    with (
+        patch.dict("os.environ", {"LOCAL_RANK": "0"}),
+        patch("torch.cuda.set_device"),
+        patch(
+            "nemo_rl.data.energon.sft_worker.prepare_sft_batch",
+            return_value=prepared,
+        ),
     ):
         envelope = worker.load_next_sft_batch(
             only_unmask_final=False,
@@ -559,6 +595,7 @@ def test_single_owner_keeps_pixels_local_and_releases_both_views(release, role) 
     worker._sft_loader = MagicMock()
     worker._sft_loader_iterator = iter([None])
     worker._sft_active_envelope = None
+    worker._sft_next_envelope = None
     worker._sft_next_batch_index = 0
     worker._sft_logical_rank = 0
     worker._sft_logical_world_size = 1
@@ -658,6 +695,7 @@ def _own_image_worker(batches: Iterator[BatchedDataDict]) -> Any:
     worker._sft_loader = MagicMock()
     worker._sft_loader_iterator = batches
     worker._sft_active_envelope = None
+    worker._sft_next_envelope = None
     worker._sft_next_batch_index = 0
     worker._sft_logical_rank, worker._sft_logical_world_size = 0, 2
     worker._sft_mimo_role, worker._sft_single_owner = "encoder", True
@@ -681,23 +719,43 @@ def _prepared(*lengths: int) -> BatchedDataDict:
     )
 
 
-def test_own_image_train_load_balances_its_microbatches() -> None:
-    worker = _own_image_worker(iter([_prepared(3, 2)]))
-    with patch(
-        "nemo_rl.data.energon.sft_worker.balance_microbatches_across_replicas",
-        side_effect=lambda batch, **_: batch.select_indices([1, 0]),
-    ) as balance:
-        envelope = worker.load_next_sft_batch(
-            only_unmask_final=False, make_sequence_length_divisible_by=1
-        )
-    assert balance.call_args.kwargs == {
-        "control_group": worker._sft_balance_group,
-        "data_group": worker.mimo_runtime.local_pg_collection.dp_cp,
-        "num_encoder_ranks": 2,
-        "pad_token_id": 0,
-        "load_error": None,
-    }
-    assert envelope.sequence_lengths == (2, 3)
+def test_own_image_loads_the_next_batch_beside_the_active_one(monkeypatch) -> None:
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    worker = _own_image_worker(
+        iter([_prepared(3, 2), _prepared(1, 1), _prepared(2, 2)])
+    )
+    load = lambda: worker.load_next_sft_batch(  # noqa: E731
+        only_unmask_final=False, make_sequence_length_divisible_by=1
+    )
+    with (
+        patch(
+            "nemo_rl.data.energon.sft_worker.balance_microbatches_across_replicas",
+            side_effect=lambda batch, **_: batch.select_indices([1, 0]),
+        ) as balance,
+        patch("torch.cuda.set_device") as set_device,
+    ):
+        active, ahead = load(), load()
+        with pytest.raises(RuntimeError, match="Commit or abort"):
+            load()
+        # The loader thread starts on GPU 0 and must not use a NCCL group of a step.
+        set_device.assert_called_with(3)
+        assert balance.call_args.kwargs == {
+            "control_group": worker._sft_balance_group,
+            "data_group": worker._sft_balance_group,
+            "num_encoder_ranks": 2,
+            "pad_token_id": 0,
+            "load_error": None,
+        }
+        assert active.sequence_lengths == (2, 3)
+        worker.commit_sft_batch()
+        assert worker._sft_active_envelope is ahead
+        assert worker._sft_next_envelope is None
+        with pytest.raises(RuntimeError, match="uncommitted"):
+            worker.sft_dataloader_state_dict()
+        load()
+    worker.abort_sft_batch()
+    assert worker._sft_active_envelope is worker._sft_next_envelope is None
+    assert not worker._sft_encoder_dp_client._partitions
 
 
 def test_own_image_read_error_joins_the_balance_then_raises() -> None:
@@ -712,6 +770,8 @@ def test_own_image_read_error_joins_the_balance_then_raises() -> None:
 
     worker = _own_image_worker(failing_read())
     with (
+        patch.dict("os.environ", {"LOCAL_RANK": "0"}),
+        patch("torch.cuda.set_device"),
         patch(
             "nemo_rl.data.energon.sft_worker.balance_microbatches_across_replicas",
             side_effect=balance,

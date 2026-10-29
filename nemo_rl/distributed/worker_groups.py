@@ -274,7 +274,9 @@ class RayWorkerBuilder:
             module = importlib.import_module(module_name)
             worker_class = getattr(module, class_name)
             worker_kwargs = dict(self.init_kwargs)
-            default_options = getattr(worker_class, "_default_options", {})
+            default_options = dict(getattr(worker_class, "_default_options", {}))
+            # Ray refuses concurrency_groups in .options() and keeps the decorator's.
+            default_options.pop("concurrency_groups", None)
             options = recursive_merge_options(default_options, extra_options)
 
             # Use the worker's configuration interface if available

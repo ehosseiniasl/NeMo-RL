@@ -114,7 +114,6 @@ policy:
     moe_aux_loss_coeff: 0.0
     mimo:
       single_owner_loader: false
-      async_finish: false
       parallelism:
         module_parallelisms:
           language:

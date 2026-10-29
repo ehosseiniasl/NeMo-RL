@@ -490,3 +490,35 @@ def test_current_rollout_recovery_keys_pass():
 
 def test_absent_rollout_recovery_passes():
     check_outdated_config({"policy": {}})
+
+
+# reject_outdated_mimo_async_finish
+# ============================================================================
+
+
+@pytest.mark.parametrize("section", ["policy", "value", "teacher"])
+def test_mimo_async_finish_is_rejected_in_each_backend_section(section):
+    with pytest.raises(
+        ValueError, match=rf"{section}\.megatron_cfg\.mimo\.async_finish"
+    ):
+        check_outdated_config(
+            {section: {"megatron_cfg": {"mimo": {"async_finish": True}}}}
+        )
+
+
+def test_mimo_async_finish_is_rejected_for_each_teacher():
+    with pytest.raises(
+        ValueError, match=r"teachers\.1\.megatron_cfg\.mimo\.async_finish"
+    ):
+        check_outdated_config(
+            {
+                "teachers": [
+                    {"megatron_cfg": {"mimo": {}}},
+                    {"megatron_cfg": {"mimo": {"async_finish": False}}},
+                ]
+            }
+        )
+
+
+def test_mimo_block_without_async_finish_passes():
+    check_outdated_config({"policy": {"megatron_cfg": {"mimo": {"parallelism": {}}}}})

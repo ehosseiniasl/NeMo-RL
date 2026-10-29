@@ -1431,13 +1431,31 @@ class TQWorkerMixin:
         self._write_back(meta, {SAMPLE_MASK: kept})
 
     @accepts_trace_context
-    @wrap_with_nvtx_name("policy_worker/finish_train_step_presharded")
-    def finish_train_step_presharded(self, after: Any = None) -> dict[str, Any]:
-        """Close a logical train step. No fetch — pure lifecycle.
+    @wrap_with_nvtx_name("policy_worker/run_train_step_presharded")
+    def run_train_step_presharded(
+        self,
+        meta: Optional["KVBatchMeta"],
+        *,
+        loss_fn: Any,
+        num_microbatches: Optional[int] = None,
+        sequence_length: Optional[int] = None,
+        previous_step: Any = None,
+    ) -> dict[str, Any]:
+        """Run one whole train step: begin, train on ``meta``, finish.
 
-        ``after`` is ignored. With ``mimo.async_finish`` the driver passes this
-        worker's train-call ObjectRef here, so that Ray starts this call only
-        after that train call returned.
+        ``previous_step`` is ignored. The driver passes this worker's previous step
+        call here, so that Ray starts this call only after that call returned.
+        """
+        self.begin_train_step_presharded(loss_fn)
+        self.train_microbatch_presharded(
+            meta, num_microbatches=num_microbatches, sequence_length=sequence_length
+        )
+        return self.finish_train_step_presharded()
+
+    @accepts_trace_context
+    @wrap_with_nvtx_name("policy_worker/finish_train_step_presharded")
+    def finish_train_step_presharded(self) -> dict[str, Any]:
+        """Close a logical train step. No fetch — pure lifecycle.
 
         Backend all-reduces accumulated ``local_valid_seqs/toks``,
         rescales gradients to the final global normalization, runs grad

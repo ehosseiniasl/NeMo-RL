@@ -87,6 +87,20 @@ def test_local_round_trip_preserves_tensor_and_packed_tensor_fields() -> None:
     assert torch.equal(pixels.tensors[1], torch.full((2, 2), 2.0))
 
 
+def test_local_batch_builds_while_another_thread_compiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # torch.compiler.is_compiling() is process-wide, so the SFT loader thread
+    # sees it while the training thread compiles.
+    monkeypatch.setattr(torch.compiler, "_is_compiling_flag", True)
+    client = _client()
+    _register(client)
+
+    batch = materialize_local(client.get_data(_put_multimodal_batch(client)))
+
+    assert batch["source_ids"] == ["source-a", "source-b"]
+
+
 def test_local_full_fetch_shares_tensor_storage() -> None:
     client = _client()
     _register(client)

@@ -68,7 +68,9 @@ ENERGON_RESTORED_ATTR = "rl.energon.restored"
 
 
 @ray.remote(
-    runtime_env=get_runtime_env_for_policy_worker("megatron_policy_worker")
+    runtime_env=get_runtime_env_for_policy_worker("megatron_policy_worker"),
+    # The train-loader methods run on this thread, beside a training step.
+    concurrency_groups={"loader": 1},
 )  # pragma: no cover
 class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
     """Megatron policy worker with an Energon loader on each DP owner."""
@@ -78,6 +80,8 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         self._sft_loader: Optional[EnergonSFTDataLoader] = None
         self._sft_loader_iterator: Any = None
         self._sft_active_envelope: Optional[StepEnvelope] = None
+        # The batch loaded while the active one trains.
+        self._sft_next_envelope: Optional[StepEnvelope] = None
         self._sft_next_batch_index = 0
         self._sft_validation_loader: Optional[EnergonSFTDataLoader] = None
         self._sft_validation_iterator: Any = None
@@ -89,7 +93,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         self._sft_encoder_shard: EncoderShard | None = None
         self._sft_single_owner: bool | None = None
         self._sft_encoder_dp_client: DataPlaneClient | None = None
-        # Own-image decode only: the control group of the micro-batch balance.
+        # Own-image decode only: the gloo group of the micro-batch balance.
         self._sft_balance_group: torch.distributed.ProcessGroup | None = None
         self._ld_on = os.environ.get("NRL_LOADDIAG") == "1"
         self._ld_phase: Optional[str] = None
@@ -290,7 +294,11 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
     def _create_balance_group(
         self, single_owner: bool
     ) -> Optional[torch.distributed.ProcessGroup]:
-        """Return the gloo group for the control data of the micro-batch balance.
+        """Return the gloo group of the micro-batch balance (reports and packs).
+
+        The loader thread must not touch a NCCL group of the step, and gloo needs no
+        warm-up collective before point-to-point (NCCL did, through PyTorch's lazy
+        communicator init).
 
         Every rank creates the groups, so that torch's group count stays the same
         on all ranks. A rank that is not an encoder rank gets ``None``.
@@ -315,12 +323,6 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         )
         if not isinstance(group, torch.distributed.ProcessGroup):
             return None
-        # The balance sends bytes between some ranks of this NCCL group. A batched
-        # send/recv can do that only after the first collective of the group.
-        torch.distributed.all_reduce(
-            torch.zeros(1, device=torch.cuda.current_device()),
-            group=self.mimo_runtime.local_pg_collection.dp_cp,
-        )
         return group
 
     def _mimo_loader_role(self) -> MIMORole | None:
@@ -511,6 +513,9 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
                 flush=True,
             )
 
+    # Outermost: Ray reads the concurrency group from the unwrapped method.
+    @accepts_trace_context
+    @ray.method(concurrency_group="loader")
     def load_next_sft_batch(
         self,
         *,
@@ -520,6 +525,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         """Load, prepare, and publish one batch into this process's local store."""
         if self._sft_loader is None:
             return None
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))  # thread starts on GPU 0
         envelope = self._load_next_sft_batch(
             validation=False,
             only_unmask_final=only_unmask_final,
@@ -552,16 +558,17 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         iterator = (
             self._sft_validation_iterator if validation else self._sft_loader_iterator
         )
-        active = (
+        last_slot = (
             self._sft_active_validation_envelope
             if validation
-            else self._sft_active_envelope
+            else self._sft_next_envelope
         )
         if loader is None or iterator is None:
             raise RuntimeError("The SFT Energon loader is not configured on this rank.")
-        if active is not None:
+        if last_slot is not None:
             raise RuntimeError(
-                "Commit or abort the active SFT batch before loading again."
+                "Commit or abort the active SFT batch before loading again: this "
+                "owner has no free batch slot."
             )
         if self._sft_logical_rank is None or self._sft_logical_world_size is None:
             raise RuntimeError("The SFT logical loader identity is missing.")
@@ -604,7 +611,8 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
             prepared = balance_microbatches_across_replicas(
                 prepared,
                 control_group=self._sft_balance_group,
-                data_group=self.mimo_runtime.local_pg_collection.dp_cp,
+                # Gloo: this thread must not use a NCCL group of the step.
+                data_group=self._sft_balance_group,
                 num_encoder_ranks=shard.count,
                 pad_token_id=self.tokenizer.pad_token_id,
                 load_error=load_error,
@@ -759,11 +767,15 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         if validation:
             self._sft_active_validation_envelope = envelope
             self._sft_next_validation_batch_index += 1
-        else:
+        elif self._sft_active_envelope is None:
             self._sft_active_envelope = envelope
+            self._sft_next_batch_index += 1
+        else:
+            self._sft_next_envelope = envelope
             self._sft_next_batch_index += 1
         return envelope
 
+    @ray.method(concurrency_group="loader")
     @accepts_trace_context
     def commit_sft_batch(self) -> None:
         """Release the active process-local batch after a successful step."""
@@ -782,14 +794,15 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
                 sample_ids=language_meta.sample_ids,
                 partition_id=language_meta.partition_id,
             )
-        self._sft_active_envelope = None
+        self._sft_active_envelope = self._sft_next_envelope
+        self._sft_next_envelope = None
 
+    @ray.method(concurrency_group="loader")
     @accepts_trace_context
     def abort_sft_batch(self) -> None:
-        """Release the active batch after a failed policy step."""
-        if self._sft_active_envelope is None:
-            return
-        self.commit_sft_batch()
+        """Release the active and next batches after a failed policy step."""
+        while self._sft_active_envelope is not None:
+            self.commit_sft_batch()
 
     def commit_sft_validation_batch(self) -> None:
         """Release the active validation batch after evaluation."""
@@ -807,6 +820,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         if self._sft_active_validation_envelope is not None:
             self.commit_sft_validation_batch()
 
+    @ray.method(concurrency_group="loader")
     @accepts_trace_context
     def sft_dataloader_state_dict(self) -> dict[str, Any] | None:
         """Capture this logical loader state after its batch is committed."""
@@ -816,6 +830,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
             raise RuntimeError("Cannot checkpoint an uncommitted SFT batch.")
         return self._sft_loader.state_dict()
 
+    @ray.method(concurrency_group="loader")
     @accepts_trace_context
     def close_sft_dataloader(self) -> None:
         """Clear local batch state and release the loader reference."""

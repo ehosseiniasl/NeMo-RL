@@ -24,7 +24,6 @@ policy:
       overlap_param_gather: false
     mimo:
       single_owner_loader: true
-      async_finish: false
       parallelism:
         module_parallelisms:
           images:
