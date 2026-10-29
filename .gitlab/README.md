@@ -1,11 +1,12 @@
 # Internal GitLab CI
 
 Internal GitLab CI is separate from the GitHub Actions levels in `docs/ci-cd.md`.
-Merge request pipelines run lint checks and build a private RL-Gym image through
-`nemo-ci`; the image is scoped to the MR and uses the target branch and prior MR
-image as cache sources. These builds do not run RL tests. Pushes to protected
-branches run lint and refresh that branch's RL-Gym image. Pushes to branches
-with an open MR use the MR pipeline, avoiding duplicate runs.
+Merge request pipelines run lint checks and one test bridge through `nemo-ci`.
+The pipeline runs the existing unit/functional suite and `nt4_mr_smoke`, sharing
+one RL checkout and private image scoped to the MR. Builds use the target
+branch and prior MR image as cache sources. Pushes to `nt4-posttraining`
+refresh its RL image. Pushes to branches with an open MR use the MR pipeline,
+avoiding duplicate runs.
 
 ## NeMo-RL merge-request tests
 
@@ -16,8 +17,10 @@ the NeMo-Gym runtime. Unit shards run only when the MR changes unit-test files;
 the functional suites run independently of those file changes.
 
 The suite is selected with `TESTS_TO_RUN_ON_THIS_COMMIT=rl_mr_unit`, and the
-cluster is selected with `RL_MR_TEST_CLUSTER_REGEX`. The `TEST_NT4` selector
-controls the separate post-training test pipeline documented below.
+cluster is selected with `RL_MR_TEST_CLUSTER_REGEX`. The same MR bridge selects
+`POSTTRAINING_SCRIPT_SUITE=nt4_mr_smoke` and keeps `TEST_NT4=False` so unit and
+functional jobs remain enabled. Both test families gate the calling pipeline.
+`TEST_NT4=True` remains an exclusive post-training mode for manual/nightly runs.
 
 ## Post-training script suites
 
@@ -25,8 +28,8 @@ Nightly and manually selected post-training suites are configured in
 `tests/ci/posttraining_script_suites.yml`. Add each launcher under the desired
 suite's `tests` list with a stable job name and repository-relative script path.
 The suite defines its Post-Training repository and default ref, cluster, Slurm
-account, partition, QoS, and launcher overrides. These suites are selected by
-nemo-ci pipeline variables and do not run on merge requests by default.
+account, partition, QoS, and launcher overrides. The `nt4_mr_smoke` suite runs
+on merge requests; `nt4_nightly` remains scheduled or manually selected.
 
 Use `POSTTRAINING_SCRIPT_SUITE` to select a suite and `POSTTRAINING_REF` to
 override its configured Post-Training branch or tag. Changes to the shared
@@ -75,3 +78,37 @@ job name.
 To reuse a prebuilt container, set `TEST_SQSH_FILE` to its filename in the
 cluster's shared sqsh directory or provide its full path. Leave it blank to use
 the pipeline's default RL-Gym image.
+
+## NT4 dense/sparse MIMO validation
+
+`nt4_mr_smoke` runs dense and sparse CLEVR SFT (5 nodes each) and CLEVR
+RL (9 nodes each), with 10 optimizer steps per test. `nt4_nightly` includes
+dense and sparse production SFT (19 nodes each), with 20 steps. The existing
+120-step 19-node nightly test and all other nightly entries remain registered.
+No 36-node validation recipe is registered.
+
+Scripts and recipe overlays live in `post-training/pipeline` on `nm4-ci`.
+The downstream runner overlays this MR's exact RL SHA and tracked submodules;
+it must not train with the pipeline repository's pinned `nemo_rl` submodule.
+Set `POSTTRAINING_REF` to a scripts feature branch to validate both MRs before
+merging. For API validation, use `TEST_NT4=True` and select
+`POSTTRAINING_SCRIPT_SUITE=nt4_mr_smoke`; filter `nt4_nightly` to the two
+`nt4_generalist_19n_mimo_.*_sft` jobs when validating only this addition.
+
+Pass criteria are completion of the requested steps, a clean driver exit,
+and finite loss/reward metrics. Checkpointing is disabled: these jobs do not
+assert save/restart correctness or exact reward/convergence parity. Artifacts
+record the code revisions, container, staged recipes, logs and W&B run.
+
+### MR image and source selection
+
+The combined MR bridge targets nemo-ci `rl-nt4-ci` and uses the scripts from
+Post-Training `nm4-ci`. It selects `BUILD_MODULE_REGEX=/^rl$/` and
+`USE_GYM_CONTAINER=False` to build and import a pipeline-specific RL image.
+Unit/functional and post-training jobs share this image and the exact RL
+checkout, including tracked submodules. Both test families gate the RL MR.
+
+`TEST_IMAGE` and `TEST_SQSH_FILE` default to empty, so MR CI builds its image
+from the current RL revision. Set either variable explicitly only when testing
+a prebuilt image. Manual/nightly post-training pipelines retain their Gym
+image default.

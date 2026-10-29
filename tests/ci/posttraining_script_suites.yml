@@ -20,6 +20,10 @@ suites:
     tests:
       - name: nt4_fullgeneralist_19n_aga_mimo_mxfp8_512k
         script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_19n_aga_mimo_mxfp8_512k.sh
+      - name: nt4_generalist_19n_mimo_dense_sft
+        script: SFT/scripts/nm4_ci/launch_nt4_generalist_19n_mimo_dense_sft.sh
+      - name: nt4_generalist_19n_mimo_sparse_sft
+        script: SFT/scripts/nm4_ci/launch_nt4_generalist_19n_mimo_sparse_sft.sh
       - name: nt4_fullgeneralist_32n_aga_muon_compact
         script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_32n_aga_muon_compact.sh
       - name: nt4_fullgeneralist_32n_aga_mxfp8_gtp2
@@ -38,3 +42,30 @@ suites:
         script: RLVR/scripts/nm4_ci/launch_nt4_grpo_clevr_8n_aga_nonmimo.sh
       - name: nt4_grpo_mmpr_tiny_8n_aga_mimo
         script: RLVR/scripts/nm4_ci/launch_nt4_grpo_mmpr_tiny_8n_aga_mimo.sh
+
+  nt4_mr_smoke:
+    posttraining_repo: https://gitlab-master.nvidia.com/post-training/pipeline.git
+    posttraining_ref: nm4-ci
+    cluster: oci_aga_slurm_1
+    slurm_account: nemotron_sw_ci
+    slurm_partition: batch
+    slurm_qos: short
+    wandb_project: nt4-posttraining-ci
+    rl_overlay_path: nemo_rl
+    job_id_pattern: 'Submitted AGA job ([0-9]+)'
+    assignment_overrides:
+      CONTAINER: CONTAINER
+      NRL_MEGATRON_CHECKPOINT_DIR: NRL_MEGATRON_CHECKPOINT_DIR
+      ACCOUNT: SLURM_ACCOUNT
+      QOS: SLURM_QOS
+    literal_overrides:
+      logger.wandb.project=liding_debug: WANDB_PROJECT
+    tests:
+      - name: nt4_clevr_5n_mimo_dense_sft
+        script: SFT/scripts/nm4_ci/launch_nt4_clevr_5n_mimo_dense_sft.sh
+      - name: nt4_clevr_5n_mimo_sparse_sft
+        script: SFT/scripts/nm4_ci/launch_nt4_clevr_5n_mimo_sparse_sft.sh
+      - name: nt4_clevr_9n_mimo_dense_rl
+        script: RLVR/scripts/nm4_ci/launch_nt4_clevr_9n_mimo_dense_rl.sh
+      - name: nt4_clevr_9n_mimo_sparse_rl
+        script: RLVR/scripts/nm4_ci/launch_nt4_clevr_9n_mimo_sparse_rl.sh
