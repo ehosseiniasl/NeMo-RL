@@ -695,6 +695,12 @@ override-dependencies = [
   { package = { name = "tensorrt-llm", version = "1.3.0rc21" }, dependencies = [
     "nvidia-cutlass-dsl[cu13]>=4.6.2a0",
   ] },
+  # NT4 prioritizes the vLLM/Megatron FlashInfer stack. TRT-LLM's <0.4
+  # nccl4py ceiling conflicts with that stack's >=0.4.1 requirement.
+  # Keep the NT4 requirement; TRT-LLM runtime compatibility is not guaranteed.
+  { package = { name = "tensorrt-llm", version = "1.3.0rc28" }, dependencies = [
+    "nccl4py>=0.4.1",
+  ] },
   # The custom vllm build above requires mcp>=2.0.0 (unlike stock
   # vllm==0.29.0, which resolves mcp fine at 1.30.0 -- see git history for
   # the investigation). mcp 2.0.0 is a deliberate, documented breaking
