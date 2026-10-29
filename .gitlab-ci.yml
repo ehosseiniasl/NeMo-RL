@@ -126,7 +126,7 @@ rl_lint:
     TEST_NT4: "False"
     RL_CI_TRIGGER: "True"
 
-# Build a private RL image for each MR, then run its selected test suite.
+# Build one private RL image per MR, then run unit/functional and post-training tests.
 # A supplied TEST_IMAGE skips the image build but still runs the selected suite.
 # Read cache from the target branch first, then from this MR's previous build.
 rl_image_build_on_merge_request:
@@ -140,6 +140,10 @@ rl_image_build_on_merge_request:
     BUILD_CACHE_FROM_REFS: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME,mr-$CI_MERGE_REQUEST_IID"
     USE_GYM_CONTAINER: "False"
     TEST_NEMO_RL_MODULE: "True"
+    # TEST_NT4 is an exclusive mode; select the MR script suite independently.
+    TEST_NT4: "False"
+    POSTTRAINING_SCRIPT_SUITE: "nt4_mr_smoke"
+    PROMOTE_RL_SQSH: "False"
     TESTS_TO_RUN_ON_THIS_COMMIT: "rl_mr_unit"
     TEST_REGEX_ON_THIS_COMMIT: "NONE"
     TEST_CLUSTER_REGEX: "$RL_MR_TEST_CLUSTER_REGEX"
