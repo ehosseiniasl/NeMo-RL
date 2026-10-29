@@ -124,8 +124,8 @@ def _send_and_receive(
     """Send uint8 pieces to peers and receive bytes from peers on ``group``.
 
     ``sends``: (global peer rank, pieces); ``receives``: (global peer rank, byte
-    count). Returns the received bytes on the host. On NCCL, only a rank that
-    receives synchronizes its stream, once.
+    count). Returns the received bytes on the host. On NCCL (only tests use it now:
+    SFT passes gloo), only a rank that receives synchronizes its stream, once.
     """
     on_gpu = dist.get_backend(group) == "nccl"
     device = torch.device("cuda", torch.cuda.current_device()) if on_gpu else None
@@ -171,9 +171,10 @@ def balance_microbatches_across_replicas(
     (``FAILED_IMAGE_DOCUMENTS_KEY``), and masks the failed documents.
 
     ``control_group`` is a gloo group of the encoder ranks of all LLM replicas,
-    replica major. ``data_group`` holds the same ranks; on NCCL, it must have run
-    one collective. Every rank of ``control_group`` calls this function, also
-    with one LLM replica, because the encoder ranks of a replica share failures.
+    replica major. ``data_group`` carries the packs; SFT passes the same gloo group
+    (a NCCL group would first need one collective of its own). Every rank of
+    ``control_group`` calls this function, also with one LLM replica, because the
+    encoder ranks of a replica share failures.
 
     A rank that failed to load passes ``load_error`` and no batch. It joins the
     gather, then raises ``load_error``; the other ranks raise a RuntimeError.

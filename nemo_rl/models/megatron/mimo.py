@@ -28,11 +28,6 @@ class MIMOSFTConfig(BaseModel):
     parallelism: dict[str, Any]
     # True shares the encoder batch via TransferQueue; False uses local role loaders.
     single_owner_loader: bool = True
-    # Queue each worker's optimizer finish behind its own train call, so a module
-    # can update before the other module's ranks finish training. This saves time
-    # only if no collective spans modules after the backward pass (Core
-    # mimo_module_local_grad_clip, Bridge broadcast_num_tokens_to_encoders_only).
-    async_finish: bool = False
     # When encoder DP > language DP, the encoder ranks of a lane split each pack's
     # images and video tubelets into contiguous ranges of equal cost. Cost of one
     # unit = its patches per frame + this weight per frame.

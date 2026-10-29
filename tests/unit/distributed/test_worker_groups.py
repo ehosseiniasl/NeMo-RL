@@ -14,6 +14,7 @@
 
 import os
 import sys
+import threading
 
 import pytest
 import ray
@@ -188,6 +189,21 @@ class PrecedenceActor:
 MY_TEST_ACTOR_FQN = f"{MyTestActor.__module__}.MyTestActor"
 
 
+@ray.remote(concurrency_groups={"loader": 1})
+class LoaderGroupActor:
+    """Asyncio actor with a loader thread, like the SFT policy worker."""
+
+    async def ready(self) -> bool:
+        return True
+
+    def thread(self) -> int:
+        return threading.get_ident()
+
+    @ray.method(concurrency_group="loader")
+    def loader_thread(self) -> int:
+        return threading.get_ident()
+
+
 @ray.remote(
     num_gpus=1,
     runtime_env={"nsight": {"t": "cuda,cudnn,cublas", "cuda-memory-usage": "true"}},
@@ -330,6 +346,25 @@ def test_basic_worker_creation_and_method_calls(register_test_actor, virtual_clu
         assert f"Actor {pids[i]} echoes: {messages[i]}" == result
 
     worker_group.shutdown(force=True)
+
+
+def test_worker_group_keeps_the_class_concurrency_groups(monkeypatch, virtual_cluster):
+    actor_fqn = f"{LoaderGroupActor.__module__}.LoaderGroupActor"
+    monkeypatch.setitem(ACTOR_ENVIRONMENT_REGISTRY, actor_fqn, PY_EXECUTABLES.SYSTEM)
+    # Ray refuses concurrency_groups in .options(); the class decorator keeps them.
+    worker_group = RayWorkerGroup(
+        cluster=virtual_cluster,
+        remote_worker_builder=RayWorkerBuilder(actor_fqn),
+        workers_per_node=None,
+        sharding_annotations=NamedSharding(layout=[0, 1], names=["data"]),
+    )
+    try:
+        default = ray.get(worker_group.run_all_workers_single_data("thread"))
+        loader = ray.get(worker_group.run_all_workers_single_data("loader_thread"))
+    finally:
+        worker_group.shutdown(force=True)
+    assert len(default) == 2
+    assert all(main != other for main, other in zip(default, loader, strict=True))
 
 
 def test_initializer_pool_is_per_node_single_node(worker_group_1d_sharding):

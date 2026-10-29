@@ -301,6 +301,8 @@ class SFTSingleControllerActor:
             fit_last_save_time=True,
         )
         self._timeout.start_iterations()
+        # The update submitted ahead: its envelopes and one worker call per worker.
+        self._next_step: Optional[tuple[list[StepEnvelope], list[ray.ObjectRef]]] = None
         self._defer_checkpoint_finalize = (
             master_config.sft.defer_async_checkpoint_finalize
         )
@@ -324,6 +326,7 @@ class SFTSingleControllerActor:
                     and self._save_state.total_steps == 0
                 ):
                     self._log_validation()
+                save_by_timeout = False
                 while self._save_state.total_steps < self._max_steps:
                     # Read before _run_train_step increments it, so the whole
                     # pass is tagged with the step that is running rather than
@@ -339,7 +342,11 @@ class SFTSingleControllerActor:
                             self._log_validation()
                         metric = self._checkpoint_metric(metrics)
                         self._timeout.mark_iteration()
-                        save_by_timeout = self._timeout.check_save()
+                        save_by_timeout = self._timeout.check_save() or save_by_timeout
+                        # Only a deadline save can meet an update in flight: none is
+                        # submitted ahead of a periodic save (_may_step_ahead).
+                        if save_by_timeout and self._next_step is not None:
+                            continue  # end the update in flight, then save
                         if self._should_save(save_by_timeout=save_by_timeout):
                             self._save_checkpoint(metric)
                         if save_by_timeout:
@@ -477,12 +484,51 @@ class SFTSingleControllerActor:
             check_mimo_lanes_agree(self._placement_plan.copies, envelopes)
         return envelopes
 
+    def _submit_step(
+        self, *, previous_step: Optional[list[ray.ObjectRef]]
+    ) -> tuple[list[StepEnvelope], list[ray.ObjectRef]]:
+        """Load a batch and submit its update.
+
+        ``previous_step`` holds the previous update's call refs, one per worker, or
+        None. Ray starts each worker's new call only after its previous call returns.
+        """
+        envelopes = self._load_envelopes()
+        metas = [envelope.meta for envelope in envelopes]
+        delivery_ranks = [copy.delivery_ranks for copy in self._placement_plan.copies]
+        for copy, envelope in zip(self._placement_plan.copies, envelopes, strict=True):
+            for role, ranks in copy.role_delivery_ranks.items():
+                metas.append(envelope.role_metas[role])
+                delivery_ranks.append(ranks)
+        refs = self._trainer.submit_train_step(
+            self._loss_fn,
+            metas,
+            delivery_ranks=delivery_ranks,
+            previous_step=previous_step,
+        )
+        return envelopes, refs
+
+    def _may_step_ahead(self) -> bool:
+        """Whether the next update may be submitted while the current one trains.
+
+        No update runs ahead of a save, a validation or past the last update. Non-MIMO
+        SFT counts the FLOPs of an update when it submits it, so it does not run ahead.
+        """
+        step = self._save_state.total_steps + 1  # the update in flight
+        return (
+            self._trainer.mimo_config is not None
+            and step < self._max_steps
+            and not self._timeout.last_saved
+            and not self._should_save(save_by_timeout=False, step=step)
+            and not self._should_validate(step=step)
+        )
+
     @umbrella_trace_fn(RLSpanGroup.U_STEP, "rl.sft_v2.step")
     def _run_train_step(self) -> dict[str, Any]:
         started = time.monotonic()
-        envelopes = self._load_envelopes()
+        # Submitted ahead in the last call; else (first update, after a drain) now.
+        envelopes, refs = self._next_step or self._submit_step(previous_step=None)
+        self._next_step = None
         loader_wait = time.monotonic() - started
-        train_started = time.monotonic()
         accounting_envelopes = (
             envelopes
             if self._trainer.mimo_config is None
@@ -492,49 +538,25 @@ class SFTSingleControllerActor:
                 single_owner=self._trainer.mimo_config.single_owner_loader,
             )
         )
-        step_open = False
         try:
-            train_metas = [envelope.meta for envelope in envelopes]
-            delivery_ranks = None
-            if self._trainer.mimo_config is not None:
-                delivery_ranks = [
-                    copy.delivery_ranks for copy in self._placement_plan.copies
-                ]
-                for copy, envelope in zip(
-                    self._placement_plan.copies, envelopes, strict=True
-                ):
-                    for role, ranks in copy.role_delivery_ranks.items():
-                        train_metas.append(envelope.role_metas[role])
-                        delivery_ranks.append(ranks)
+            phase_started = time.monotonic()
+            if self._may_step_ahead():
+                self._next_step = self._submit_step(previous_step=refs)
+            submit_next = time.monotonic() - phase_started
+            train_started = time.monotonic()
             with managed_span(
                 RLSpanGroup.POLICY_UPDATE,
                 "rl.sft_v2.policy_training",
                 tracer=self._tracer,
             ):
                 phase_started = time.monotonic()
-                self._trainer.begin_train_step(self._loss_fn)
-                begin_train_step = time.monotonic() - phase_started
-                step_open = True
-                phase_started = time.monotonic()
-                placed_phases = self._trainer.train_placed_microbatches(
-                    train_metas,
-                    delivery_ranks=delivery_ranks,
-                )
-                train_placed_microbatches = time.monotonic() - phase_started
-                phase_started = time.monotonic()
-                train_results = self._trainer.finish_train_step()
+                train_results = self._trainer.finish_train_step(refs)
                 finish_train_step = time.monotonic() - phase_started
-                step_open = False
                 phase_started = time.monotonic()
             policy_seconds = time.monotonic() - train_started
             self._loader_call("commit_sft_batch")
             commit_sft_batch = time.monotonic() - phase_started
         except Exception:
-            if step_open:
-                try:
-                    self._trainer.abort_train_step()
-                except Exception as error:  # preserve the policy-step failure
-                    warnings.warn(f"SFTv2 policy abort failed: {error}", stacklevel=2)
             try:
                 self._loader_call("abort_sft_batch")
             except Exception as error:  # preserve the policy-step failure
@@ -554,12 +576,11 @@ class SFTSingleControllerActor:
             "loader_latency_mean": statistics.fmean(loader_seconds),
             "loader_copy_imbalance": loader_latency_max - min(loader_seconds),
             POLICY_TIME_KEY: policy_seconds,
-            "begin_train_step": begin_train_step,
-            "train_placed_microbatches": train_placed_microbatches,
             "finish_train_step": finish_train_step,
             "commit_sft_batch": commit_sft_batch,
             "loader_wait": loader_wait,
-            "queue_depth": 1,
+            "submit_next": submit_next,
+            "queue_depth": 1 if self._next_step is None else 2,
             TOTAL_STEP_TIME_KEY: time.monotonic() - started,
             "valid_tokens": valid_tokens,
             "source_samples": sum(
@@ -571,9 +592,6 @@ class SFTSingleControllerActor:
             VALID_TOKENS_PER_SECOND_KEY: valid_tokens
             / max(time.monotonic() - started, 1e-12),
         }
-        if isinstance(placed_phases, dict):
-            for key, value in placed_phases.items():
-                metrics[f"placed_{key}"] = float(value)
         phase_names = sorted(
             {phase for envelope in envelopes for phase in envelope.load_phase_seconds}
         )
@@ -587,8 +605,8 @@ class SFTSingleControllerActor:
         metrics.update(self._policy_metrics(train_results))
         return metrics
 
-    def _should_validate(self) -> bool:
-        step = self._save_state.total_steps
+    def _should_validate(self, *, step: Optional[int] = None) -> bool:
+        step = self._save_state.total_steps if step is None else step
         config = self._master_config.sft
         return bool(
             (config.val_period > 0 and step % config.val_period == 0)
@@ -796,10 +814,18 @@ class SFTSingleControllerActor:
             ),
         )
 
-    def _should_save(self, *, save_by_timeout: bool) -> bool:
+    def _should_save(
+        self, *, save_by_timeout: bool, step: Optional[int] = None
+    ) -> bool:
+        """Whether a checkpoint is due after update ``step``.
+
+        ``step`` defaults to the last completed update; ``_may_step_ahead`` passes
+        the update in flight. ``save_by_timeout`` is whether the walltime deadline
+        fired.
+        """
         config = self._master_config.checkpointing
         ft_save_period = config.ft_save_period
-        steps = self._save_state.total_steps
+        steps = self._save_state.total_steps if step is None else step
         return bool(config.enabled) and (
             save_by_timeout
             or steps == self._max_steps
@@ -916,6 +942,12 @@ def setup_sft_v2(
             "Ordinary SFT and independent MiMo loaders require data_plane.impl=local."
         )
     if mimo_config is not None:
+        if local_plane and master_config.data_plane.max_partitions < 2:
+            raise ValueError(
+                "MIMO SFT v2 loads the next batch while the current update trains, "
+                "so data_plane.max_partitions must be at least 2; got "
+                f"{master_config.data_plane.max_partitions}."
+            )
         if master_config.data.get("validation") is not None:
             raise NotImplementedError("MIMO SFT v2 validation is not supported yet.")
         _validate_mimo_topology_mapper(master_config.data["energon"].topology_mapper)

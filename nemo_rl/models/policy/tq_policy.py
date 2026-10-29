@@ -199,9 +199,6 @@ class TQPolicy(TQDriverMixin, Policy):
         self._extra_snapshot_sources: list[Any] = []
         self._extra_snapshot_fns: list[Callable[[], list[dict[str, Any]]]] = []
 
-        # Finish calls of the open step that train_placed_microbatches already
-        # submitted, one per worker (``mimo.async_finish``).
-        self._queued_finish_refs: Optional[list[ray.ObjectRef]] = None
         # Microbatch size of the open step, which only the MIMO fan-out needs:
         # the encoder ranks are told their schedule rather than deriving it, and
         # begin_train_step is where a caller's override is resolved.
@@ -868,142 +865,100 @@ class TQPolicy(TQDriverMixin, Policy):
 
         self._dispatch_train_microbatches(dp_metas, timer=timer)
 
-    def train_placed_microbatches(
+    def submit_train_step(
         self,
-        dp_metas: list[KVBatchMeta],
-        timer: Optional[Timer] = None,
-        *,
-        delivery_ranks: Optional[list[tuple[int, ...]]] = None,
-    ) -> dict[str, float]:
-        """Dispatch one producer-assigned metadata batch per logical DP rank.
-
-        The input order is the DP-major/GTP-minor order. Producer field lists
-        remain unchanged because an SFT loader can provide a narrower schema
-        than the rollout training path.
-
-        With ``mimo.async_finish``, each worker's finish call is submitted here
-        behind its own train call, and :meth:`finish_train_step` collects it.
-        """
-        if self.mimo_config is not None:
-            if delivery_ranks is None:
-                raise ValueError("MIMO placed batches require explicit delivery ranks.")
-            started = time.monotonic()
-            train_metas = [
-                replace(meta, task_name="train")
-                for meta in self._stamp_placed_pad_seqlen(dp_metas)
-            ]
-            stamp_pad = time.monotonic() - started
-            started = time.monotonic()
-            train_refs = self._dispatch_mimo_train_microbatches(
-                train_metas, delivery_ranks=delivery_ranks, timer=timer
-            )
-            if self.mimo_config.async_finish:
-                # Each finish takes its own worker's train ref. The workers are
-                # asyncio actors, which do not keep call order; Ray starts a call
-                # only once its ObjectRef arguments resolve, and fails it without
-                # running it if one of them failed.
-                self._queued_finish_refs = (
-                    self.worker_group.run_all_workers_multiple_data(
-                        "finish_train_step_presharded",
-                        after=train_refs,
-                        common_kwargs=trace_context_kwargs(),
-                    )
-                )
-            ray.get(train_refs)
-            return {"stamp_pad": stamp_pad, "dispatch": time.monotonic() - started}
-        if delivery_ranks is not None:
-            raise ValueError("delivery_ranks is only valid for MIMO placed batches.")
-        data_axes, logical_world = self._placed_data_layout()
-        if len(dp_metas) != logical_world:
-            raise ValueError(
-                "Placed metadata must contain exactly one batch per logical data rank: "
-                f"got {len(dp_metas)} batches for logical_world={logical_world}."
-            )
-        spa, dba = self._packing_args("train_mb_tokens")
-        if dba is not None:
-            raise ValueError("Placed metadata does not support dynamic batching.")
-        if spa is not None and any(
-            MICRO_BATCH_INDICES not in meta.extra_info
-            or MICRO_BATCH_LENGTHS not in meta.extra_info
-            for meta in dp_metas
-        ):
-            raise ValueError(
-                "Placed packed metadata requires producer microbatch shapes."
-            )
-        started = time.monotonic()
-        train_metas = [
-            replace(meta, task_name="train")
-            for meta in self._stamp_placed_pad_seqlen(dp_metas)
-        ]
-        stamp_pad = time.monotonic() - started
-        started = time.monotonic()
-        self._dispatch_train_microbatches(
-            train_metas, timer=timer, in_sharded_axes=data_axes
-        )
-        return {
-            "stamp_pad": stamp_pad,
-            "dispatch": time.monotonic() - started,
-        }
-
-    def _dispatch_mimo_train_microbatches(
-        self,
-        role_metas: list[KVBatchMeta],
+        loss_fn: LossFunction,
+        metas: list[KVBatchMeta],
         *,
         delivery_ranks: list[tuple[int, ...]],
-        timer: Optional[Timer],
+        previous_step: Optional[list[ray.ObjectRef]] = None,
     ) -> list[ray.ObjectRef]:
-        """Route role-local loader metadata over the flat physical worker layout.
+        """Submit one whole train step per worker on producer-placed metadata.
 
-        Returns one train-call ref per worker, in worker order.
+        Does not wait: :meth:`finish_train_step` collects the step. Producer field
+        lists remain unchanged because an SFT loader can provide a narrower schema
+        than the rollout training path.
+
+        Args:
+            loss_fn: Loss function of the step.
+            metas: Placed metadata, one batch per delivery-rank group:
+                ``metas[i]`` goes to the workers in ``delivery_ranks[i]``.
+            delivery_ranks: Worker ranks of each metadata batch.
+            previous_step: The previous step's call refs, one per worker. Ray
+                starts a call only after its ObjectRef arguments resolve; the
+                workers are asyncio actors, which do not keep call order.
+
+        Returns:
+            One ObjectRef per worker, in worker order.
         """
-        if len(role_metas) != len(delivery_ranks):
-            raise ValueError(
-                "MIMO role metadata and delivery plans must have the same length."
+        if self.mimo_config is None:
+            _, logical_world = self._placed_data_layout()
+            if len(metas) != logical_world:
+                raise ValueError(
+                    "Placed metadata must contain exactly one batch per logical data "
+                    f"rank: got {len(metas)} batches for logical_world={logical_world}."
+                )
+            spa, dba = self._packing_args("train_mb_tokens")
+            if dba is not None:
+                raise ValueError("Placed metadata does not support dynamic batching.")
+            if spa is not None and any(
+                MICRO_BATCH_INDICES not in meta.extra_info
+                or MICRO_BATCH_LENGTHS not in meta.extra_info
+                for meta in metas
+            ):
+                raise ValueError(
+                    "Placed packed metadata requires producer microbatch shapes."
+                )
+        train_metas = [
+            replace(meta, task_name="train")
+            for meta in self._stamp_placed_pad_seqlen(metas)
+        ]
+        common_kwargs: dict[str, Any] = {"loss_fn": loss_fn}
+        if self.mimo_config is not None:
+            microbatch_counts = {len(meta.sample_ids) for meta in train_metas}
+            if len(microbatch_counts) != 1:
+                raise ValueError(
+                    "MIMO role loaders must publish the same number of physical "
+                    f"packs; got {sorted(microbatch_counts)}."
+                )
+            common_kwargs["num_microbatches"] = microbatch_counts.pop()
+            if common_kwargs["num_microbatches"] <= 0:
+                raise ValueError("MIMO training requires at least one microbatch.")
+            common_kwargs["sequence_length"] = int(
+                train_metas[0].extra_info[GLOBAL_FORWARD_PAD_SEQLEN]
             )
-        if not role_metas:
-            raise ValueError("MIMO placed training requires role metadata.")
+        elif self.flops_tracker is not None:
+            # Per step: the driver collects each non-MIMO step before the next.
+            self.flops_tracker.reset()
+            for meta in train_metas:
+                self.flops_tracker.track_batch(list(meta.sequence_lengths or []))
+        targets = self._placed_targets(train_metas, delivery_ranks)
+        return self.worker_group.run_all_workers_multiple_data(
+            "run_train_step_presharded",
+            meta=targets,
+            previous_step=previous_step or [None] * len(targets),
+            common_kwargs={**common_kwargs, **trace_context_kwargs()},
+        )
 
-        microbatch_counts = {len(meta.sample_ids) for meta in role_metas}
-        if len(microbatch_counts) != 1:
-            raise ValueError(
-                "MIMO role loaders must publish the same number of physical packs; "
-                f"got {sorted(microbatch_counts)}."
-            )
-        num_microbatches = microbatch_counts.pop()
-        if num_microbatches <= 0:
-            raise ValueError("MIMO placed training requires at least one microbatch.")
-
+    def _placed_targets(
+        self,
+        metas: list[KVBatchMeta],
+        delivery_ranks: list[tuple[int, ...]],
+    ) -> list[Optional[KVBatchMeta]]:
+        """Return each worker's metadata batch, or ``None`` for a worker without one."""
         targets: list[Optional[KVBatchMeta]] = [None] * (
             self.worker_group.cluster.world_size()
         )
-        for meta, ranks in zip(role_metas, delivery_ranks, strict=True):
+        for meta, ranks in zip(metas, delivery_ranks, strict=True):
             for rank in ranks:
                 if not 0 <= rank < len(targets):
-                    raise ValueError(
-                        f"MIMO delivery rank {rank} is outside the cluster."
-                    )
+                    raise ValueError(f"Delivery rank {rank} is outside the cluster.")
                 if targets[rank] is not None:
                     raise ValueError(
-                        f"MIMO worker rank {rank} received more than one role batch."
+                        f"Worker rank {rank} received more than one batch."
                     )
                 targets[rank] = meta
-
-        sequence_length = int(role_metas[0].extra_info[GLOBAL_FORWARD_PAD_SEQLEN])
-
-        with (
-            timer.time("policy_training/submit_microbatch_futures")
-            if timer
-            else nullcontext()
-        ):
-            futures = self.worker_group.run_all_workers_multiple_data(
-                "train_microbatch_presharded",
-                meta=targets,
-                common_kwargs={
-                    "num_microbatches": num_microbatches,
-                    "sequence_length": sequence_length,
-                },
-            )
-        return futures
+        return targets
 
     def evaluate_placed_microbatches(
         self,
@@ -1110,15 +1065,12 @@ class TQPolicy(TQDriverMixin, Policy):
         dp_metas: list[KVBatchMeta],
         *,
         timer: Optional[Timer],
-        in_sharded_axes: Optional[list[str]] = None,
     ) -> None:
         """Send prepared per-data-lane metadata into an open train step."""
         if self.mimo_config is not None:
             self._dispatch_mimo_dp_microbatches(dp_metas, timer=timer)
             return
-        if GTP_WEIGHT_REMAT_AXIS in self.sharding_annotations.names and (
-            in_sharded_axes is None or GTP_WEIGHT_REMAT_AXIS not in in_sharded_axes
-        ):
+        if GTP_WEIGHT_REMAT_AXIS in self.sharding_annotations.names:
             raise ValueError(
                 "GTP training requires producer-placed metadata per DP×GTP lane."
             )
@@ -1131,11 +1083,10 @@ class TQPolicy(TQDriverMixin, Policy):
             if timer
             else nullcontext()
         ):
-            data_axes = in_sharded_axes or ["data_parallel"]
             futures = self.worker_group.run_all_workers_sharded_data(
                 "train_microbatch_presharded",
-                meta=self._nest_placed_metas(dp_metas, data_axes),
-                in_sharded_axes=data_axes,
+                meta=dp_metas,
+                in_sharded_axes=["data_parallel"],
                 replicate_on_axes=[
                     "context_parallel",
                     "tensor_parallel",
@@ -1160,12 +1111,11 @@ class TQPolicy(TQDriverMixin, Policy):
     ) -> None:
         """Send each language lane's metadata to every rank of that lane.
 
-        The rollout-loader counterpart of
-        :meth:`_dispatch_mimo_train_microbatches`, which routes role-local SFT
-        loaders by explicit delivery plan. Here the controller holds one batch
-        per language lane, so the lane each rank belongs to is what decides its
-        batch, and the encoder ranks narrow their lane's batch to their own media
-        range in the worker.
+        The rollout-loader counterpart of :meth:`submit_train_step`, which
+        routes role-local SFT loaders by explicit delivery plan. Here the
+        controller holds one batch per language lane, so the lane each rank
+        belongs to is what decides its batch, and the encoder ranks narrow their
+        lane's batch to their own media range in the worker.
         """
         if self._open_step_mbs is None:
             raise RuntimeError(
@@ -1224,21 +1174,25 @@ class TQPolicy(TQDriverMixin, Policy):
             for lane in range(language["data_parallel_size"])
         ]
 
-    def finish_train_step(self) -> dict[str, Any]:
-        """Close an open train step: all_reduce, rescale, optimizer.step.
+    def finish_train_step(
+        self, refs: Optional[list[ray.ObjectRef]] = None
+    ) -> dict[str, Any]:
+        """Finish a train step (all_reduce, rescale, optimizer.step) and collect it.
 
         Aggregates per-rank step results into the same shape as
         :meth:`train_from_meta` so callers don't have to special-case
         the split path.
+
+        Args:
+            refs: The step from :meth:`submit_train_step`, which already
+                finishes on the workers. None finishes the open step.
         """
-        futures = self._queued_finish_refs
-        if futures is None:
-            futures = self.worker_group.run_all_workers_single_data(
+        if refs is None:
+            refs = self.worker_group.run_all_workers_single_data(
                 "finish_train_step_presharded",
                 **trace_context_kwargs(),
             )
-        results = ray.get(futures)
-        self._queued_finish_refs = None
+        results = ray.get(refs)
         self._open_step_mbs = None
         # Filter to DP-replica leaders only. ``run_all_workers_single_data``
         # returns one result per GPU (TP×CP×PP×DP), but TP/CP/non-last-PP
@@ -1261,12 +1215,6 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def abort_train_step(self) -> None:
         """Drop partial step state on every worker. No optimizer.step."""
-        if self._queued_finish_refs is not None:
-            # Let queued finish calls end first so that none runs after the abort.
-            ray.wait(
-                self._queued_finish_refs, num_returns=len(self._queued_finish_refs)
-            )
-            self._queued_finish_refs = None
         self._open_step_mbs = None
         futures = self.worker_group.run_all_workers_single_data(
             "abort_train_step_presharded",

@@ -159,10 +159,12 @@ def local_batch_to_tensordict(
         if isinstance(value, torch.Tensor):
             result.set(name, value)
         else:
+            # By keyword: while another thread runs torch.compile, tensordict
+            # rejects positional tensorclass arguments.
             result.set(
                 name,
                 # pyrefly: ignore[bad-argument-type]  tensordict's stubs declare `TensorClass` without its `TensorCollection` base, so `NonTensorData` is not seen as a valid `set` item
-                NonTensorData(value, batch_size=(batch_size,)),
+                NonTensorData(data=value, batch_size=(batch_size,)),
             )
     return result
 

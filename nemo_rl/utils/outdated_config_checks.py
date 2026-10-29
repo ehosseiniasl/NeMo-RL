@@ -338,3 +338,22 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_dynamo_backend(config)
     reject_outdated_context_compaction(config)
     reject_outdated_rollout_recovery_granularity(config)
+
+    reject_outdated_mimo_async_finish(config)
+
+
+def reject_outdated_mimo_async_finish(config: dict[str, Any]) -> None:
+    """Fail when a MIMO block still sets the removed async_finish key.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    for path, backend_config in _train_backend_configs(config):
+        mimo = (backend_config.get("megatron_cfg") or {}).get("mimo")
+        if isinstance(mimo, dict) and "async_finish" in mimo:
+            raise ValueError(
+                f"{path}.megatron_cfg.mimo.async_finish has been removed. Each worker "
+                f"now runs a whole MIMO SFT step in one call, which always finishes "
+                f"behind its own training, so delete the key."
+            )
+

@@ -31,7 +31,6 @@ policy:
       muon_ns_batch_size: 32
     mimo:
       single_owner_loader: true
-      async_finish: true
       parallelism:
         module_parallelisms:
           images:

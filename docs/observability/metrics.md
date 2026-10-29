@@ -21,6 +21,8 @@ Mirrored as gauges from the keys the algorithms already log. Each series is a `T
 - `CRITIC_TEED_METRICS` in `nemo_rl/algorithms/ppo.py`: the PPO value loss.
 - `SFT_V2_TEED_METRICS` in `nemo_rl/algorithms/sft_v2.py`: the SFT v2 controller's step timings and throughput. SFT v2 logs from its controller actor, which initializes telemetry before its first metric is logged.
 
+In the SFT v2 step metrics, `policy_time` is the controller's wait for the workers to finish the update (`finish_train_step` times that call alone), `loader_wait` is the load and submit of this update (about 0 when it was submitted during the previous update), `submit_next` is the load and submit of the next MIMO update while this one trains, and `queue_depth` is 2 when that next update is in flight, else 1.
+
 `kl_penalty` is named for the penalty but holds the divergence — the coefficient is divided back out in `loss_functions.py` — which is why the metric is named `rl.kl.divergence`.
 
 Each row uses the same key constant as its logging site, so a rename cannot leave a gauge silently reporting nothing.
