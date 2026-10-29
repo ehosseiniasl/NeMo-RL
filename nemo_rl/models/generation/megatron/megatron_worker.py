@@ -15,10 +15,8 @@
 import asyncio
 import gc
 import importlib
-import logging
-
-
 import inspect
+import logging
 import os
 import threading
 import time
@@ -743,8 +741,6 @@ class MegatronGenerationMixin:
             "image_preprocessing_config": image_preprocessing_config,
             "video_preprocessing_config": video_preprocessing_config,
             "multimodal_prompt_config": multimodal_prompt_config,
-
-
         }
         # Video preprocessing is opt-in and InferenceConfig only grew the field
         # after some pinned Megatron-core branches were cut, so forward it only

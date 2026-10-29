@@ -17,13 +17,13 @@ from typing import Any, Literal, NotRequired, TypedDict, Union
 from pydantic import BaseModel
 
 from nemo_rl.models.generation.interfaces import GenerationConfig
+from nemo_rl.models.megatron.mimo import MIMOSFTConfig
 from nemo_rl.models.policy.draft_config import (
     DFlashDraftConfig,
     DraftConfig,
     DSparkDraftConfig,
     Eagle3DraftConfig,
 )
-from nemo_rl.models.megatron.mimo import MIMOSFTConfig
 from nemo_rl.utils.checkpoint import PretrainedCheckpointConfig
 
 

@@ -147,7 +147,11 @@ def broadcast_loss_metrics_from_last_stage(
         ValueError: The last pipeline stage passed ``loss_metrics=None``.
         RuntimeError: The broadcast completed but delivered no payload.
     """
-    if (get_pipeline_model_parallel_world_size() if pp_group is None else torch.distributed.get_world_size(pp_group)) == 1:
+    if (
+        get_pipeline_model_parallel_world_size()
+        if pp_group is None
+        else torch.distributed.get_world_size(pp_group)
+    ) == 1:
         if loss_metrics is None:
             raise ValueError("Last PP stage must provide loss metrics.")
         return loss_metrics

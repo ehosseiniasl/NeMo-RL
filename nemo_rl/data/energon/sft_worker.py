@@ -237,8 +237,8 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
                     ]
                 )
                 cp_size = language_grid.shape[language_grid.dim_names.index("cp")]
-            pad_multiple = _field(
-                _field(packing, "options"), "sequence_length_pad_multiple"
+            pad_multiple = (
+                sequence_length_pad_multiple
             )
             if cp_size > 1 and pad_multiple % (2 * cp_size):
                 raise ValueError(

@@ -356,4 +356,3 @@ def reject_outdated_mimo_async_finish(config: dict[str, Any]) -> None:
                 f"now runs a whole MIMO SFT step in one call, which always finishes "
                 f"behind its own training, so delete the key."
             )
-

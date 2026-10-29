@@ -43,16 +43,15 @@ from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
     GenerationOutputSpec,
 )
-from nemo_rl.models.policy import (
-    BLOCK_DRAFT_ALGOS,
-    PolicyConfig,
-)
-
 from nemo_rl.models.megatron.mimo import (
     MIMOSFTConfig,
     mimo_rank_to_lane,
     mimo_worker_sharding,
     resolve_mimo_sft_config,
+)
+from nemo_rl.models.policy import (
+    BLOCK_DRAFT_ALGOS,
+    PolicyConfig,
 )
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 from nemo_rl.models.policy.interfaces import (

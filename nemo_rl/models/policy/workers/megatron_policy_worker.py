@@ -131,8 +131,8 @@ from nemo_rl.models.megatron.router_replay import (
 from nemo_rl.models.megatron.setup import (
     _distributed_timeout_minutes,
     build_inference_model,
-    enable_batch_invariant_mode,
     configure_megatron_mimo,
+    enable_batch_invariant_mode,
     finalize_megatron_setup,
     handle_model_import,
     load_teacher_output_layer_weight,
@@ -151,9 +151,9 @@ from nemo_rl.models.megatron.train import (
     TopkLogitsPostProcessor,
     aggregate_training_statistics,
     megatron_forward_backward,
+    megatron_mimo_forward_backward,
     should_reduce_loss_across_context_parallel,
     strip_context_parallel_local_loss_metric,
-    megatron_mimo_forward_backward,
 )
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import (
@@ -4451,11 +4451,8 @@ class MegatronPolicyWorkerImpl(
 
         with draft_model_detached([self.model]):
             return [
-                task
-                for task in self._bridge_conversion_tasks()
-                if task is not None
+                task for task in self._bridge_conversion_tasks() if task is not None
             ]
-
 
     def _iter_mimo_hf_weights(
         self, conversion_tasks: Optional[Iterable[Any]]

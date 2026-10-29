@@ -24,7 +24,6 @@ import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, is_dataclass, replace
-from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, cast
@@ -772,7 +771,9 @@ def _distributed_timeout_minutes(config: PolicyConfig | ValueConfig) -> Optional
         try:
             timeout_minutes = float(os.environ["NRL_DIST_TIMEOUT_MINUTES"])
         except ValueError as error:
-            raise ValueError("NRL_DIST_TIMEOUT_MINUTES must be a positive number.") from error
+            raise ValueError(
+                "NRL_DIST_TIMEOUT_MINUTES must be a positive number."
+            ) from error
     if timeout_minutes is not None and timeout_minutes <= 0:
         raise ValueError(
             "megatron_cfg.distributed_timeout_minutes must be positive, "

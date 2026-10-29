@@ -15,8 +15,8 @@ import __future__
 
 import ast
 import asyncio
-import math
 import functools
+import math
 import os
 import tempfile
 import time
@@ -6935,7 +6935,6 @@ def test_megatron_mimo_checkpoint_uses_module_aware_bridge_context(monkeypatch):
     assert worker.mcore_state.cfg.checkpoint.save == "original_path"
 
 
-
 def test_megatron_move_optimizer_supports_optimizer_containers(monkeypatch):
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
@@ -6957,7 +6956,6 @@ def test_megatron_move_optimizer_supports_optimizer_containers(monkeypatch):
     assert state["parameter"]["momentum"] == "moved-to-cpu"
 
 
-
 def test_megatron_move_model_moves_mimo_submodules_through_ddp_buffers():
     from megatron.core.models.mimo import MimoModel
 
@@ -6976,7 +6974,6 @@ def test_megatron_move_model_moves_mimo_submodules_through_ddp_buffers():
 
     buffer.offload_to_cpu.assert_called_once_with(move_params=True, move_grads=False)
     model.to.assert_not_called()
-
 
 
 def _run_mimo_move_model_keeps_fp8_param_grad_hooks(
@@ -7027,7 +7024,6 @@ def _run_mimo_move_model_keeps_fp8_param_grad_hooks(
     parallel_state.destroy_model_parallel()
 
 
-
 @pytest.mark.parametrize("recipe_name", ["fp8_current_scaling", "mxfp8"])
 def test_megatron_move_model_keeps_mimo_fp8_param_grad_hooks(
     distributed_test_runner, recipe_name
@@ -7044,4 +7040,3 @@ def test_megatron_move_model_keeps_mimo_fp8_param_grad_hooks(
         ),
         world_size=1,
     )
-
