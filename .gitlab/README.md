@@ -36,6 +36,60 @@ override its configured Post-Training branch or tag. Changes to the shared
 manifest schema or dynamic job generator belong in `nemo-ci`; adding a script
 to an existing suite only requires an update to this manifest.
 
+A test can opt into golden checks with a `golden` mapping. `file` is relative
+to the selected Post-Training checkout, so the launcher and baseline come from
+the same revision. The 19-node MIMO test checks losses and token counts at
+all 120 steps with `rtol: 0.05` and `atol: 0.0`. The original `nm4-ci` golden
+uses keys 0–119; `step_offset: 1` aligns them with runtime steps 1–120.
+Default selected metrics are `loss`,
+`mtp/mtp_1_loss`, `mtp/mtp_2_loss`, `valid_tokens`, and `policy_time`. Each
+test can replace that selection with `golden.metrics`, for example
+`metrics: [loss, grad_norm]`. Existing baseline `lm_loss` keys are read as
+`loss` for compatibility; new artifacts use the current metric names.
+
+The checker uses `abs(actual - expected) <= atol + rtol * abs(expected)`.
+Missing steps or metrics, conflicting TensorBoard records, nonfinite values,
+and out-of-tolerance values fail the job. `_run_info` is baseline metadata;
+other logged metrics without golden values are not compared. Optional
+`metric_tolerances` entries override `rtol` and/or `atol` for a named golden
+metric. A metric can set `last_n_steps` to compare one arithmetic mean over
+its final N golden steps against the same actual steps, after applying the
+step offset. For `policy_time`, `last_n_steps: 30` compares golden keys 90–119
+with actual training steps 91–120 at `rtol: 0.05`. All other metrics retain
+5% per-step checks over all 120 steps. The tail must have N contiguous points;
+missing or nonfinite actual tail values fail. Extra actual steps do not shift
+the checked interval. `last_n_steps` cannot be combined with nondefault
+`skip_first_steps` or `window_size`; those remain available for rolling checks.
+Tests without `golden` keep their existing completion-only checks.
+The `posttraining_golden/` job artifacts contain the baseline, resolved check
+configuration, source/container provenance, exported metrics, and comparison
+report. The check runs after successful training and gates pipeline success.
+
+Each `metric_tolerances` entry can optionally set `allowed_failures` (a
+nonnegative integer, default 0). This permits that many out-of-tolerance
+comparisons for that metric; rolling windows each count separately. Missing
+or nonfinite data remains a hard failure regardless of the allowance. The
+MIMO test currently keeps `allowed_failures: 0` for timing. Per-metric failure
+counts, allowances, and final status are recorded in `report.json`.
+
+Reviewed run values are also uploaded under
+`posttraining_golden/reviewed_metrics/nm4_fullgeneralist_19n_aga_mimo_mxfp8_512k.json`.
+The name comes from the launcher filename without `launch_` or `.sh`. This
+artifact uses native runtime step numbers and selected current metric names,
+including `loss`. Every exported scalar remains in `actual.json`.
+
+If `golden.file` is absent, successful training produces the script-named
+artifact as a candidate golden. All selected metric values must be present
+and finite, and satisfy the configured coverage/window requirements. The
+report marks `baseline_created: true` and `comparison_performed: false`;
+no reference comparison occurred and no source file is written. An existing
+but invalid or incomplete baseline fails instead of creating a replacement.
+
+The CI bridge targets `nemo-ci` branch `rl-nt4-ci`. The suite uses the
+upstream `post-training/pipeline` repository at `nm4-ci` and its original
+golden file. Container and test-selection settings use the normal pipeline
+defaults unless explicitly overridden when launching a pipeline.
+
 ### Manually run post-training scripts
 
 To run the suite from GitLab, open **Build > Pipelines > Run pipeline** and
