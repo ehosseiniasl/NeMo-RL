@@ -2510,6 +2510,7 @@ def _create_checkpoint_config(
     _optional_ckpt_fields = (
         "async_save",
         "ckpt_assume_constant_structure",
+        "async_ckpt_use_cpu_shm",
         "ckpt_fully_parallel_save_process_group",
         "ckpt_fully_parallel_load_process_group",
         "ckpt_fully_parallel_load_exchange_algo",

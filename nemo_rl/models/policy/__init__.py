@@ -429,6 +429,11 @@ class MegatronCheckpointConfig(TypedDict, total=False):
     # requires ckpt_assume_constant_structure=true. Recommended: "first_save" when
     # ckpt_assume_constant_structure is true.
     empty_cache_before_save: Literal["every_save", "first_save"]
+    # With async_save under NVRx: stage tensors through CPU shared memory in the
+    # training process instead of letting the persistent writer map them over CUDA
+    # IPC, which needs GPU memory in the writer process. Recommended for models
+    # that keep GPU memory nearly full; default false (CUDA IPC).
+    async_ckpt_use_cpu_shm: bool
     # Field names match megatron.bridge CheckpointConfig (ckpt_ prefix).
     ckpt_fully_parallel_save_process_group: str  # "dp" | "ep_dp"
     ckpt_fully_parallel_load_process_group: str  # "dp" | "ep_dp"
