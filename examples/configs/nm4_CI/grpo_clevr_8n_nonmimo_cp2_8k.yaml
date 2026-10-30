@@ -24,6 +24,7 @@ policy:
   max_total_sequence_length: 8192
   logprob_chunk_size: 1024
   megatron_cfg:
+    flash_attention_version: 4
     model_overrides:
       moe_router_score_function: sigmoid
       moe_router_topk: 10
@@ -40,7 +41,6 @@ policy:
       moe_router_padding_for_quantization: false
       fp8: null
       fp8_recipe: blockwise
-      flash_attention_version: 4
       moe_router_padding_for_fp8: false
       residual_stream_recompute_num_layers: 1
       use_transformer_engine_op_fuser: false
