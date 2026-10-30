@@ -3435,6 +3435,39 @@ class TestCreateCheckpointConfig:
         assert checkpoint_config.ckpt_assume_constant_structure is True
         assert not hasattr(checkpoint_config, "empty_cache_before_save")
 
+    def test_async_ckpt_use_cpu_shm_is_forwarded(self, tmp_path):
+        """async_ckpt_use_cpu_shm reaches Bridge's CheckpointConfig when set."""
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        checkpoint_config = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            str(tmp_path / "weights"),
+            str(tmp_path / "optimizer"),
+            ckpt_cfg={"async_save": True, "async_ckpt_use_cpu_shm": True},
+        )
+
+        assert checkpoint_config.async_ckpt_use_cpu_shm is True
+
+    def test_absent_async_ckpt_use_cpu_shm_uses_bridge_default(self, tmp_path):
+        """async_ckpt_use_cpu_shm is omitted unless set in YAML."""
+        from megatron.bridge.training.config import (
+            CheckpointConfig as BridgeCheckpointConfig,
+        )
+
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        checkpoint_config = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            str(tmp_path / "weights"),
+            str(tmp_path / "optimizer"),
+            ckpt_cfg={"async_save": False},
+        )
+
+        assert (
+            checkpoint_config.async_ckpt_use_cpu_shm
+            == BridgeCheckpointConfig.async_ckpt_use_cpu_shm
+        )
+
     def test_absent_ckpt_assume_constant_structure_uses_bridge_default(self, tmp_path):
         """ckpt_assume_constant_structure is omitted unless set in YAML."""
         from megatron.bridge.training.config import (

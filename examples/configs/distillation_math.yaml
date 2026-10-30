@@ -102,6 +102,7 @@ policy: &POLICY_BASE
           parallel_read_threads: 4  # threads per rank reading torch_dist checkpoints; 1 = off
 
           empty_cache_before_save: every_save  # or first_save (needs ckpt_assume_constant_structure); NeMo RL only
+          async_ckpt_use_cpu_shm: false  # NVRx async only: stage through CPU shared memory instead of CUDA IPC
         force_reconvert_from_hf: False # Set to True to force reconvert of the model from Hugging Face
         empty_unused_memory_level: 0
         # Megatron-style manual GC: disable automatic Python GC and collect on every rank
