@@ -20,6 +20,16 @@ suites:
     tests:
       - name: nt4_fullgeneralist_19n_aga_mimo_mxfp8_512k
         script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_19n_aga_mimo_mxfp8_512k.sh
+        golden:
+          file: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_19n_aga_mimo_mxfp8_512k.golden_120iters.json
+          rtol: 0.05
+          atol: 0.0
+          step_offset: 1
+          metric_tolerances:
+            policy_time:
+              rtol: 0.05
+              last_n_steps: 30
+              allowed_failures: 0
       - name: nt4_generalist_19n_mimo_dense_sft
         script: SFT/scripts/nm4_ci/launch_nt4_generalist_19n_mimo_dense_sft.sh
       - name: nt4_generalist_19n_mimo_sparse_sft
