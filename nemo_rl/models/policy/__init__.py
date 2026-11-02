@@ -626,9 +626,6 @@ class MegatronConfig(TypedDict):
     manual_gc: NotRequired[bool]
     # Updates between collections; must be > 0 when manual_gc is true.
     manual_gc_interval: NotRequired[int]
-    # Collective watchdog deadline for the training process group and every
-    # subgroup derived from it. Omitted: torch's NCCL default of 10 minutes.
-    distributed_timeout_minutes: NotRequired[int]
     # Enable grouped GEMM for MoE experts via CUTLASS. Significant throughput
     # gain when multiple experts are assigned per rank (num_local_experts > 1).
     # Requires TE >= 1.11.0 for FP8 and Ampere (sm_80) or newer.
