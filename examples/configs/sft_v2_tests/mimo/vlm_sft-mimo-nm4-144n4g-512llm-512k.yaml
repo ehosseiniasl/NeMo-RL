@@ -1,11 +1,15 @@
 # 64 encoder + 512 language GPUs = 576 total GPUs on 144 four-GPU nodes.
-# TP1 PP1 CP64 DP8 EP64, GBS32 MBS1 GA4. Training and performance settings inherit the 19-node recipe;
-# only the topology, the batch size, the save period and the run names differ.
+# TP1 PP1 CP64 DP8 EP32, GBS32 MBS1 GA4. Training and performance settings inherit the 19-node recipe;
+# only the topology, the batch size, the step limit, the save period and the run names differ.
 defaults: vlm_sft-mimo-nm4-19n4g-512k.yaml
+
+sft:
+  max_num_steps: 12000
 
 checkpointing:
   checkpoint_dir: /data/nemorl-runs/vlm_sft-mimo-nm4-144n4g-512llm-512k
-  save_period: 100
+  save_period: 500
+  ft_save_period: 50
 
 policy:
   train_global_batch_size: 32
@@ -26,5 +30,5 @@ logger:
 
 cluster:
   num_nodes: 144
-  # One encoder block, then eight language blocks of 16 nodes / 64 GPUs each.
+  # Pipeline allocates one 16-node encoder block and sixteen 8-node language blocks.
   segment_size: null

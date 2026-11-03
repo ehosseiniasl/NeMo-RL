@@ -1,27 +1,32 @@
-# 12 encoder + 64 language GPUs: TP1 PP1 CP64 DP1 EP64, GBS4 MBS1 GA4.
+# 12 encoder + 64 language GPUs: TP1 PP1 CP64 DP1 EP32, GBS4 MBS1 GA4.
 # Training settings inherit the current 16-node generalist recipe.
+# Initialize directly from the SSA stage-2 top-k 2048 HF export.
 defaults: ../nm4_generalist_16n_mxfp8_cp64ep64_gbs4.yaml
 
 checkpointing:
   checkpoint_dir: /data/nemorl-runs/vlm_sft-mimo-nm4-19n4g-512k
-  pretrained_checkpoint:
-    # MIMO view with embedding/output rows reinitialized; also pinned in launch.sh.
-    path: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/ykarnati/nm4_sft/embedding_reinitialized/iter_0568125
+  pretrained_checkpoint: null
 
 policy:
-  model_name: /scratch/fsw/portfolios/nemotron/projects/nemotron_sw_post/users/guyueh/cache/huggingface/hub/models--mistralai--Mistral-Medium-3.5-128B/snapshots/22b2b868a15677cfa6061277ed2f653d1349a9ab
+  model_name: /lustre/fsw/portfolios/nemotron/projects/nemotron_n4_post/checkpoints/nano4-mimo-ssa-1014-muon-stage2-topk2048-cp128-step-500-hf
+  pretrained_checkpoint: null
   tokenizer:
-    name: /lustre/fsw/portfolios/nemotron/projects/nemotron_n4_post/checkpoints/nemotron4_processor
+    name: ${policy.model_name}
   megatron_cfg:
+    mtp_num_layers: 3
+    expert_model_parallel_size: 32
+    hybridep_num_ranks_per_nvlink_domain: 32
+    hybridep_use_mnnvl: true
     manual_gc: true
     manual_gc_interval: 100
     env_vars:
       NRL_DIST_TIMEOUT_MINUTES: '120'
       NCCL_NET_PLUGIN: none
+      NVTE_CUTEDSL_FUSED_GROUPED_MLP: '1'
+      NVTE_USE_CUTLASS_GROUPED_GEMM: '0'
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
     model_overrides:
       cp_comm_type: all_gather
-      # EP64 = CP64: every EP rank holds an equal shard of the same pack.
       moe_hybridep_pad_uneven_dispatch_inputs: false
       # 524288 tokens / language CP 64
       moe_hybridep_max_num_tokens_per_rank: 8192
@@ -47,7 +52,7 @@ policy:
             tensor_model_parallel_size: 1
             pipeline_model_parallel_size: 1
             context_parallel_size: 64
-            expert_model_parallel_size: 64
+            expert_model_parallel_size: 32
             expert_tensor_parallel_size: 1
             data_parallel_size: 1
             rank_offset: 12
@@ -64,6 +69,9 @@ logger:
 
 data:
   energon:
+    task_encoder:
+      options:
+        prompt_format: processor_chat_template
     # Split loading decodes each lane's images on every encoder rank; keep worker/prefetch headroom.
     num_workers: 4
     prefetch_factor: 4

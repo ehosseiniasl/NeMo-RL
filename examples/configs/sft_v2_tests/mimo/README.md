@@ -3,10 +3,25 @@
 | Config | Node blocks | Encoder + language GPUs | CP / DP / EP | GBS / MBS / GA | Tokens | Steps |
 |---|---|---:|---|---|---:|---:|
 | [Smoke](vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml) | `1,4` | 4 + 16 | 4 / 4 / 16 | 16 / 1 / 4 | 2,048 | 20 |
-| [19 nodes](vlm_sft-mimo-nm4-19n4g-512k.yaml) | `3,16` | 12 + 64 | 64 / 1 / 64 | 4 / 1 / 4 | 524,288 | 500 |
-| [512 language GPUs](vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml) | `16` x 9 | 64 + 512 | 64 / 8 / 64 | 32 / 1 / 4 | 524,288 | 500 |
+| [19 nodes](vlm_sft-mimo-nm4-19n4g-512k.yaml) | `3,8,8` | 12 + 64 | 64 / 1 / 32 | 4 / 1 / 4 | 524,288 | 500 |
+| [36 nodes](vlm_sft-mimo-nm4-36n4g-512k.yaml) | `4,8,8,8,8` | 16 + 128 | 64 / 2 / 32 | 8 / 1 / 4 | 524,288 | 500 |
+| [512 language GPUs](vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml) | `16` + `8` x 16 | 64 + 512 | 64 / 8 / 32 | 32 / 1 / 4 | 524,288 | 12000 |
+
+## HF EP32 recipes
+
+The 19-node recipe starts from the SSA stage-2 top-k 2048 HF export: both
+pretrained-checkpoint fields are `null`, and the tokenizer follows
+`policy.model_name`. It sets MTP3, EP32, a 32-rank HybridEP NVLink domain, MNNVL,
+and unpadded dispatch. The 36-node and 144-node recipes inherit those settings
+and set their own topologies, batch sizes, and checkpoint intervals. The smoke
+recipe also inherits the HF initialization, but uses EP16 and padded dispatch
+because its EP groups span different CP replicas.
 
 ## Launch
+
+The legacy launcher defaults to an embedding-reinitialized Megatron checkpoint.
+For the direct-HF recipes below, set `MIMO_PRETRAINED_CHECKPOINT=null` so it does
+not inject a nested override into the YAML's null checkpoint block.
 
 Run on a Slurm login node (`launch.sh` calls `sbatch`), from the root of a clone with submodules
 (`git submodule update --init --recursive`):
@@ -15,10 +30,12 @@ Run on a Slurm login node (`launch.sh` calls `sbatch`), from the root of a clone
 export CONTAINER=/lustre/fsw/portfolios/nemotron/projects/nemotron_sw_ci/nemo_rl_ci/sqsh_files/high_stripe/rl-nt4.73975125.sqsh
 export MOUNTS="/lustre/fsw:/lustre/fsw,/scratch/fsw:/scratch/fsw,$PWD:/opt/nemo-rl"
 export GPUS_PER_NODE=4 SBATCH_ACCOUNT=<account> SBATCH_PARTITION=batch SBATCH_TIMELIMIT=02:00:00
+export MIMO_PRETRAINED_CHECKPOINT=null
 CONFIGS=examples/configs/sft_v2_tests/mimo
 bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml" 1,4
-bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k.yaml" 3,16
-bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml" 16,16,16,16,16,16,16,16,16
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k.yaml" 3,8,8
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-36n4g-512k.yaml" 4,8,8,8,8
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml" 16,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8
 ```
 
 Extra arguments are Hydra overrides, for example `sft.max_num_steps=100 logger.wandb_enabled=false`.
@@ -38,20 +55,13 @@ tensor files. The original files must remain available. These views contain mode
 initialization, not optimizer/RNG state for resuming a training run. Access requires the existing
 Nemotron project permissions; `PROVENANCE.json` in each view records its sources and metadata hashes.
 
-`launch.sh` pins the **embedding-reinitialized version**, preserving the previous recipe's starting
-weights while using the per-expert checkpoint chunks. The two production YAMLs set the same
-`checkpointing.pretrained_checkpoint.path` for direct `run_sft_v2.py` invocations; smoke inherits it.
-To select the pretraining version explicitly:
-
-```bash
-export MIMO_PRETRAINED_CHECKPOINT=/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/ykarnati/nm4_sft/pretraining/iter_0568125
-bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k.yaml" 3,16
-```
-
-Precedence is: an explicit `checkpointing.pretrained_checkpoint.path=...` command-line override,
-then `MIMO_PRETRAINED_CHECKPOINT`, then the launcher's pinned default. This controls initialization;
-an existing saved run under `checkpointing.checkpoint_dir` takes precedence for automatic resume.
-Use a fresh output directory when comparing starting checkpoint versions.
+`launch.sh` uses the **embedding-reinitialized version** when
+`MIMO_PRETRAINED_CHECKPOINT` is unset or empty. That default applies to recipes
+with a non-null `checkpointing.pretrained_checkpoint` block. The 19-node,
+36-node, and 144-node YAMLs instead start directly from the HF export, so use
+`MIMO_PRETRAINED_CHECKPOINT=null` with this launcher. An existing saved run under
+`checkpointing.checkpoint_dir` takes precedence for automatic resume; use a fresh
+output directory when comparing starting weights.
 
 ## Starting directly from HF
 
@@ -113,7 +123,7 @@ patches; it is not an isolated validation of !424 or of subsequent review edits.
 - `MOUNTS` maps the repository to `/opt/nemo-rl` (Ray workers import NeMo RL, Bridge and Core from there) and adds
   `/lustre/fsw` and `/scratch/fsw` (checkpoint, model, tokenizer and data paths in the recipes).
 - W&B is on (base recipe). Without W&B credentials, add `logger.wandb_enabled=false`.
-- The 19-node and 144-node recipes save a checkpoint to `/data/nemorl-runs/...` every 100 steps. Mount that path, or add
+- The 19-node, 36-node and 144-node recipes save to `/data/nemorl-runs/...` every 200, 10 and 500 steps, respectively. Mount that path, or add
   `checkpointing.checkpoint_dir=<path>` or `checkpointing.enabled=false`. The smoke does not save.
 - Logs: `<repository>/<job id>-logs/`. TensorBoard: `logs/<recipe name>/exp_*/tensorboard/`.
 - The shared views retain per-expert chunks from pretraining, avoiding the old `rf2` view's full-tensor

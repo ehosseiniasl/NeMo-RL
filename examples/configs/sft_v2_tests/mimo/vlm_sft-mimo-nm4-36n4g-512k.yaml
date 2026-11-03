@@ -1,0 +1,29 @@
+# 16 encoder + 128 language GPUs on 36 four-GPU nodes.
+# CP64 DP2 EP32, GBS8 MBS1 GA4; other training settings follow the 19-node HF recipe.
+defaults: vlm_sft-mimo-nm4-19n4g-512k.yaml
+
+checkpointing:
+  checkpoint_dir: /data/nemorl-runs/vlm_sft-mimo-nm4-36n4g-512k
+  save_period: 10
+  ft_save_period: 5
+
+policy:
+  train_global_batch_size: 8
+  megatron_cfg:
+    mimo:
+      parallelism:
+        module_parallelisms:
+          images:
+            data_parallel_size: 16
+          language:
+            data_parallel_size: 2
+            rank_offset: 16
+
+logger:
+  log_dir: logs/vlm_sft-mimo-nm4-36n4g-512k
+  wandb:
+    name: vlm_sft-mimo-nm4-36n4g-512k
+
+cluster:
+  num_nodes: 36
+  segment_size: null
