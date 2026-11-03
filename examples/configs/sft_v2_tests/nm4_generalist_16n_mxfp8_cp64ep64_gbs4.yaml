@@ -206,7 +206,10 @@ policy:
     attention_backend: auto
     flash_attention_version: 4
     high_priority_stream_groups: [ep]
+    manual_gc: true
+    manual_gc_interval: 100
     model_overrides:
+      cp_comm_type: all_gather
       moe_hybridep_pad_uneven_dispatch_inputs: true
       vision_dp_over_cp: true
       # vision_encode_batch_size: 8
