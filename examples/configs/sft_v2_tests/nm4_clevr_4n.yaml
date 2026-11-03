@@ -30,6 +30,8 @@ policy:
   max_total_sequence_length: 65536
   precision: bfloat16
   offload_optimizer_for_logprob: false
+  offload_policy_before_refit: false
+  offload_optimizer_for_refit: true
   dtensor_cfg:
     _v2: true
     enabled: false
