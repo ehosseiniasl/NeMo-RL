@@ -59,7 +59,7 @@ suites:
     cluster: oci_aga_slurm_1
     slurm_account: nemotron_sw_ci
     slurm_partition: batch
-    slurm_qos: short
+    slurm_qos: normal
     wandb_project: nt4-posttraining-ci
     rl_overlay_path: nemo_rl
     job_id_pattern: 'Submitted AGA job ([0-9]+)'

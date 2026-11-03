@@ -20,7 +20,61 @@ The suite is selected with `TESTS_TO_RUN_ON_THIS_COMMIT=rl_mr_unit`, and the
 cluster is selected with `RL_MR_TEST_CLUSTER_REGEX`. The same MR bridge selects
 `POSTTRAINING_SCRIPT_SUITE=nt4_mr_smoke` and keeps `TEST_NT4=False` so unit and
 functional jobs remain enabled. Both test families gate the calling pipeline.
-`TEST_NT4=True` remains an exclusive post-training mode for manual/nightly runs.
+The post-training bridge uses `TEST_NT4=True` downstream to select its own suite.
+
+### Run the MR suites from a branch
+
+Open **Build > Pipelines > Run pipeline**, select the branch to test, and set
+`TEST_RL_MR=True`. Leave `TEST_NT4=False`. The `rl_tests_manual` bridge runs the
+same changed-file unit shards, three functional suites, and `nt4_mr_smoke` suite
+as MR pipelines, using the selected branch's exact commit and tracked submodules.
+No open MR is required. Unit shards retain their changed-file selection relative
+to `origin/main`; this does not enable every unit test.
+
+The same opt-in is accepted by the Pipelines API, pipeline trigger tokens, and
+upstream multi-project pipelines. For an API launch:
+
+```bash
+curl --fail-with-body --request POST \
+  --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+  --form 'ref=your-branch' \
+  --form-string 'variables[][key]=TEST_RL_MR' \
+  --form-string 'variables[][value]=True' \
+  'https://gitlab-master.nvidia.com/api/v4/projects/200769/pipeline'
+```
+
+Branch runs use `branch-$CI_COMMIT_REF_SLUG` as their image/cache ref, reading
+cache from the default branch and prior builds of the selected branch. Their
+build resource group uses `RL_BUILD_RESOURCE_ID=branch-$CI_COMMIT_REF_SLUG`,
+so builds of the same branch serialize and different branches have separate
+locks. Actual MR builds retain their MR IID. Branch runs do not participate
+in MR supersession. The downstream `rl-nt4-ci` branch in `nemo-ci`
+must include the guard that limits `cancel_superseded_rl_pipelines` to runs with
+a nonempty `RL_MR_IID`. To validate an unmerged `nemo-ci` companion, set
+`NEMO_CI_REF` to its branch. The default remains `rl-nt4-ci`.
+
+`TEST_IMAGE` and `TEST_SQSH_FILE` can select a prebuilt image as in MR pipelines.
+Set both `TEST_RL_MR=True` and `TEST_NT4=True` to run the MR suites and nightly
+post-training tests from one RL pipeline. Leave `POSTTRAINING_SCRIPT_SUITE` at
+its `nt4_nightly` default to include the full nightly suite. The parent starts
+one `nemo-ci` pipeline at the selected RL commit. It builds and imports one
+RL-Gym image shared by unit shards, functional tests, `nt4_mr_smoke`, and the
+selected nightly suite. Every group must succeed for the parent to pass.
+MR smoke tests retain `normal` QoS and nightly tests retain `short`.
+
+| `TEST_RL_MR` | `TEST_NT4` | Branch pipeline tests |
+|---|---|---|
+| `True` | `False` | MR unit shards, functional tests, and smoke tests |
+| `False` | `True` | Selected post-training suite, defaulting to nightly |
+| `True` | `True` | Both groups in one nemo-ci pipeline using one RL-Gym image |
+
+Both MR-only and combined branch runs forward image, scripts-ref, filter, and
+cluster options explicitly. The MR bridge keeps `nt4_mr_smoke` fixed, including
+when the Run Pipeline form submits its default `POSTTRAINING_SCRIPT_SUITE=nt4_nightly`.
+In combined mode, that variable selects the additional nightly suite; the smoke
+suite remains enabled. `TEST_IMAGE` selects the shared RL-Gym Docker image,
+and `TEST_SQSH_FILE` selects a shared existing squashfs. Without either override,
+combined runs build one RL-Gym image and import it once.
 
 ## Post-training script suites
 
@@ -100,8 +154,8 @@ opt-in, the pipeline does not launch post-training tests. The pipeline forwards
 the suite settings to the `rl-nt4-ci` pipeline in `nemo-ci`; each selected
 script runs as its own downstream job. The test pipeline sets `TEST_NT4=True`
 downstream, which keeps the regular RL test matrices out of this run.
-Pipelines created through GitLab's Pipelines API are also accepted, but only
-when the API request includes `TEST_NT4=True`.
+Pipelines created through GitLab's Pipelines API can select this path with
+`TEST_NT4=True`, or the combined MR suites with `TEST_RL_MR=True`.
 
 ### Schedule post-training scripts
 
@@ -117,6 +171,8 @@ The GitLab pipeline variables are:
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `NEMO_CI_REF` | `rl-nt4-ci` | Downstream `nemo-ci` ref; override to validate an unmerged companion branch |
+| `TEST_RL_MR` | `False` | Run MR suites from a branch; also set `TEST_NT4=True` to include nightly post-training tests |
 | `TEST_NT4` | `False` | Set to `True` to enable the manual UI, API, or scheduled Post-Training suite bridge |
 | `PROMOTE_RL_SQSH` | `False` | Set to `True` on a schedule to allow promotion of the tested NT4 squashfs |
 | `POSTTRAINING_SCRIPT_SUITE` | `nt4_nightly` | Suite key from `tests/ci/posttraining_script_suites.yml` |
