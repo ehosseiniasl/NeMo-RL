@@ -5,16 +5,29 @@ workflow:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     # Branch push pipelines run only on nt4-posttraining. Feature branches use MR pipelines.
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "nt4-posttraining"'
+    - if: >-
+        $CI_COMMIT_BRANCH && $TEST_RL_MR == "True" &&
+        ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" ||
+         $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline")
     # Allow manually started pipelines so the opt-in test job can be tested
     # from an MR branch before its configuration reaches nt4-posttraining.
     - if: '$CI_PIPELINE_SOURCE == "web"'
-    # API launches are accepted only when the NT4 suite is explicitly enabled.
+    # Post-training-only API launches require their own opt-in.
     - if: '$CI_PIPELINE_SOURCE == "api" && $TEST_NT4 == "True"'
     # Scheduled NT4 runs are limited to the target branch and explicit opt-in.
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_REF_NAME == "nt4-posttraining" && $TEST_NT4 == "True"'
     - when: never
 
 variables:
+  NEMO_CI_REF:
+    description: "nemo-ci branch or tag used by the test bridges; override to validate a companion change"
+    value: "rl-nt4-ci"
+  TEST_RL_MR:
+    description: "Run the MR unit, functional, and post-training smoke suites from a branch pipeline"
+    value: "False"
+    options:
+      - "False"
+      - "True"
   RL_MR_TEST_CLUSTER_REGEX:
     description: "Select the cluster for NeMo-RL merge-request unit tests"
     value: "/oci_aga_slurm_1/"
@@ -112,7 +125,7 @@ rl_lint:
   interruptible: true
   trigger:
     project: dl/JoC/nemo-ci
-    branch: rl-nt4-ci
+    branch: "$NEMO_CI_REF"
     strategy: depend
     forward:
       pipeline_variables: true
@@ -126,31 +139,110 @@ rl_lint:
     TEST_NT4: "False"
     RL_CI_TRIGGER: "True"
 
-# Build one private RL image per MR, then run unit/functional and post-training tests.
-# A supplied TEST_IMAGE skips the image build but still runs the selected suite.
-# Read cache from the target branch first, then from this MR's previous build.
-rl_image_build_on_merge_request:
+.rl_mr_tests_bridge:
   extends: .rl_nemo_ci_bridge
   variables:
     BUILD_MODULE_REGEX: "/^rl$/"
-    RL_MR_IID: "$CI_MERGE_REQUEST_IID"
-    RL_SOURCE_BRANCH: "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
-    RL_TARGET_BRANCH: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
-    BUILD_IMAGE_REF: "mr-$CI_MERGE_REQUEST_IID"
-    BUILD_CACHE_FROM_REFS: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME,mr-$CI_MERGE_REQUEST_IID"
     USE_GYM_CONTAINER: "False"
     TEST_NEMO_RL_MODULE: "True"
     # TEST_NT4 is an exclusive mode; select the MR script suite independently.
     TEST_NT4: "False"
     POSTTRAINING_SCRIPT_SUITE: "nt4_mr_smoke"
+    RL_INCLUDE_NIGHTLY: "False"
     PROMOTE_RL_SQSH: "False"
     TESTS_TO_RUN_ON_THIS_COMMIT: "rl_mr_unit"
     TEST_REGEX_ON_THIS_COMMIT: "NONE"
     TEST_CLUSTER_REGEX: "$RL_MR_TEST_CLUSTER_REGEX"
     RL_CLUSTER_TAG: "$RL_MR_TEST_CLUSTER_REGEX"
+
+# Build one private RL image per MR, then run unit/functional and post-training tests.
+# A supplied TEST_IMAGE skips the image build but still runs the selected suite.
+# Read cache from the target branch first, then from this MR's previous build.
+rl_image_build_on_merge_request:
+  extends: .rl_mr_tests_bridge
+  variables:
+    RL_MR_IID: "$CI_MERGE_REQUEST_IID"
+    RL_SOURCE_BRANCH: "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
+    RL_TARGET_BRANCH: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    BUILD_IMAGE_REF: "mr-$CI_MERGE_REQUEST_IID"
+    BUILD_CACHE_FROM_REFS: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME,mr-$CI_MERGE_REQUEST_IID"
     PIPELINE_NAME: "rl-mr-${CI_MERGE_REQUEST_IID}"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# Preserve caller options without forwarding nightly selectors to the MR suite.
+rl_branch_test_options:
+  stage: lint
+  tags:
+    - vm-builder
+  interruptible: true
+  rules:
+    - if: >-
+        $CI_COMMIT_BRANCH && $TEST_RL_MR == "True" &&
+        ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" ||
+         $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline")
+  script:
+    - |
+      python3 - <<'PY'
+      import os
+      from pathlib import Path
+
+      keys = (
+          "TEST_IMAGE", "TEST_SQSH_FILE", "POSTTRAINING_REF", "POSTTRAINING_SCRIPT_SUITE",
+          "TEST_REGEX_ON_THIS_COMMIT", "RL_MR_TEST_CLUSTER_REGEX",
+          "RL_MR_TEST_CLUSTER", "RL_MR_TEST_PARTITION",
+      )
+      lines = []
+      for key in keys:
+          value = os.environ[key]
+          if "\n" in value or "\r" in value:
+              raise ValueError(f"{key} must be a single-line value")
+          lines.append(f"RL_BRANCH_{key}={value}")
+      Path("rl-branch-options.env").write_text("\n".join(lines) + "\n")
+      PY
+  artifacts:
+    reports:
+      dotenv: rl-branch-options.env
+
+rl_tests_manual:
+  extends: .rl_mr_tests_bridge
+  needs: [rl_lint, rl_branch_test_options]
+  trigger:
+    forward:
+      pipeline_variables: false
+  variables:
+    RL_MR_IID: ""
+    RL_BUILD_RESOURCE_ID: "branch-$CI_COMMIT_REF_SLUG"
+    RL_SOURCE_BRANCH: "$CI_COMMIT_BRANCH"
+    RL_TARGET_BRANCH: "$CI_DEFAULT_BRANCH"
+    BUILD_IMAGE_REF: "branch-$CI_COMMIT_REF_SLUG"
+    BUILD_CACHE_FROM_REFS: "$CI_DEFAULT_BRANCH,branch-$CI_COMMIT_REF_SLUG"
+    PIPELINE_NAME: "rl-branch-${CI_COMMIT_REF_SLUG}"
+    TEST_IMAGE: "$RL_BRANCH_TEST_IMAGE"
+    TEST_SQSH_FILE: "$RL_BRANCH_TEST_SQSH_FILE"
+    POSTTRAINING_REF: "$RL_BRANCH_POSTTRAINING_REF"
+    POSTTRAINING_NIGHTLY_SUITE: "$RL_BRANCH_POSTTRAINING_SCRIPT_SUITE"
+    TEST_REGEX_ON_THIS_COMMIT: "$RL_BRANCH_TEST_REGEX_ON_THIS_COMMIT"
+    # Bridge expansion resolves dotenv values once; avoid another variable hop.
+    TEST_CLUSTER_REGEX: "$RL_BRANCH_RL_MR_TEST_CLUSTER_REGEX"
+    RL_CLUSTER_TAG: "$RL_BRANCH_RL_MR_TEST_CLUSTER_REGEX"
+    RL_MR_TEST_CLUSTER_REGEX: "$RL_BRANCH_RL_MR_TEST_CLUSTER_REGEX"
+    RL_MR_TEST_CLUSTER: "$RL_BRANCH_RL_MR_TEST_CLUSTER"
+    RL_MR_TEST_PARTITION: "$RL_BRANCH_RL_MR_TEST_PARTITION"
+  rules:
+    - if: >-
+        $CI_COMMIT_BRANCH && $TEST_RL_MR == "True" && $TEST_NT4 == "True" &&
+        ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" ||
+         $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline")
+      variables:
+        BUILD_MODULE_REGEX: "/^rl-gym$/"
+        USE_GYM_CONTAINER: "True"
+        GYM_TEST_IMAGE: "$RL_BRANCH_TEST_IMAGE"
+        RL_INCLUDE_NIGHTLY: "True"
+    - if: >-
+        $CI_COMMIT_BRANCH && $TEST_RL_MR == "True" &&
+        ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" ||
+         $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline")
 
 # Pushes to nt4-posttraining refresh its branch image, including MR merge commits.
 rl_image_build_on_branch_push:
@@ -165,21 +257,23 @@ rl_image_build_on_branch_push:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "nt4-posttraining"'
 
-# Manually started or scheduled pipelines on nt4-posttraining run only the
-# selected Post-Training suite when explicitly opted in with TEST_NT4=True.
-# TEST_NT4 also suppresses the regular RL test matrices downstream.
+# Combined branch runs include nightly tests through rl_tests_manual instead.
 rl_posttraining_scripts_manual:
   extends: .rl_nemo_ci_bridge
   variables:
     BUILD_MODULE_REGEX: "/^rl-gym$/"
     RL_CI_TRIGGER: "False"
     TEST_NEMO_RL_MODULE: "True"
-    TEST_NT4: "True"
     TESTS_TO_RUN_ON_THIS_COMMIT: "NONE"
     TEST_CLUSTER_REGEX: "$RL_MR_TEST_CLUSTER_REGEX"
     RL_CLUSTER_TAG: "$RL_MR_TEST_CLUSTER_REGEX"
     PIPELINE_NAME: "rl-posttraining-${CI_COMMIT_REF_SLUG}"
   rules:
+    - if: >-
+        $CI_COMMIT_BRANCH && $TEST_RL_MR == "True" &&
+        ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" ||
+         $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline")
+      when: never
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_REF_NAME == "nt4-posttraining" && $TEST_NT4 == "True"'
       variables:
         RL_REF: "nt4-posttraining"
