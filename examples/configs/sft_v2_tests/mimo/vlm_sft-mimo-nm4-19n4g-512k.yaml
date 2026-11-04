@@ -24,7 +24,9 @@ policy:
       NCCL_NET_PLUGIN: none
       NVTE_CUTEDSL_FUSED_GROUPED_MLP: '1'
       NVTE_USE_CUTLASS_GROUPED_GEMM: '0'
-      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      # 1 GiB pages, no IPC handles: memory growth rarely waits on the driver lock.
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True,large_segment_size_mb:1024
+      TORCH_CUDA_EXPANDABLE_SEGMENTS_IPC: '0'
     model_overrides:
       cp_comm_type: all_gather
       moe_hybridep_pad_uneven_dispatch_inputs: false
