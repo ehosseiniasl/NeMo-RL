@@ -490,12 +490,12 @@ class SFTSingleControllerActor:
         return envelopes
 
     def _submit_step(
-        self, *, previous_step: Optional[list[ray.ObjectRef]]
+        self, step: int, *, previous_step: Optional[int]
     ) -> tuple[list[StepEnvelope], list[ray.ObjectRef]]:
-        """Load a batch and submit its update.
+        """Load a batch and submit it as update ``step``.
 
-        ``previous_step`` holds the previous update's call refs, one per worker, or
-        None. Ray starts each worker's new call only after its previous call returns.
+        ``previous_step`` is the update in flight, or None. Each worker starts
+        ``step`` after it ended ``previous_step``.
         """
         envelopes = self._load_envelopes()
         metas = [envelope.meta for envelope in envelopes]
@@ -508,6 +508,7 @@ class SFTSingleControllerActor:
             self._loss_fn,
             metas,
             delivery_ranks=delivery_ranks,
+            step=step,
             previous_step=previous_step,
         )
         return envelopes, refs
@@ -530,8 +531,9 @@ class SFTSingleControllerActor:
     @umbrella_trace_fn(RLSpanGroup.U_STEP, "rl.sft_v2.step")
     def _run_train_step(self) -> dict[str, Any]:
         started = time.monotonic()
+        step = self._save_state.total_steps + 1
         # Submitted ahead in the last call; else (first update, after a drain) now.
-        envelopes, refs = self._next_step or self._submit_step(previous_step=None)
+        envelopes, refs = self._next_step or self._submit_step(step, previous_step=None)
         self._next_step = None
         loader_wait = time.monotonic() - started
         accounting_envelopes = (
@@ -546,7 +548,7 @@ class SFTSingleControllerActor:
         try:
             phase_started = time.monotonic()
             if self._may_step_ahead():
-                self._next_step = self._submit_step(previous_step=refs)
+                self._next_step = self._submit_step(step + 1, previous_step=step)
             submit_next = time.monotonic() - phase_started
             train_started = time.monotonic()
             with managed_span(

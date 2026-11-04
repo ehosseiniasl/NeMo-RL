@@ -175,6 +175,7 @@ def test_train_step_submits_collects_and_commits_one_update() -> None:
         controller._loss_fn,
         [envelope.meta for envelope in envelopes],
         delivery_ranks=[(0,), (1,)],
+        step=1,
         previous_step=None,
     )
     controller._trainer.finish_train_step.assert_called_once_with(["ref0", "ref1"])
@@ -412,7 +413,9 @@ def _mimo_run_controller(*, max_steps: int, save_period: int) -> Any:
 
 def _recorded_calls(controller: Any) -> list[tuple[Any, ...]]:
     return [
-        (name, kwargs["previous_step"]) if name == "submit" else (name, *args)
+        (name, kwargs["step"], kwargs["previous_step"])
+        if name == "submit"
+        else (name, *args)
         for name, args, kwargs in controller.calls.mock_calls
     ]
 
@@ -428,10 +431,10 @@ def test_mimo_steps_ahead_of_each_update_but_not_of_a_save() -> None:
 
     assert _run_calls(controller) == [
         ("load",),
-        ("submit", None),
+        ("submit", 1, None),
         # Update 2 is loaded and submitted while update 1 trains, behind it.
         ("load",),
-        ("submit", ["u1"]),
+        ("submit", 2, 1),
         ("finish", ["u1"]),
         ("loader", "commit_sft_batch"),
         # Update 2 saves and update 3 is the last: nothing runs ahead of them.
@@ -439,7 +442,7 @@ def test_mimo_steps_ahead_of_each_update_but_not_of_a_save() -> None:
         ("loader", "commit_sft_batch"),
         ("save", 2, None),
         ("load",),
-        ("submit", None),
+        ("submit", 3, None),
         ("finish", ["u3"]),
         ("loader", "commit_sft_batch"),
         ("save", 3, None),
@@ -509,9 +512,9 @@ def test_mimo_collect_failure_releases_both_batches_and_keeps_the_error() -> Non
     # Update 2 was submitted behind update 1; the abort drains both owner slots.
     assert _recorded_calls(controller) == [
         ("load",),
-        ("submit", None),
+        ("submit", 1, None),
         ("load",),
-        ("submit", ["u1"]),
+        ("submit", 2, 1),
         ("finish", ["u1"]),
         ("loader", "abort_sft_batch"),
         ("loader", "close_sft_dataloader"),

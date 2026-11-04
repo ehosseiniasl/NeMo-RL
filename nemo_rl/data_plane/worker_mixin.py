@@ -28,6 +28,7 @@ TP=CP=PP=1) and inherit ``train`` / ``get_logprobs`` /
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -400,6 +401,59 @@ def _mimo_call_kwargs(
         )
         if value is not None
     }
+
+
+class OrderedTrainStepMixin:
+    """Run the train steps of an asyncio worker actor in update order.
+
+    The SFT controller submits step ``n + 1`` while step ``n`` trains, and Ray may
+    start the calls of an asyncio actor in any order. The call of step ``n + 1``
+    waits until this worker ended step ``n``. Step ``n + 1`` can start while Ray
+    still serializes the result of step ``n``, so a result must not share mutable
+    state with the worker.
+    """
+
+    _train_step_ended: Optional[asyncio.Condition] = None
+    _last_train_step: Optional[int] = None
+    _failed_train_step: Optional[int] = None
+
+    async def run_train_step_presharded(
+        self,
+        meta: Optional["KVBatchMeta"],
+        *,
+        step: int,
+        previous_step: Optional[int] = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run train step ``step`` after this worker ended ``previous_step``.
+
+        ``previous_step`` None runs at once. A failed step wakes the waiting step,
+        and every later step raises: the failed step left this worker's step
+        state open.
+        """
+        if self._train_step_ended is None:
+            self._train_step_ended = asyncio.Condition()
+        ended = self._train_step_ended
+        async with ended:
+            await ended.wait_for(
+                lambda: previous_step is None
+                or previous_step == self._last_train_step
+                or self._failed_train_step is not None
+            )
+            if self._failed_train_step is not None:
+                raise RuntimeError(
+                    f"Train step {step} did not run: step "
+                    f"{self._failed_train_step} failed on this worker."
+                )
+            try:
+                result = super().run_train_step_presharded(meta, **kwargs)  # type: ignore[misc]
+                self._last_train_step = step
+            except BaseException:
+                self._failed_train_step = step
+                raise
+            finally:
+                ended.notify_all()
+        return result
 
 
 class TQWorkerMixin:
@@ -1439,13 +1493,8 @@ class TQWorkerMixin:
         loss_fn: Any,
         num_microbatches: Optional[int] = None,
         sequence_length: Optional[int] = None,
-        previous_step: Any = None,
     ) -> dict[str, Any]:
-        """Run one whole train step: begin, train on ``meta``, finish.
-
-        ``previous_step`` is ignored. The driver passes this worker's previous step
-        call here, so that Ray starts this call only after that call returned.
-        """
+        """Run one whole train step: begin, train on ``meta``, finish."""
         self.begin_train_step_presharded(loss_fn)
         self.train_microbatch_presharded(
             meta, num_microbatches=num_microbatches, sequence_length=sequence_length

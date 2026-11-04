@@ -29,7 +29,7 @@ from nemo_rl.data_plane.schema import (
     MICRO_BATCH_INDICES,
     MICRO_BATCH_LENGTHS,
 )
-from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
+from nemo_rl.data_plane.worker_mixin import OrderedTrainStepMixin, TQWorkerMixin
 from nemo_rl.distributed.named_sharding import GTP_WEIGHT_REMAT_AXIS
 from nemo_rl.models.megatron.mimo import MIMOSFTConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
@@ -72,10 +72,10 @@ def test_submit_train_step_routes_mimo_roles_and_empty_helpers() -> None:
     policy.mimo_config = MIMOSFTConfig(parallelism={})
     metas = [_meta(0, ["input_ids", "pixel_values"]), _meta(0, ["input_ids"])]
     stamped = policy._stamp_placed_pad_seqlen(metas)
-    loss_fn, previous_step = object(), [f"last-{rank}" for rank in range(8)]
+    loss_fn = object()
 
     refs = policy.submit_train_step(
-        loss_fn, metas, delivery_ranks=[(0,), (4, 5, 6, 7)], previous_step=previous_step
+        loss_fn, metas, delivery_ranks=[(0,), (4, 5, 6, 7)], step=2, previous_step=1
     )
 
     assert refs is worker_group.run_all_workers_multiple_data.return_value
@@ -83,12 +83,12 @@ def test_submit_train_step_routes_mimo_roles_and_empty_helpers() -> None:
     encoder, language = [replace(meta, task_name="train") for meta in stamped]
     assert dispatch.args[0] == "run_train_step_presharded"
     assert dispatch.kwargs["meta"] == [encoder, None, None, None, *[language] * 4]
-    # Each worker's call runs after that worker's own last call.
-    assert dispatch.kwargs["previous_step"] == previous_step
     assert dispatch.kwargs["common_kwargs"] == {
         "loss_fn": loss_fn,
         "num_microbatches": len(metas[0].sample_ids),
         "sequence_length": stamped[0].extra_info[GLOBAL_FORWARD_PAD_SEQLEN],
+        "step": 2,
+        "previous_step": 1,
     }
 
 
@@ -102,10 +102,9 @@ def _submit(policy: TQPolicy, metas: list[KVBatchMeta]) -> list[KVBatchMeta]:
             tuple(range(lane * lane_width, (lane + 1) * lane_width))
             for lane in range(len(metas))
         ],
+        step=1,
     )
-    dispatch = policy.worker_group.run_all_workers_multiple_data.call_args
-    assert dispatch.kwargs["previous_step"] == [None] * 8
-    return dispatch.kwargs["meta"]
+    return policy.worker_group.run_all_workers_multiple_data.call_args.kwargs["meta"]
 
 
 def test_submit_train_step_keeps_fields_and_replica_delivery() -> None:
@@ -125,7 +124,7 @@ def test_submit_train_step_keeps_fields_and_replica_delivery() -> None:
     assert {meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] for meta in dispatched} == {24}
     dispatch = worker_group.run_all_workers_multiple_data.call_args
     assert dispatch.args[0] == "run_train_step_presharded"
-    assert set(dispatch.kwargs["common_kwargs"]) == {"loss_fn"}
+    assert set(dispatch.kwargs["common_kwargs"]) == {"loss_fn", "step", "previous_step"}
 
 
 def test_submit_train_step_counts_only_this_steps_flops() -> None:
@@ -217,7 +216,7 @@ def test_train_microbatches_gtp_rejects_dp_only_dispatch() -> None:
 
 
 @ray.remote(num_cpus=0)
-class _StepWorker(TQWorkerMixin):
+class _StepWorker(OrderedTrainStepMixin, TQWorkerMixin):
     """Asyncio actor like the policy workers; records when its step phases end."""
 
     def __init__(self, train_seconds: float = 0.0, fail_train: bool = False) -> None:
@@ -240,7 +239,7 @@ class _StepWorker(TQWorkerMixin):
         return True
 
     def begin_train_step(self, loss_fn: Any, gbs: Any = None, mbs: Any = None) -> None:
-        self._events.append(("begin", time.monotonic()))
+        self._events.append((f"begin {loss_fn}", time.monotonic()))
 
     def train_microbatch(
         self, data: Any, num_microbatches: int, sequence_length: int
@@ -304,12 +303,13 @@ def _mimo_policy(workers: list[Any]) -> TQPolicy:
 
 
 def _submit_mimo_step(
-    policy: TQPolicy, previous_step: list[ray.ObjectRef] | None = None
+    policy: TQPolicy, step: int, previous_step: int | None = None
 ) -> list[ray.ObjectRef]:
     return policy.submit_train_step(
-        object(),
+        step,  # the loss function: it names the step in the events
         [_meta(0, ["input_ids", "pixel_values"]), _meta(0, ["input_ids"])],
         delivery_ranks=[(0,), (1,)],
+        step=step,
         previous_step=previous_step,
     )
 
@@ -318,29 +318,31 @@ def test_each_worker_runs_its_next_step_after_its_own_last_step() -> None:
     encoder, language = _StepWorker.remote(), _StepWorker.remote(train_seconds=1.0)
     policy = _mimo_policy([encoder, language])
 
-    first = _submit_mimo_step(policy)
-    second = _submit_mimo_step(policy, previous_step=first)
+    # Submitted out of order, the second step still runs after the first.
+    second = _submit_mimo_step(policy, 2, previous_step=1)
+    first = _submit_mimo_step(policy, 1)
     assert policy.finish_train_step(first)["loss"] == 1.0
     policy.finish_train_step(second)
 
     encoder_events = ray.get(encoder.events.remote())
     language_events = ray.get(language.events.remote())
-    names = ["begin", "train", "finish"] * 2
+    names = ["begin 1", "train", "finish", "begin 2", "train", "finish"]
     assert [name for name, _ in encoder_events] == names
     assert [name for name, _ in language_events] == names
     # The encoder ends both steps while the language worker trains the first.
     assert encoder_events[-1][1] < language_events[1][1]
 
 
-def test_a_step_behind_a_failed_step_does_not_run() -> None:
+def test_a_failed_step_fails_the_step_waiting_behind_it() -> None:
     encoder, language = _StepWorker.remote(), _StepWorker.remote(fail_train=True)
     policy = _mimo_policy([encoder, language])
 
-    first = _submit_mimo_step(policy)
-    second = _submit_mimo_step(policy, previous_step=first)
+    second = _submit_mimo_step(policy, 2, previous_step=1)
+    assert ray.wait(second, timeout=1.0)[0] == []  # both wait for step 1
+    first = _submit_mimo_step(policy, 1)
     with pytest.raises(RuntimeError, match="train failed"):
         policy.finish_train_step(first)
-    with pytest.raises(RuntimeError, match="train failed"):
-        ray.get(second[1])
+    with pytest.raises(RuntimeError, match="step 1 failed on this worker"):
+        ray.get(second[1], timeout=60)
 
-    assert [name for name, _ in ray.get(language.events.remote())] == ["begin"]
+    assert [name for name, _ in ray.get(language.events.remote())] == ["begin 1"]
