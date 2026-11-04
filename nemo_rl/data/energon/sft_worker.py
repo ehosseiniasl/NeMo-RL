@@ -48,6 +48,7 @@ from nemo_rl.data_plane.adapters.local import (
 from nemo_rl.data_plane.codec import packed_batch_to_wire
 from nemo_rl.data_plane.interfaces import DataPlaneClient, LocalDataPlaneConfig
 from nemo_rl.data_plane.schema import MICRO_BATCH_INDICES, MICRO_BATCH_LENGTHS
+from nemo_rl.data_plane.worker_mixin import OrderedTrainStepMixin
 from nemo_rl.models.megatron.mimo import resolve_mimo_sft_config
 from nemo_rl.models.policy.utils import get_runtime_env_for_policy_worker
 from nemo_rl.models.policy.workers.megatron_policy_worker import (
@@ -72,7 +73,7 @@ ENERGON_RESTORED_ATTR = "rl.energon.restored"
     # The train-loader methods run on this thread, beside a training step.
     concurrency_groups={"loader": 1},
 )  # pragma: no cover
-class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
+class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
     """Megatron policy worker with an Energon loader on each DP owner."""
 
     def __init__(self, *args: Any, processor: Any = None, **kwargs: Any) -> None:

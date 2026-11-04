@@ -871,7 +871,8 @@ class TQPolicy(TQDriverMixin, Policy):
         metas: list[KVBatchMeta],
         *,
         delivery_ranks: list[tuple[int, ...]],
-        previous_step: Optional[list[ray.ObjectRef]] = None,
+        step: int,
+        previous_step: Optional[int] = None,
     ) -> list[ray.ObjectRef]:
         """Submit one whole train step per worker on producer-placed metadata.
 
@@ -884,9 +885,10 @@ class TQPolicy(TQDriverMixin, Policy):
             metas: Placed metadata, one batch per delivery-rank group:
                 ``metas[i]`` goes to the workers in ``delivery_ranks[i]``.
             delivery_ranks: Worker ranks of each metadata batch.
-            previous_step: The previous step's call refs, one per worker. Ray
-                starts a call only after its ObjectRef arguments resolve; the
-                workers are asyncio actors, which do not keep call order.
+            step: Number of this step.
+            previous_step: The step in flight, or None. Each worker starts
+                ``step`` after it ended ``previous_step``
+                (:class:`OrderedTrainStepMixin`).
 
         Returns:
             One ObjectRef per worker, in worker order.
@@ -936,8 +938,12 @@ class TQPolicy(TQDriverMixin, Policy):
         return self.worker_group.run_all_workers_multiple_data(
             "run_train_step_presharded",
             meta=targets,
-            previous_step=previous_step or [None] * len(targets),
-            common_kwargs={**common_kwargs, **trace_context_kwargs()},
+            common_kwargs={
+                **common_kwargs,
+                "step": step,
+                "previous_step": previous_step,
+                **trace_context_kwargs(),
+            },
         )
 
     def _placed_targets(
