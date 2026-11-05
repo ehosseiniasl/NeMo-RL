@@ -97,7 +97,9 @@ if [[ ! -f env.yaml ]]; then
     fi
     echo "hf_token: $HF_TOKEN" >> env.yaml
 fi
-uv run ng_prepare_data "+config_paths=[resources_servers/workplace_assistant/configs/workplace_assistant.yaml]" \
+# Avoid setuptools' expensive editable import mapping on Lustre.
+uv run --config-settings-package nemo-gym:editable_mode=compat \
+    ng_prepare_data "+config_paths=[resources_servers/workplace_assistant/configs/workplace_assistant.yaml]" \
     +output_dirpath=data/workplace_assistant \
     +mode=train_preparation \
     +should_download=true \
