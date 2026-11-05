@@ -13,6 +13,12 @@ policy:
   tokenizer:
     name: ${policy.model_name}
   megatron_cfg:
+    # Expert-DP NCCL CTA bounds; tuning is topology dependent.
+    # Older NCCL releases require max_ctas when min_ctas is set.
+    nccl_comm_cfgs:
+      ep_dp:
+        min_ctas: 16
+        max_ctas: 32
     mtp_num_layers: 3
     expert_model_parallel_size: 32
     hybridep_num_ranks_per_nvlink_domain: 32
