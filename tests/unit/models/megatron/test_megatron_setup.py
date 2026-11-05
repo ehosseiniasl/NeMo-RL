@@ -3862,6 +3862,60 @@ def _dist_config_passed_to_container(config: dict[str, Any]) -> Any:
 class TestCreateMegatronConfigGlooProcessGroups:
     """Tests for use_gloo_process_groups plumbing in _create_megatron_config."""
 
+    @staticmethod
+    def _config(**megatron_overrides):
+        megatron_cfg = {
+            "optimizer": {"use_distributed_optimizer": False},
+            "scheduler": {},
+            "distributed_data_parallel_config": {
+                "overlap_param_gather": False,
+                "grad_reduce_in_fp32": False,
+                "overlap_grad_reduce": False,
+                "data_parallel_sharding_strategy": "no_shard",
+            },
+            "train_iters": 10,
+        }
+        megatron_cfg.update(megatron_overrides)
+        return {
+            "megatron_cfg": megatron_cfg,
+            "train_global_batch_size": 8,
+            "tokenizer": {"name": "configured-tokenizer"},
+        }
+
+    def _dist_config_passed_to_container(self, config):
+        """Return the dist config _create_megatron_config hands to ConfigContainer.
+
+        The container and sibling sub-config builders are patched so only the
+        DistributedInitConfig branch is exercised; DistributedInitConfig itself
+        stays real so the asserted attribute reflects actual behavior.
+        """
+        from nemo_rl.models.megatron.setup import _create_megatron_config
+
+        with (
+            patch("nemo_rl.models.megatron.setup.ConfigContainer") as mock_container,
+            patch("nemo_rl.models.megatron.setup.TrainingConfig"),
+            patch("nemo_rl.models.megatron.setup.OptimizerConfig"),
+            patch("nemo_rl.models.megatron.setup.DistributedDataParallelConfig"),
+            patch("nemo_rl.models.megatron.setup.SchedulerConfig"),
+            patch(
+                "nemo_rl.models.megatron.setup.TokenizerConfig"
+            ) as mock_tokenizer_config,
+            patch("nemo_rl.models.megatron.setup.LoggerConfig"),
+        ):
+            _create_megatron_config(
+                model_cfg=MagicMock(),
+                checkpoint_config=MagicMock(),
+                config=config,
+                hf_model_name="test-model",
+                dtype=torch.bfloat16,
+            )
+
+        mock_tokenizer_config.assert_called_once_with(
+            tokenizer_type="HuggingFaceTokenizer",
+            tokenizer_model="configured-tokenizer",
+        )
+        return mock_container.call_args.kwargs["dist"]
+
     @pytest.mark.parametrize("value", [True, False])
     def test_explicit_value_is_forwarded(self, value):
         """An explicit use_gloo_process_groups is applied to the dist config."""
@@ -3881,6 +3935,15 @@ class TestCreateMegatronConfigGlooProcessGroups:
             dist_config.use_gloo_process_groups
             == DistributedInitConfig().use_gloo_process_groups
         )
+
+    def test_nccl_comm_cfgs_reach_the_dist_config(self):
+        """nccl_comm_cfgs reach the dist config."""
+        cfgs = {"ep_dp": {"min_ctas": 16, "max_ctas": 32}}
+        dist_config = self._dist_config_passed_to_container(
+            self._config(nccl_comm_cfgs=cfgs)
+        )
+
+        assert dist_config.nccl_comm_cfgs == cfgs
 
 
 @pytest.mark.mcore

@@ -2679,6 +2679,8 @@ def _create_megatron_config(
         dist_cfg.use_gloo_process_groups = config["megatron_cfg"][
             "use_gloo_process_groups"
         ]
+    if "nccl_comm_cfgs" in config["megatron_cfg"]:
+        dist_cfg.nccl_comm_cfgs = config["megatron_cfg"]["nccl_comm_cfgs"]
 
     # Omitted keys keep the Megatron Bridge defaults (automatic GC).
     manual_gc_kwargs = {

@@ -609,6 +609,9 @@ class MegatronConfig(TypedDict):
     # Create gloo process groups during Megatron distributed init.
     # Omitted: use the Megatron Bridge default.
     use_gloo_process_groups: NotRequired[bool]
+    # Per-group NCCL options keyed by Megatron-Core group name
+    # (example: {"ep_dp": {"min_ctas": 16, "max_ctas": 32}}). Omitted: NCCL defaults.
+    nccl_comm_cfgs: NotRequired[dict[str, dict[str, Any]]]
     # False selects compact gradients with whole-matrix optimizer ownership.
     # Requires a layer-wise optimizer and use_distributed_optimizer=False.
     use_layer_wise_param_layout: NotRequired[bool]
