@@ -31,6 +31,19 @@ as MR pipelines, using the selected branch's exact commit and tracked submodules
 No open MR is required. Unit shards retain their changed-file selection relative
 to `origin/main`; this does not enable every unit test.
 
+The default test cluster is AWS CMH (`aws_cmh_slurm_1`). To select OCI AGA,
+override both variables when launching a pipeline:
+
+```text
+RL_MR_TEST_CLUSTER=oci_aga_slurm_1
+RL_MR_TEST_CLUSTER_REGEX=/oci_aga_slurm_1/
+```
+
+These defaults live in the branch's `.gitlab-ci.yml`. Ordinary MR pipelines
+retain their source branch's defaults until it incorporates this change;
+merged-results pipelines can include target-branch changes. Project or group
+variables with these names override the branch defaults.
+
 The same opt-in is accepted by the Pipelines API, pipeline trigger tokens, and
 upstream multi-project pipelines. For an API launch:
 
