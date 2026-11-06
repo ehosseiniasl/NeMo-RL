@@ -206,7 +206,6 @@ policy:
     vision_recompute_method: block
     vision_recompute_num_layers: 30
     train_iters: "${sft.max_num_steps}"
-    mtp_hsm: true
     moe_router_fusion: true
     moe_grouped_gemm: true
     attention_backend: flash
@@ -214,6 +213,7 @@ policy:
     - ep
     te_precision_config_file: examples/configs/sft_v2_tests/nm4_mxfp8_tp4_precision.yaml
     model_overrides:
+      mtp_hsm: true
       linear_cp_mode: chunkwise
       linear_cp_layout: contiguous
       attention_cp_layout: zigzag

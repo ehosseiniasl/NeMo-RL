@@ -58,7 +58,7 @@ from nemo_rl.models.megatron.alignment import (
     get_parallel_token_alignment,
 )
 from nemo_rl.models.megatron.mimo import (
-    hybridep_group_is_one_mimo_replica,
+    hybridep_group_fits_mimo_replica,
     resolve_mimo_sft_config,
 )
 from nemo_rl.models.policy import PolicyConfig
@@ -1059,13 +1059,13 @@ def setup_sft_v2(
             # Packed batches can have different physical lengths across EP ranks.
             model_overrides = megatron_cfg.get("model_overrides") or {}
             pad_uneven = model_overrides.get("moe_hybridep_pad_uneven_dispatch_inputs")
-            if not pad_uneven and not hybridep_group_is_one_mimo_replica(megatron_cfg):
+            if not pad_uneven and not hybridep_group_fits_mimo_replica(megatron_cfg):
                 raise ValueError(
                     "Energon packing with HybridEP requires "
                     "policy.megatron_cfg.model_overrides."
                     "moe_hybridep_pad_uneven_dispatch_inputs=true, unless the run is "
                     "MIMO with expert_tensor_parallel_size * expert_model_parallel_size "
-                    "== tensor_model_parallel_size * context_parallel_size."
+                    "evenly dividing tensor_model_parallel_size * context_parallel_size."
                 )
 
         pack_options = energon_packing.options

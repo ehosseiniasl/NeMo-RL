@@ -522,3 +522,63 @@ def test_mimo_async_finish_is_rejected_for_each_teacher():
 
 def test_mimo_block_without_async_finish_passes():
     check_outdated_config({"policy": {"megatron_cfg": {"mimo": {"parallelism": {}}}}})
+
+
+# ============================================================================
+# reject_outdated_megatron_mtp_hsm
+# ============================================================================
+
+
+@pytest.fixture(params=["policy", "value", "teacher", "teachers.1", "env.reward_model"])
+def mtp_hsm_backend(request):
+    """Provide every supported backend location, including a later teacher."""
+    backend = {"megatron_cfg": {}}
+    path = request.param
+    if path == "teachers.1":
+        config = {"teachers": [{"megatron_cfg": {}}, backend]}
+    elif path == "env.reward_model":
+        config = {"env": {"reward_model": backend}}
+    else:
+        config = {path: backend}
+    return config, backend["megatron_cfg"], path
+
+
+@pytest.mark.parametrize("value", [True, False, None])
+def test_direct_megatron_mtp_hsm_is_rejected(mtp_hsm_backend, value):
+    config, megatron_cfg, path = mtp_hsm_backend
+    megatron_cfg["mtp_hsm"] = value
+
+    with pytest.raises(ValueError) as exc:
+        check_outdated_config(config)
+
+    assert str(exc.value) == (
+        f"{path}.megatron_cfg.mtp_hsm is not forwarded to Megatron. "
+        f"Move it to {path}.megatron_cfg.model_overrides.mtp_hsm "
+        "and remove the original key."
+    )
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_model_override_mtp_hsm_passes(mtp_hsm_backend, value):
+    config, megatron_cfg, _ = mtp_hsm_backend
+    megatron_cfg["model_overrides"] = {"mtp_hsm": value}
+    check_outdated_config(config)
+
+
+def test_megatron_config_without_mtp_hsm_passes(mtp_hsm_backend):
+    config, _, _ = mtp_hsm_backend
+    check_outdated_config(config)
+
+
+def test_mtp_hsm_in_both_locations_is_rejected():
+    with pytest.raises(ValueError, match="remove the original key"):
+        check_outdated_config(
+            {
+                "policy": {
+                    "megatron_cfg": {
+                        "mtp_hsm": False,
+                        "model_overrides": {"mtp_hsm": True},
+                    }
+                }
+            }
+        )

@@ -204,13 +204,13 @@ policy:
     vision_recompute_method: block
     vision_recompute_num_layers: 30
     train_iters: "${sft.max_num_steps}"
-    mtp_hsm: false
     moe_router_fusion: true
     moe_grouped_gemm: true
     attention_backend: flash
     high_priority_stream_groups:
     - ep
     model_overrides:
+      mtp_hsm: false
       linear_cp_mode: chunkwise
       linear_cp_layout: contiguous
       attention_cp_layout: zigzag

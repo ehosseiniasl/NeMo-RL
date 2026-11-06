@@ -3,7 +3,7 @@
 | Config | Node blocks | Encoder + language GPUs | CP / DP / EP | GBS / MBS / GA | Tokens | Steps |
 |---|---|---:|---|---|---:|---:|
 | [Smoke](vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml) | `1,4` | 4 + 16 | 4 / 4 / 16 | 16 / 1 / 4 | 2,048 | 20 |
-| [19 nodes](vlm_sft-mimo-nm4-19n4g-512k.yaml) | `3,8,8` | 12 + 64 | 64 / 1 / 32 | 4 / 1 / 4 | 524,288 | 500 |
+| [19 nodes](vlm_sft-mimo-nm4-19n4g-512k.yaml) | `3,16` | 12 + 64 | 64 / 1 / 32 | 4 / 1 / 4 | 524,288 | 500 |
 | [36 nodes](vlm_sft-mimo-nm4-36n4g-512k.yaml) | `4,8,8,8,8` | 16 + 128 | 64 / 2 / 32 | 8 / 1 / 4 | 524,288 | 500 |
 | [512 language GPUs](vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml) | `16` + `8` x 16 | 64 + 512 | 64 / 8 / 32 | 32 / 1 / 4 | 524,288 | 12000 |
 
@@ -11,17 +11,22 @@
 
 The 19-node recipe starts from the SSA stage-2 top-k 2048 HF export: both
 pretrained-checkpoint fields are `null`, and the tokenizer follows
-`policy.model_name`. It sets MTP3, EP32, a 32-rank HybridEP NVLink domain, MNNVL,
+`policy.model_name`. It sets MTP3, EP32, 32 HybridEP ranks per NVLink domain, MNNVL,
 and unpadded dispatch. The 36-node and 144-node recipes inherit those settings
 and set their own topologies, batch sizes, and checkpoint intervals. The smoke
 recipe also inherits the HF initialization, but uses EP16 and padded dispatch
 because its EP groups span different CP replicas.
 
+The HybridEP domain size counts participating ranks within an expert group;
+it does not require the Slurm component to have the same number of GPUs.
+The 19-node `3,16` allocation places all 64 language GPUs in one segment,
+which can contain both EP32 groups. Separate 8-node language components are
+an alternative placement, not a requirement for EP32.
+
 ## Launch
 
-The legacy launcher defaults to an embedding-reinitialized Megatron checkpoint.
-For the direct-HF recipes below, set `MIMO_PRETRAINED_CHECKPOINT=null` so it does
-not inject a nested override into the YAML's null checkpoint block.
+The launcher uses the YAML's HF initialization by default. An unset, empty, or
+`null` `MIMO_PRETRAINED_CHECKPOINT` leaves the YAML's checkpoint settings unchanged.
 
 Run on a Slurm login node (`launch.sh` calls `sbatch`), from the root of a clone with submodules
 (`git submodule update --init --recursive`):
@@ -30,10 +35,9 @@ Run on a Slurm login node (`launch.sh` calls `sbatch`), from the root of a clone
 export CONTAINER=/lustre/fsw/portfolios/nemotron/projects/nemotron_sw_ci/nemo_rl_ci/sqsh_files/high_stripe/rl-nt4.73975125.sqsh
 export MOUNTS="/lustre/fsw:/lustre/fsw,/scratch/fsw:/scratch/fsw,$PWD:/opt/nemo-rl"
 export GPUS_PER_NODE=4 SBATCH_ACCOUNT=<account> SBATCH_PARTITION=batch SBATCH_TIMELIMIT=02:00:00
-export MIMO_PRETRAINED_CHECKPOINT=null
 CONFIGS=examples/configs/sft_v2_tests/mimo
 bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml" 1,4
-bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k.yaml" 3,8,8
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k.yaml" 3,16
 bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-36n4g-512k.yaml" 4,8,8,8,8
 bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml" 16,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8
 ```
@@ -55,11 +59,12 @@ tensor files. The original files must remain available. These views contain mode
 initialization, not optimizer/RNG state for resuming a training run. Access requires the existing
 Nemotron project permissions; `PROVENANCE.json` in each view records its sources and metadata hashes.
 
-`launch.sh` uses the **embedding-reinitialized version** when
-`MIMO_PRETRAINED_CHECKPOINT` is unset or empty. That default applies to recipes
-with a non-null `checkpointing.pretrained_checkpoint` block. The 19-node,
-36-node, and 144-node YAMLs instead start directly from the HF export, so use
-`MIMO_PRETRAINED_CHECKPOINT=null` with this launcher. An existing saved run under
+The 19-node, 36-node, and 144-node YAMLs start directly from the HF export.
+To explicitly initialize from a native Bridge checkpoint, set
+`MIMO_PRETRAINED_CHECKPOINT` to its directory. `launch.sh` then supplies the full
+`checkpointing.pretrained_checkpoint` mapping, including `format: megatron_bridge`,
+so the override also works when the YAML's checkpoint block is `null`.
+An existing saved run under
 `checkpointing.checkpoint_dir` takes precedence for automatic resume; use a fresh
 output directory when comparing starting weights.
 
@@ -82,14 +87,12 @@ needs `simplified_sparse_attention>=0.1.0.dev6`. Model/data paths require AGA pr
 access; adjust them and install runtime dependencies in the container before use.
 The recipe does not embed the original experiment's private Python overlay path.
 
-`launch.sh` normally adds a native-checkpoint path override. Disable that default
-with `MIMO_PRETRAINED_CHECKPOINT=null` when using the direct-HF recipe; the YAML
-already sets both pretrained-checkpoint fields to null:
+The YAML already sets both pretrained-checkpoint fields to null. The launcher
+preserves those settings by default:
 
 ```bash
 CONFIGS=examples/configs/sft_v2_tests/mimo
-MIMO_PRETRAINED_CHECKPOINT=null \
-  bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-18n4g-512k-hf.yaml" 2,16 \
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-18n4g-512k-hf.yaml" 2,16 \
   checkpointing.checkpoint_dir=/data/nemorl-runs/hf-validation \
   sft.max_num_steps=10
 ```
