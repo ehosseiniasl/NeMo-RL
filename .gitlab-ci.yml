@@ -30,13 +30,16 @@ variables:
       - "True"
   RL_MR_TEST_CLUSTER_REGEX:
     description: "Select the cluster for NeMo-RL merge-request unit tests"
-    value: "/oci_aga_slurm_1/"
+    value: "/aws_cmh_slurm_1/"
   RL_MR_TEST_CLUSTER:
     description: "Cluster selected for NeMo-RL merge-request unit tests"
-    value: "oci_aga_slurm_1"
+    value: "aws_cmh_slurm_1"
   RL_MR_TEST_PARTITION:
     description: "Slurm partition for NeMo-RL merge-request unit tests"
     value: "batch"
+  RL_HF_HUB_OFFLINE:
+    description: "HF_HUB_OFFLINE for RL tests; set to 0 to allow Hugging Face downloads"
+    value: "1"
   TEST_IMAGE:
     description: "Optional prebuilt image for NeMo-RL merge-request tests"
     value: ""
@@ -190,7 +193,7 @@ rl_branch_test_options:
       keys = (
           "TEST_IMAGE", "TEST_SQSH_FILE", "POSTTRAINING_REF", "POSTTRAINING_SCRIPT_SUITE",
           "TEST_REGEX_ON_THIS_COMMIT", "RL_MR_TEST_CLUSTER_REGEX",
-          "RL_MR_TEST_CLUSTER", "RL_MR_TEST_PARTITION",
+          "RL_MR_TEST_CLUSTER", "RL_MR_TEST_PARTITION", "RL_HF_HUB_OFFLINE",
       )
       lines = []
       for key in keys:
@@ -229,6 +232,7 @@ rl_tests_manual:
     RL_MR_TEST_CLUSTER_REGEX: "$RL_BRANCH_RL_MR_TEST_CLUSTER_REGEX"
     RL_MR_TEST_CLUSTER: "$RL_BRANCH_RL_MR_TEST_CLUSTER"
     RL_MR_TEST_PARTITION: "$RL_BRANCH_RL_MR_TEST_PARTITION"
+    RL_HF_HUB_OFFLINE: "$RL_BRANCH_RL_HF_HUB_OFFLINE"
   rules:
     - if: >-
         $CI_COMMIT_BRANCH && $TEST_RL_MR == "True" && $TEST_NT4 == "True" &&

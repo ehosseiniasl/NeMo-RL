@@ -18,7 +18,7 @@ checkpointing:
   save_optimizer: true
   pretrained_checkpoint:
     # path: /data/models/nm4_nano_bridge
-    path: /lustre/fsw/portfolios/nemotron/projects/nemotron_n4_post/checkpoints/nemotron4_nano_21t_phase2_iter_0568125_mbridge_reinit_sanitized_v8
+    path: ${oc.env:NT4_NANO_MBRIDGE_CHECKPOINT,/lustre/fsw/portfolios/nemotron/projects/nemotron_n4_post/checkpoints/nemotron4_nano_21t_phase2_iter_0568125_mbridge_reinit_sanitized_v8}
     format: megatron_bridge
 policy:
   model_name: /data/nemotron4/Mistral-Medium-3.5-128B
