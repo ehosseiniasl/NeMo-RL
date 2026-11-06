@@ -20,12 +20,10 @@ shift 2
 # 128-stripe copy of CI build 73975125; the 8-stripe copy starts too slowly on many nodes.
 export CONTAINER=${CONTAINER:-/lustre/fsw/portfolios/nemotron/projects/nemotron_sw_ci/nemo_rl_ci/sqsh_files/high_stripe/rl-nt4.73975125.sqsh}
 : "${MOUNTS:?}" "${GPUS_PER_NODE:?}"
-# Pin the starting weights; use the pretraining sibling for the original embedding/output rows.
-# Explicit Hydra overrides below take precedence over this launcher default.
-MIMO_PRETRAINED_CHECKPOINT=${MIMO_PRETRAINED_CHECKPOINT:-/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/ykarnati/nm4_sft/embedding_reinitialized/iter_0568125}
-# Set MIMO_PRETRAINED_CHECKPOINT=null to use the YAML's direct-HF settings.
+# Use the YAML's HF initialization unless a native checkpoint is requested.
+MIMO_PRETRAINED_CHECKPOINT=${MIMO_PRETRAINED_CHECKPOINT:-null}
 if [[ "$MIMO_PRETRAINED_CHECKPOINT" != null ]]; then
-  set -- "checkpointing.pretrained_checkpoint.path=$MIMO_PRETRAINED_CHECKPOINT" "$@"
+  set -- "++checkpointing.pretrained_checkpoint={format:megatron_bridge,path:'$MIMO_PRETRAINED_CHECKPOINT'}" "$@"
 fi
 printf -v COMMAND '%q ' uv run --no-sync examples/run_sft_v2.py --config "$config" \
   "$@"

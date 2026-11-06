@@ -340,6 +340,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_rollout_recovery_granularity(config)
 
     reject_outdated_mimo_async_finish(config)
+    reject_outdated_megatron_mtp_hsm(config)
 
 
 def reject_outdated_mimo_async_finish(config: dict[str, Any]) -> None:
@@ -355,4 +356,20 @@ def reject_outdated_mimo_async_finish(config: dict[str, Any]) -> None:
                 f"{path}.megatron_cfg.mimo.async_finish has been removed. Each worker "
                 f"now runs a whole MIMO SFT step in one call, which always finishes "
                 f"behind its own training, so delete the key."
+            )
+
+
+def reject_outdated_megatron_mtp_hsm(config: dict[str, Any]) -> None:
+    """Fail when MTP hidden-state mixing is outside the model_overrides block.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    for path, backend_config in _train_backend_configs(config):
+        megatron_cfg = backend_config.get("megatron_cfg")
+        if isinstance(megatron_cfg, dict) and "mtp_hsm" in megatron_cfg:
+            raise ValueError(
+                f"{path}.megatron_cfg.mtp_hsm is not forwarded to Megatron. "
+                f"Move it to {path}.megatron_cfg.model_overrides.mtp_hsm "
+                "and remove the original key."
             )

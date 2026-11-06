@@ -23,7 +23,7 @@ from megatron.core.parallel_state import (
 
 from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
 from nemo_rl.models.megatron.common import _round_up_to_multiple
-from nemo_rl.models.megatron.mimo import hybridep_group_is_one_mimo_replica
+from nemo_rl.models.megatron.mimo import hybridep_group_fits_mimo_replica
 
 
 def uses_hybridep_flex_dispatcher(megatron_cfg: Mapping[str, object]) -> bool:
@@ -48,7 +48,7 @@ def configure_hybridep_packed_input_padding(
     if megatron_cfg.get("mimo") is not None and sequence_packing_enabled:
         # MIMO has no router padding mask, so NeMo-RL prepadding never runs.
         # MCore must align token counts across HybridEP ranks instead, unless
-        # each HybridEP group is one language replica (counts already equal).
+        # each HybridEP group stays within one language replica (counts equal).
         if prepad_packed_inputs:
             raise ValueError(
                 "moe_hybridep_prepad_packed_inputs is not supported with MIMO; "
@@ -56,13 +56,13 @@ def configure_hybridep_packed_input_padding(
             )
         model_overrides = megatron_cfg.get("model_overrides") or {}
         pad_uneven = model_overrides.get("moe_hybridep_pad_uneven_dispatch_inputs")
-        if not pad_uneven and not hybridep_group_is_one_mimo_replica(megatron_cfg):
+        if not pad_uneven and not hybridep_group_fits_mimo_replica(megatron_cfg):
             raise ValueError(
                 "MIMO packing with HybridEP requires "
                 "policy.megatron_cfg.model_overrides."
                 "moe_hybridep_pad_uneven_dispatch_inputs=true, unless "
-                "expert_tensor_parallel_size * expert_model_parallel_size == "
-                "tensor_model_parallel_size * context_parallel_size."
+                "expert_tensor_parallel_size * expert_model_parallel_size evenly "
+                "dividing tensor_model_parallel_size * context_parallel_size."
             )
     if prepad_packed_inputs:
         if megatron_cfg["moe_token_dispatcher_type"] != "flex":

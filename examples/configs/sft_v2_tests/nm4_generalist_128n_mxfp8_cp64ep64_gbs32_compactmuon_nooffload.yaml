@@ -210,6 +210,7 @@ policy:
     high_priority_stream_groups:
     - ep
     model_overrides:
+      mtp_hsm: true
       moe_hybridep_pad_uneven_dispatch_inputs: true
       vision_dp_over_cp: true
       moe_router_score_function: sigmoid
@@ -242,7 +243,6 @@ policy:
     mtp_num_layers: 2
     mtp_loss_scaling_factor: 0.3
     mtp_use_repeated_layer: true
-    mtp_hsm: true
     recompute_vision: true
     vision_recompute_granularity: full
     vision_recompute_method: block

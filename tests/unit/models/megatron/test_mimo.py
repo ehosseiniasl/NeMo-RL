@@ -8,10 +8,37 @@ from pydantic import BaseModel, ValidationError
 
 from nemo_rl.models.megatron.mimo import (
     MIMOSFTConfig,
+    hybridep_group_fits_mimo_replica,
     mimo_worker_sharding,
     resolve_mimo_sft_config,
     validate_mimo_parallelism,
 )
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp", "etp", "ep", "fits"),
+    [
+        (1, 64, 1, 64, True),
+        (1, 64, 1, 32, True),
+        (2, 4, 2, 2, True),
+        (1, 64, 1, 128, False),
+        (1, 64, 1, 24, False),
+        (1, 4, 1, 16, False),
+    ],
+)
+def test_hybridep_groups_stay_inside_mimo_replicas(
+    tp: int, cp: int, etp: int, ep: int, fits: bool
+) -> None:
+    config: dict[str, object] = {
+        "mimo": {},
+        "tensor_model_parallel_size": tp,
+        "context_parallel_size": cp,
+        "expert_tensor_parallel_size": etp,
+        "expert_model_parallel_size": ep,
+    }
+    assert hybridep_group_fits_mimo_replica(config) is fits
+    config["mimo"] = None
+    assert not hybridep_group_fits_mimo_replica(config)
 
 
 @pytest.fixture

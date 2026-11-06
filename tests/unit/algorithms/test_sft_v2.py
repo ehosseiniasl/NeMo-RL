@@ -1473,6 +1473,8 @@ def test_setup_charges_the_placement_wait_to_cluster_init() -> None:
 @pytest.mark.parametrize(
     ("expert_parallel_size", "message"),
     [
+        # EP divides CP: each expert group stays inside one packed replica.
+        (1, "max_input_seq_length to be divisible"),
         # EP == CP: past the padding gate to the next alignment check.
         (2, "max_input_seq_length to be divisible"),
         # EP spans two CP replicas with different packs: padding stays required.
@@ -1520,6 +1522,7 @@ def test_mimo_hybridep_needs_dispatch_padding_only_across_replicas(
     ("recipe", "needs_padding"),
     [
         ("vlm_sft-mimo-nm4-19n4g-512k.yaml", False),
+        ("vlm_sft-mimo-nm4-36n4g-512k.yaml", False),
         ("vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml", False),
         # EP16 spans four CP4 replicas.
         ("vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml", True),

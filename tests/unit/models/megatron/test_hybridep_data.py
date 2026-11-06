@@ -413,7 +413,10 @@ def test_mimo_hybridep_packing_requires_mcore_padding(
 
 
 @pytest.mark.mcore
-def test_mimo_hybridep_packing_needs_no_padding_when_ep_is_one_replica() -> None:
+@pytest.mark.parametrize("expert_parallel_size", [32, 64])
+def test_mimo_hybridep_packing_needs_no_padding_within_one_replica(
+    expert_parallel_size: int,
+) -> None:
     # HybridEP imports optional MCore dependencies.
     from nemo_rl.models.megatron.hybridep import configure_hybridep_packed_input_padding
 
@@ -422,11 +425,11 @@ def test_mimo_hybridep_packing_needs_no_padding_when_ep_is_one_replica() -> None
             "mimo": {},
             "moe_flex_dispatcher_backend": "hybridep",
             "model_overrides": {"moe_hybridep_pad_uneven_dispatch_inputs": False},
-            # 19n recipe: EP64 is the CP64 group of one language replica.
+            # EP32 and EP64 groups both stay within one CP64 replica.
             "tensor_model_parallel_size": 1,
             "context_parallel_size": 64,
             "expert_tensor_parallel_size": 1,
-            "expert_model_parallel_size": 64,
+            "expert_model_parallel_size": expert_parallel_size,
         },
         "sequence_packing": {"enabled": True},
     }
