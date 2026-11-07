@@ -15,8 +15,6 @@ suites:
       NRL_MEGATRON_CHECKPOINT_DIR: NRL_MEGATRON_CHECKPOINT_DIR
       ACCOUNT: SLURM_ACCOUNT
       QOS: SLURM_QOS
-    literal_overrides:
-      logger.wandb.project=liding_debug: WANDB_PROJECT
     tests:
       - name: nt4_fullgeneralist_19n_aga_mimo_mxfp8_512k
         script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_19n_aga_mimo_mxfp8_512k.sh
@@ -68,8 +66,6 @@ suites:
       NRL_MEGATRON_CHECKPOINT_DIR: NRL_MEGATRON_CHECKPOINT_DIR
       ACCOUNT: SLURM_ACCOUNT
       QOS: SLURM_QOS
-    literal_overrides:
-      logger.wandb.project=liding_debug: WANDB_PROJECT
     tests:
       - name: nt4_clevr_5n_mimo_dense_sft
         script: SFT/scripts/nm4_ci/launch_nt4_clevr_5n_mimo_dense_sft.sh
