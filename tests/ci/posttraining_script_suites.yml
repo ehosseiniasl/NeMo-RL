@@ -16,6 +16,20 @@ suites:
       ACCOUNT: SLURM_ACCOUNT
       QOS: SLURM_QOS
     tests:
+      - name: nt4_overfit_mmlongbench_19n
+        script: SFT/scripts/nm4_ci/launch_nm4_overfit_mmlongbench_19n.sh
+        golden:
+          file: SFT/scripts/nm4_ci/launch_nm4_overfit_mmlongbench_19n.golden_step400.json
+          metrics: [loss, mtp/mtp_1_loss, mtp/mtp_2_loss, avg_step_time_after_10]
+          rtol: 0.05
+          atol: 0.0
+      - name: nt4_overfit_jsonl_19n
+        script: SFT/scripts/nm4_ci/launch_nm4_overfit_jsonl_19n.sh
+        golden:
+          file: SFT/scripts/nm4_ci/launch_nm4_overfit_jsonl_19n.golden_step500.json
+          metrics: [loss, mtp/mtp_1_loss, mtp/mtp_2_loss, avg_step_time_after_10]
+          rtol: 0.05
+          atol: 0.0
       - name: nt4_fullgeneralist_19n_aga_mimo_mxfp8_512k
         script: SFT/scripts/nm4_ci/launch_nm4_fullgeneralist_19n_aga_mimo_mxfp8_512k.sh
         golden:

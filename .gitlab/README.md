@@ -235,3 +235,24 @@ checkout, including tracked submodules. Both test families gate the RL MR.
 from the current RL revision. Set either variable explicitly only when testing
 a prebuilt image. Manual/nightly post-training pipelines retain their Gym
 image default.
+
+## NM4 full-scale overfitting convergence tests
+
+`nt4_nightly` registers `nt4_overfit_mmlongbench_19n` and
+`nt4_overfit_jsonl_19n`. Their launchers, recipe overlays, and dataset YAMLs
+live in `post-training/pipeline` under
+`SFT/scripts/nm4_ci/` and `SFT/nemotron-4-nano/vlm/configs/validation/`.
+The suite defaults to `POSTTRAINING_REF=nm4-ci`. Merge this NeMo-RL registration
+first, then merge the pipeline launchers into `nm4-ci`; the new tests can run
+once both changes are present. The CI runner mounts its exact NeMo-RL checkout
+into the container;
+the pipeline submodule pin does not select the training code for these jobs.
+
+Both workloads reserve 19 AGA nodes (3+16, 76 GPUs), with a two-hour maximum.
+The shared validation launcher stops MMLongBench at step 400 and JSONL at step
+500. It checks completed steps and finite final loss. The nemo-ci golden checker
+compares `loss`, `mtp/mtp_1_loss`, and `mtp/mtp_2_loss` at that exact step with
+`rtol: 0.05` and `atol: 0.0`. Missing or nonfinite values fail the comparison.
+The golden values came from earlier 3+8+8-component runs; verify their fit for
+the new 3+16-component runs before treating them as stable baselines. The
+comparison is two-sided, so a loss more than 5% below its golden also fails.
