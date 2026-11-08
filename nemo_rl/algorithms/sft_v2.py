@@ -760,6 +760,8 @@ class SFTSingleControllerActor:
             metrics[f"moe/{key}"] = value
         for key, value in train_results.get("mtp_metrics", {}).items():
             metrics[f"mtp/{key}"] = value
+        for key, value in train_results.get("dsa_metrics", {}).items():
+            metrics[f"dsa/{key}"] = value
         for key in ("total_flops", "num_ranks", "theoretical_tflops"):
             if key in train_results:
                 metrics[key] = train_results[key]

@@ -365,6 +365,73 @@ def get_moe_metrics(
     return metrics
 
 
+def get_dsa_indexer_metrics(
+    model_config: Any,
+    *,
+    loss_scale: float = 1.0,
+    pg_collection: Any = None,
+) -> dict[str, float]:
+    """Reduce and reset DSA indexer losses using Megatron's logging semantics.
+
+    All language PP/CP/DP ranks must call this, including stages without local
+    indexers. ``loss_scale`` averages the accumulated microbatch contributions.
+    MIMO callers must supply their language process groups rather than MPU's
+    global groups. Non-DSA models do not load the optional DSA implementation.
+    """
+    if getattr(model_config, "experimental_attention_variant", None) != "dsa":
+        return {}
+    loss_coeff = model_config.dsa_indexer_loss_coeff
+    cute_backend = model_config.dsa_min_memory_backend == "cute"
+    if loss_coeff is None or (loss_coeff <= 0 and not cute_backend):
+        return {}
+
+    # DSA loads optional sparse-attention kernels; import only for DSA models.
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossLoggingHelper,
+    )
+
+    kwargs: dict[str, Any] = {}
+    if cute_backend:
+        # CuTe stores globally normalized CP contributions, which must be summed.
+        from megatron.core.process_groups_config import ProcessGroupCollection
+
+        if pg_collection is None:
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["pp", "cp", "dp_gtp_remat"]
+            )
+        if pg_collection.cp is None:
+            raise ValueError("CuTe indexer logging requires a language CP group.")
+        num_indexer_layers = model_config.num_layers
+        pattern = model_config.hybrid_layer_pattern
+        if pattern:
+            from megatron.core.models.hybrid.hybrid_layer_allocation import (
+                Symbols,
+                get_hybrid_layer_counts,
+            )
+
+            num_indexer_layers = get_hybrid_layer_counts(pattern)[Symbols.ATTENTION]
+        kwargs.update(
+            num_layers=model_config.num_layers,
+            num_indexer_layers=num_indexer_layers,
+            loss_coeff=loss_coeff,
+            cp_group=(pg_collection.cp if pg_collection.cp.size() > 1 else None),
+        )
+
+    losses: dict[str, Any] = {}
+    DSAIndexerLossLoggingHelper.track_indexer_metrics(
+        loss_scale=loss_scale,
+        iteration=0,
+        writer=None,
+        total_loss_dict=losses,
+        pg_collection=pg_collection,
+        **kwargs,
+    )
+    # The helper resets its tracker. Return detached scalars for the driver logger.
+    return {
+        name.replace(" ", "_"): float(value.item()) for name, value in losses.items()
+    }
+
+
 def get_mtp_metrics(loss_scale: float = 1.0) -> dict[str, Any]:
     """Returns Multi-Token Prediction (MTP) loss and acceptance rate metrics.
 
