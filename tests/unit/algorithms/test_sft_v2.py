@@ -44,6 +44,27 @@ from nemo_rl.utils.checkpoint import CheckpointingConfig
 _ACTOR_CLS = SFTSingleControllerActor.__ray_metadata__.modified_class
 
 
+def test_policy_metrics_flattens_dsa_and_microbatch_metrics() -> None:
+    metrics = _ACTOR_CLS._policy_metrics(
+        {
+            "loss": 1.0,
+            "grad_norm": 2.0,
+            "all_mb_metrics": {"lr": [0.1, 0.3], "num_tokens": [3, 4]},
+            "dsa_metrics": {"indexer_loss": 0.2, "indexer_raw_loss": 2.0},
+        }
+    )
+    assert metrics == pytest.approx(
+        {
+            "loss": 1.0,
+            "grad_norm": 2.0,
+            "lr": 0.2,
+            "num_tokens": 7,
+            "dsa/indexer_loss": 0.2,
+            "dsa/indexer_raw_loss": 2.0,
+        }
+    )
+
+
 def _envelope(rank: int, *, source_count: int = 1) -> StepEnvelope:
     return StepEnvelope(
         meta=KVBatchMeta(

@@ -1995,6 +1995,7 @@ class MegatronPolicyWorkerImpl(
                 metrics["moe_metrics"] = moe_metrics
         # Collect MTP metrics (kept out of train()'s body so cloudpickle does not
         # pull an unpicklable torch ConfigModuleInstance into the worker actor).
+        self._collect_dsa_indexer_metrics(metrics, total_num_microbatches)
         self._collect_mtp_metrics(metrics, total_num_microbatches, mtp_grad_norm)
         if draft_grad_norm is not None:
             metrics["draft_grad_norm"] = torch.tensor([draft_grad_norm])
@@ -2882,6 +2883,9 @@ class MegatronPolicyWorkerImpl(
                 state=state,
             )
             if is_language_role:
+                self._collect_dsa_indexer_metrics(
+                    metrics, state["total_num_microbatches"]
+                )
                 self._collect_mtp_metrics(
                     metrics,
                     state["total_num_microbatches"],
@@ -3196,6 +3200,7 @@ class MegatronPolicyWorkerImpl(
             if moe_metrics:
                 metrics["moe_metrics"] = moe_metrics
 
+        self._collect_dsa_indexer_metrics(metrics, state["total_num_microbatches"])
         self._collect_mtp_metrics(
             metrics,
             state["total_num_microbatches"],
@@ -4289,6 +4294,26 @@ class MegatronPolicyWorkerImpl(
                 "aborted; a training rank most likely stopped participating"
             )
         return result
+
+    def _collect_dsa_indexer_metrics(
+        self, metrics: dict[str, Any], total_num_microbatches: int
+    ) -> None:
+        """Collect indexer losses on language ranks after a completed train step."""
+        # Keep optional Megatron kernels out of Ray actor cloudpickle globals.
+        from nemo_rl.models.megatron.common import get_dsa_indexer_metrics
+
+        pg_collection = (
+            self.mimo_runtime.local_pg_collection
+            if self.mimo_runtime is not None
+            else None
+        )
+        indexer_metrics = get_dsa_indexer_metrics(
+            self._get_model_config(),
+            loss_scale=1.0 / max(1, total_num_microbatches),
+            pg_collection=pg_collection,
+        )
+        if indexer_metrics:
+            metrics["dsa_metrics"] = indexer_metrics
 
     def _collect_mtp_metrics(
         self,
