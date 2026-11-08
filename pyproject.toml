@@ -187,7 +187,7 @@ vllm = [
   # Custom build from gitlab-internal-pypi (see [tool.uv.sources]). vllm only
   # appears in this extra, so no cross-extra version conflict to reconcile --
   # pinned directly here rather than via override-dependencies.
-  "vllm==0.30.0+h.gb.g116da885561b.cu132",
+  "vllm==0.29.0+h.gb.g20a2d024a426.cu132",
   "num2words>=0.5.14",
   # Custom builds from gitlab-internal-pypi, paired with the vllm build
   # above. No [tool.uv.sources] entry for these -- Megatron-Bridge's own
@@ -677,9 +677,9 @@ override-dependencies = [
   # flashinfer-python==0.6.18.post1 pin (in its own pyproject.toml, not ours)
   # with the version we actually want for vllm/mcore. It also sweeps sglang
   # onto this build, since override-dependencies can't be scoped per-extra.
-  "flashinfer-python==0.7.0+h.gb.g37b688d2e589.cu132",
-  "flashinfer-cubin==0.7.0+h.gb.g37b688d2e589.cu132",
-  "flashinfer-jit-cache==0.7.0+h.gb.g37b688d2e589.cu132",
+  "flashinfer-python==0.7.0+h.gb.gd4651b713ec8.cu132",
+  "flashinfer-cubin==0.7.0+h.gb.gd4651b713ec8.cu132",
+  "flashinfer-jit-cache==0.7.0+h.gb.gd4651b713ec8.cu132",
   # The flashinfer-python build above requires nvidia-cutlass-dsl>=4.6.2a0,
   # conflicting with sglang's nvidia-cutlass-dsl[cu13]==4.6.0 pin. Override
   # only sglang's requirement so vllm's 4.7.1 and mcore's 4.6.2 pins remain
