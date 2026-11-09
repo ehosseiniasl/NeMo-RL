@@ -104,11 +104,11 @@ def prefetch_nemo_gym_venvs(config_paths: list[str]) -> None:
                         # Gym server setup scripts shell out to `uv pip install --no-cache`
                         # (e.g. swe_agents' r2e_gym.sh), and uv rejects --no-cache combined
                         # with symlink installs: "Symlink-based installation is not supported
-                        # with `--no-cache`". docker/Dockerfile exports UV_LINK_MODE=symlink
-                        # for this prefetch (as does the nemotron-3-super guide), and
+                        # with `--no-cache`". docker/Dockerfile can export UV_LINK_MODE=symlink
+                        # when retaining the cache (as does the nemotron-3-super guide), and
                         # os.environ above propagates it into every server's setup
                         # subprocess. Pin hardlink for the Gym actor only, so
-                        # the outer prefetch keeps symlink semantics. hardlink survives uv
+                        # the outer prefetch keeps its selected link mode. hardlink survives uv
                         # cache pruning where symlink does not. Note it is as space-efficient
                         # as copy, but not as symlink: across Docker layers, linking out of
                         # the lower-layer uv cache makes overlayfs copy the bytes up.
