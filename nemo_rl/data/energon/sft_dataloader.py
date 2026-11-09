@@ -118,6 +118,20 @@ def _identity_fingerprint(identity: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
+def _identity_loader_config(loader_config: EnergonLoaderConfig) -> dict[str, Any]:
+    """Dump the loader config as the task-encoder class records it for resume.
+
+    The class is resolved through the registry, so python_file subclasses inherit
+    their parent's loader_identity_config.
+    """
+    encoder_cls = TASK_ENCODER_REGISTRY.resolve_configured(
+        name=loader_config.task_encoder.name,
+        python_file=loader_config.task_encoder.python_file,
+        object_name=loader_config.task_encoder.object,
+    )
+    return encoder_cls.loader_identity_config(loader_config.model_dump(mode="json"))
+
+
 def _brief(value: Any) -> str:
     text = repr(value)
     return text if len(text) <= 80 else f"{text[:77]}..."
@@ -319,7 +333,7 @@ def _loader_identity(
     """Describe what a restored loader must still agree with."""
     identity = {
         "source": source.model_dump(mode="json"),
-        "loader": loader_config.model_dump(mode="json"),
+        "loader": _identity_loader_config(loader_config),
         "adapter": adapter_fingerprint,
         "split_role": split_role,
         # Energon rescales a restored worker offset only when it can find a
@@ -416,6 +430,16 @@ def _task_encoder(
         encoder_options = EnergonTaskEncoderOptions.model_validate(
             encoder_options
         ).model_dump()
+    if loader_config.task_encoder.name == "nemotron_multimodal":
+        n4_only = [
+            name
+            for name in ("visual_geometry", "dynamic_image_budget")
+            if encoder_options.pop(name) is not None
+        ]
+        if n4_only:
+            raise ValueError(
+                f"{', '.join(n4_only)} require the nemotron4_multimodal task encoder."
+            )
     if loader_config.task_encoder.name == "nemotron4_multimodal":
         encoder_options["mimo_role"] = mimo_role
         encoder_options["pixel_transport_dtype"] = pixel_transport_dtype

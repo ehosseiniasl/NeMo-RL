@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -445,6 +446,8 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         add_bos: bool = False,
         add_eos: bool = False,
         add_generation_prompt: bool = False,
+        visual_geometry: str | None = None,
+        dynamic_image_budget: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             processor=processor,
@@ -469,6 +472,8 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             add_bos=add_bos,
             add_eos=add_eos,
             add_generation_prompt=add_generation_prompt,
+            visual_geometry=visual_geometry,
+            dynamic_image_budget=dynamic_image_budget,
         )
         self._logged_multimodal_diagnostic = False
         feature_extractor = getattr(processor, "feature_extractor", None)
@@ -925,6 +930,24 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
     # Keep WebDataset payloads lazy until postencode selects the sample.
     decoder = None
 
+    @classmethod
+    def loader_identity_config(cls, loader: dict[str, Any]) -> dict[str, Any]:
+        """Record the effective visual_geometry of processor_chat_template.
+
+        A missing or null visual_geometry is recorded as "dynamic". An explicit "hf"
+        is left out, so loader identities saved before the option existed still
+        match and resume with HF geometry. Other prompt formats are unchanged.
+        """
+        options = (loader.get("task_encoder") or {}).get("options")
+        if (
+            isinstance(options, dict)
+            and options.get("prompt_format") == "processor_chat_template"
+        ):
+            geometry = options.pop("visual_geometry", None) or "dynamic"
+            if geometry != "hf":
+                options["visual_geometry"] = geometry
+        return loader
+
     def __init__(
         self,
         *,
@@ -960,7 +983,19 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
         audio_clip_duration_seconds: float = 30.0,
         min_audio_duration_seconds: float = 0.1,
         max_audio_duration_seconds: float = 1800.0,
+        visual_geometry: str | None = None,
+        dynamic_image_budget: Mapping[str, Any] | None = None,
     ) -> None:
+        if (
+            prompt_format == "processor_chat_template"
+            and (visual_geometry or "dynamic") == "dynamic"
+            and importlib.util.find_spec("cv2") is None
+        ):
+            # Fail at startup: at encode time the error would drop every image sample.
+            raise ImportError(
+                "processor_chat_template with dynamic image geometry resizes images "
+                "like the NM4 export processor and needs opencv-python-headless (cv2)."
+            )
         if isinstance(adapter, Nemotron4MultiModalProcessorAdapter):
             omni_adapter = adapter
         elif isinstance(adapter, HFMultimodalSFTProcessorAdapter):
@@ -992,6 +1027,8 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
                 add_bos=adapter.add_bos,
                 add_eos=adapter.add_eos,
                 add_generation_prompt=adapter.add_generation_prompt,
+                visual_geometry=visual_geometry,
+                dynamic_image_budget=dynamic_image_budget,
             )
         else:
             raise TypeError(

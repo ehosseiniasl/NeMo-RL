@@ -86,6 +86,26 @@ handling additionally require NeMo-RL !425 and !426, and the worker environment
 needs `simplified_sparse_attention>=0.1.0.dev6`. Model/data paths require AGA project
 access; adjust them and install runtime dependencies in the container before use.
 The recipe does not embed the original experiment's private Python overlay path.
+It sets `visual_geometry: dynamic` with the `nemotron4_processor` patch budget, so
+images and video frames keep the dynamic-resolution geometry instead of the HF
+processor's 1036-px `longest_edge` resize. Dynamic geometry is also the default for
+`processor_chat_template`; set `visual_geometry: hf` to resize with the processor.
+On `processor_chat_template`, both geometries produce the pixels of the NM4 export
+processor used at eval: transparency composited onto white, then `cv2.INTER_AREA`.
+The legacy prompt formats keep their PIL resize. This needs `opencv-python-headless`
+(`cv2`) in the worker environment; the container does not ship it, so add it (for
+example on `PYTHONPATH`). The task encoder fails at startup without it.
+
+Resuming a run saved before dynamic became the default: a `processor_chat_template`
+run that used the old HF default now fails its loader-identity check on resume. Set
+`visual_geometry: hf` to resume it unchanged. A fresh fine-tune from an HF-geometry
+checkpoint gets dynamic geometry unless it sets `hf`.
+
+`dynamic_image_budget` applies only to this SFT loader. RL rollouts and vLLM serving
+take image geometry from the processor (`size.longest_edge` of the exported processor),
+so a model trained with the 12,100-patch budget sees about half the image tokens per
+axis through a processor with `longest_edge` 1036. Export a processor whose geometry
+matches the SFT budget for those paths.
 
 The YAML already sets both pretrained-checkpoint fields to null. The launcher
 preserves those settings by default:

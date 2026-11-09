@@ -30,6 +30,7 @@ a = _NemotronVisualProcessorAdapter(
     patch_dim=14,
     temporal_patch_size=1,
     prompt_format="processor_chat_template",
+    visual_geometry="hf",
 )
 for w, h in [(1, 1), (50, 35), (1500, 900), (448, 448), (2241, 1401), (29, 29)]:
     image = Image.new("RGBA", (w, h), (150, 30, 20, 80))
@@ -97,6 +98,7 @@ for cls in (_NemotronVisualProcessorAdapter, Nemotron4MultiModalProcessorAdapter
         patch_dim=14,
         temporal_patch_size=1,
         prompt_format="processor_chat_template",
+        visual_geometry="hf",
     )
     image = Image.new("RGBA", (225, 191), (30, 40, 90, 100))
     ref = MediaRef("image", image, freeze_media_metadata({"height": 191, "width": 225}))

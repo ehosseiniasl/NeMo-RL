@@ -161,7 +161,17 @@ def main():
     capacity = int(config.policy.max_total_sequence_length)
     encoders = {}
     for prompt in args.prompt_formats.split(","):
-        loader_config.task_encoder.options["prompt_format"] = prompt
+        # Each format gets its own copy: dropping "hf" below must not reach the
+        # processor_chat_template pass.
+        prompt_config = loader_config.model_copy(deep=True)
+        options = prompt_config.task_encoder.options
+        options["prompt_format"] = prompt
+        if (
+            prompt != "processor_chat_template"
+            and options.get("visual_geometry") == "hf"
+        ):
+            # HF geometry exists only for processor_chat_template.
+            options.pop("visual_geometry")
         adapter = build_processor_adapter(
             processor_adapter=loader_config.processor_adapter,
             processor=processor,
@@ -171,7 +181,7 @@ def main():
             add_generation_prompt=config.data.get("add_generation_prompt", False),
         )
         encoder = _task_encoder(
-            loader_config=loader_config,
+            loader_config=prompt_config,
             adapter=adapter,
             include_source_ids=True,
             max_sequence_length=capacity,
@@ -203,7 +213,7 @@ def main():
                 tokenizer=processor.tokenizer,
                 sequence_length_pad_multiple=encoder.sequence_length_pad_multiple,
                 only_unmask_final=config.sft.only_unmask_final,
-                **loader_config.task_encoder.options,
+                **prompt_config.task_encoder.options,
             )
         encoders[prompt] = encoder
     output = Path(args.output)

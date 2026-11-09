@@ -67,6 +67,7 @@ def test_hf_plan_rejects_empty_grid(
         patch_dim=14,
         temporal_patch_size=1,
         prompt_format="processor_chat_template",
+        visual_geometry="hf",
     )
     ref = MediaRef(
         "image",
@@ -94,6 +95,7 @@ def test_hf_bad_config_fails_at_construction(
             patch_dim=patch,
             temporal_patch_size=temporal,
             prompt_format="processor_chat_template",
+            visual_geometry="hf",
         )
 
 
@@ -109,6 +111,7 @@ def test_hf_plan_matches_processor_tokens(
         patch_dim=14,
         temporal_patch_size=1,
         prompt_format="processor_chat_template",
+        visual_geometry="hf",
     )
     image = Image.new("RGB", (width, height))
     ref = MediaRef("image", image, (("width", width), ("height", height)))
