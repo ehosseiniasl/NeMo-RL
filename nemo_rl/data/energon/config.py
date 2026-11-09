@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -43,6 +44,43 @@ class EnergonPackingConfig(BaseModel, extra="forbid"):
     options: EnergonPackingOptions
 
 
+class EnergonDynamicImageBudget(BaseModel, extra="forbid"):
+    """Dynamic-resolution patch budget, as in the Nemotron Pixtral image processor.
+
+    Attributes:
+        min_num_patches: Fewest ViT patches per image or frame (nemotron4_processor: 1).
+        max_num_patches: Most ViT patches per image (nemotron4_processor: 12100).
+        downsample_factor: Pixel-shuffle factor; must be 2.
+        video_target_num_patches: Patches per video frame (nemotron4_processor: 1024).
+            Must be a perfect square unless video_maintain_aspect_ratio is true.
+        video_maintain_aspect_ratio: Keep each frame's aspect ratio instead of a
+            square grid.
+    """
+
+    min_num_patches: Annotated[int, Field(ge=1)]
+    max_num_patches: Annotated[int, Field(ge=1)]
+    # Embedding counts use the fixed 2x2 pixel shuffle.
+    downsample_factor: Literal[2]
+    video_target_num_patches: Annotated[int, Field(ge=1)]
+    video_maintain_aspect_ratio: bool
+
+    @model_validator(mode="after")
+    def _validate_budget(self) -> "EnergonDynamicImageBudget":
+        if self.min_num_patches > self.max_num_patches:
+            raise ValueError(
+                "dynamic_image_budget.min_num_patches must not exceed max_num_patches."
+            )
+        if not self.video_maintain_aspect_ratio and (
+            math.isqrt(self.video_target_num_patches) ** 2
+            != self.video_target_num_patches
+        ):
+            raise ValueError(
+                "dynamic_image_budget.video_target_num_patches must be a perfect "
+                "square when video_maintain_aspect_ratio is false."
+            )
+        return self
+
+
 class EnergonTaskEncoderOptions(BaseModel, extra="forbid"):
     """Typed settings used by the Nemotron multimodal task encoder."""
 
@@ -51,6 +89,25 @@ class EnergonTaskEncoderOptions(BaseModel, extra="forbid"):
     prompt_format: Literal[
         "nemotron-h-5p5-reasoning", "nemotron6-moe", "processor_chat_template"
     ] = "nemotron-h-5p5-reasoning"
+    # Image and video-frame geometry. None means "dynamic" (patch budget) for every
+    # prompt format; "hf" (processor longest_edge resize) needs processor_chat_template.
+    # dynamic_image_budget overrides the budget; without it, processor_chat_template
+    # uses the processor's budget or, if it has none (the NM4 HF exports), the
+    # nemotron4_processor budget.
+    visual_geometry: Literal["hf", "dynamic"] | None = None
+    dynamic_image_budget: EnergonDynamicImageBudget | None = None
+
+    @model_validator(mode="after")
+    def _validate_geometry(self) -> "EnergonTaskEncoderOptions":
+        if (
+            self.visual_geometry == "hf"
+            and self.prompt_format != "processor_chat_template"
+        ):
+            raise ValueError("visual_geometry 'hf' requires processor_chat_template.")
+        if self.visual_geometry == "hf" and self.dynamic_image_budget is not None:
+            raise ValueError("dynamic_image_budget requires visual_geometry 'dynamic'.")
+        return self
+
     thinking_trace_format: Literal["default", "normalized", "ultra"] = "normalized"
     relax_thinking_trace_check: bool = False
     packing_sequence_length: Annotated[int, Field(ge=1)] | None = None

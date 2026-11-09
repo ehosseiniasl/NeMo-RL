@@ -24,7 +24,7 @@ import random
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
@@ -38,6 +38,7 @@ from megatron.energon.errors import SYSTEM_EXCEPTIONS
 from PIL import Image
 from torchvision.transforms import ToPILImage
 
+from nemo_rl.data.energon.config import EnergonDynamicImageBudget
 from nemo_rl.data.energon.multimodal.nemotron4_diagnostics import record_sample_drop
 from nemo_rl.data.energon.multimodal.task_encoders.generic_sft import (
     _normalize_messages,
@@ -77,6 +78,48 @@ logger = logging.getLogger(__name__)
 _CLIP_PIXEL_MEAN = (0.48145466, 0.4578275, 0.40821073)
 _CLIP_PIXEL_STD = (0.26862954, 0.26130258, 0.27577711)
 _TO_PIL_IMAGE = ToPILImage()
+
+
+def _composite_on_white(image: Image.Image) -> Image.Image:
+    """Flatten transparency onto white, as the NM4 export processor's convert_to_rgb does."""
+    if image.mode == "RGB":
+        return image
+    rgba = image.convert("RGBA")
+    background = Image.new("RGBA", rgba.size, "WHITE")
+    return Image.alpha_composite(background, rgba).convert("RGB")
+
+
+def _resize_like_nm4_export(
+    image: Image.Image, width: int, height: int
+) -> torch.Tensor:
+    """Resize like the NM4 HF export processor that vLLM eval uses.
+
+    image_processing_nemotron4.py composites transparency onto white, rescales to
+    float32 in [0, 1] (ToTensor), then resizes the float image with cv2.INTER_AREA.
+    """
+    import cv2
+
+    array = np.asarray(_composite_on_white(image), dtype=np.float32) / 255.0
+    resized = cv2.resize(array, (width, height), interpolation=cv2.INTER_AREA)
+    return torch.from_numpy(np.ascontiguousarray(resized)).permute(2, 0, 1)
+
+
+# Budget of nemotron4_processor (the processor of the NM4 SFT runs that used the
+# legacy prompt formats). processor_chat_template falls back to it when neither the
+# config nor the processor (the NM4 HF exports carry only longest_edge) has one.
+_DEFAULT_DYNAMIC_IMAGE_BUDGET: Mapping[str, Any] = {
+    "min_num_patches": 1,
+    "max_num_patches": 12100,
+    "downsample_factor": 2,
+    "video_target_num_patches": 1024,
+    "video_maintain_aspect_ratio": False,
+}
+_PROCESSOR_BUDGET_ATTRIBUTES = (
+    "min_num_patches",
+    "max_num_patches",
+    "_downsample_factor",
+    "video_target_num_patches",
+)
 
 # Thinking-tag spacing follows the Nemotron rules in Megatron-LM revision
 # 6822175d92a40e0528be905aee50f5930cfa0c98, multimodal/data_loading/task_encoder.py.
@@ -574,6 +617,8 @@ class _NemotronVisualProcessorAdapter:
         add_bos: bool = False,
         add_eos: bool = False,
         add_generation_prompt: bool = False,
+        visual_geometry: str | None = None,
+        dynamic_image_budget: Mapping[str, Any] | None = None,
     ) -> None:
         if patch_dim <= 0:
             raise ValueError("patch_dim must be greater than zero.")
@@ -633,6 +678,29 @@ class _NemotronVisualProcessorAdapter:
         self.patch_dim = patch_dim
         self.temporal_patch_size = temporal_patch_size
         self.prompt_format = prompt_format
+        # "dynamic" (the default for every prompt format) plans images and video
+        # frames with the patch budget; "hf" resizes them to the processor's
+        # longest_edge, which for the NM4 HF exports is far below eval resolution.
+        if visual_geometry is None:
+            visual_geometry = "dynamic"
+        if visual_geometry not in {"hf", "dynamic"}:
+            raise ValueError(
+                f"Unsupported Nemotron visual geometry {visual_geometry!r}."
+            )
+        if visual_geometry == "hf" and prompt_format != "processor_chat_template":
+            raise ValueError("visual_geometry 'hf' requires processor_chat_template.")
+        self.visual_geometry = visual_geometry
+        # Budget for the dynamic path when the processor does not carry one (the
+        # NM4 HF export's processor only has longest_edge).
+        self._dynamic_image_budget: dict[str, Any] | None = None
+        if dynamic_image_budget is not None:
+            if visual_geometry != "dynamic":
+                raise ValueError(
+                    "dynamic_image_budget requires visual_geometry 'dynamic'."
+                )
+            self._dynamic_image_budget = EnergonDynamicImageBudget.model_validate(
+                dynamic_image_budget
+            ).model_dump()
         self._image_token_id = _processor_image_token_id(processor)
         self._image_break_token_id: int | None = None
         if prompt_format == "processor_chat_template":
@@ -668,6 +736,49 @@ class _NemotronVisualProcessorAdapter:
                 raise ValueError(
                     f"Unsupported processor resize helper: {self._hf_resize_shape}"
                 )
+            if visual_geometry == "dynamic" and self._dynamic_image_budget is None:
+                # Resolve the budget here: the planner reads it per sample, so a bad
+                # one would otherwise fail every sample instead of the constructor.
+                image_processor = getattr(processor, "image_processor", None)
+                if all(
+                    getattr(image_processor, name, None) is None
+                    for name in _PROCESSOR_BUDGET_ATTRIBUTES
+                ):
+                    self._dynamic_image_budget = dict(_DEFAULT_DYNAMIC_IMAGE_BUDGET)
+                    logger.warning(
+                        "Processor %s has no patch budget; using the nemotron4_processor "
+                        "budget %s for dynamic image geometry. Set "
+                        "data.energon.task_encoder.options.dynamic_image_budget for "
+                        "other processors.",
+                        type(processor).__name__,
+                        self._dynamic_image_budget,
+                    )
+                else:
+                    missing = [
+                        name
+                        for name in _PROCESSOR_BUDGET_ATTRIBUTES
+                        if type(getattr(image_processor, name, None)) is not int
+                    ]
+                    if (
+                        missing
+                        or getattr(image_processor, "_downsample_factor", None) != 2
+                        or getattr(image_processor, "patch_size", None) != patch_dim
+                    ):
+                        raise ValueError(
+                            "visual_geometry 'dynamic' with processor_chat_template "
+                            "found an unusable patch budget on the processor "
+                            f"(missing {missing}, _downsample_factor "
+                            f"{getattr(image_processor, '_downsample_factor', None)!r}"
+                            ", patch_size "
+                            f"{getattr(image_processor, 'patch_size', None)!r}); set "
+                            "dynamic_image_budget."
+                        )
+        if prompt_format == "processor_chat_template":
+            logger.info(
+                "NM4 image geometry: %s, budget %s (None: the processor's own budget).",
+                visual_geometry,
+                self._dynamic_image_budget,
+            )
         self.thinking_trace_format = thinking_trace_format
         self.relax_thinking_trace_check = relax_thinking_trace_check
         self.video_min_num_frames = video_min_num_frames
@@ -712,6 +823,12 @@ class _NemotronVisualProcessorAdapter:
         }
         if mimo_role is not None:
             fingerprint_data["mimo_role"] = mimo_role
+        # This fingerprint keys packing groups. Resume safety across the geometry
+        # default comes from the loader identity (sft_dataloader._identity_loader_config).
+        if prompt_format == "processor_chat_template" and visual_geometry != "hf":
+            fingerprint_data["visual_geometry"] = visual_geometry
+        if self._dynamic_image_budget is not None:
+            fingerprint_data["dynamic_image_budget"] = self._dynamic_image_budget
         encoded = json.dumps(fingerprint_data, sort_keys=True, default=str).encode()
         self._fingerprint = hashlib.sha256(encoded).hexdigest()
 
@@ -921,22 +1038,30 @@ class _NemotronVisualProcessorAdapter:
         media_indexes: Sequence[int] | None = None,
     ) -> tuple[NemotronVisualPlan, ...]:
         """Use HF processor geometry or legacy dynamic-resolution budgeting."""
-        if self.prompt_format == "processor_chat_template":
+        if self.visual_geometry == "hf":
             return self._plan_hf_visual_occurrences(
                 occurrences,
                 video_selections=video_selections,
                 media_indexes=media_indexes,
             )
         image_processor = getattr(self.processor, "image_processor", None)
-        min_num_patches = getattr(image_processor, "min_num_patches", None)
-        max_num_patches = getattr(image_processor, "max_num_patches", None)
-        downsample_factor = getattr(image_processor, "_downsample_factor", None)
-        video_target_patches = getattr(
-            image_processor, "video_target_num_patches", None
-        )
-        video_maintain_aspect_ratio = bool(
-            getattr(image_processor, "video_maintain_aspect_ratio", False)
-        )
+        budget = self._dynamic_image_budget
+        if budget is not None:
+            min_num_patches = budget["min_num_patches"]
+            max_num_patches = budget["max_num_patches"]
+            downsample_factor = budget["downsample_factor"]
+            video_target_patches = budget["video_target_num_patches"]
+            video_maintain_aspect_ratio = bool(budget["video_maintain_aspect_ratio"])
+        else:
+            min_num_patches = getattr(image_processor, "min_num_patches", None)
+            max_num_patches = getattr(image_processor, "max_num_patches", None)
+            downsample_factor = getattr(image_processor, "_downsample_factor", None)
+            video_target_patches = getattr(
+                image_processor, "video_target_num_patches", None
+            )
+            video_maintain_aspect_ratio = bool(
+                getattr(image_processor, "video_maintain_aspect_ratio", False)
+            )
         for name, value in (
             ("min_num_patches", min_num_patches),
             ("max_num_patches", max_num_patches),
@@ -948,7 +1073,13 @@ class _NemotronVisualProcessorAdapter:
                     "Nemotron image processor must provide a positive integer "
                     f"{name}; got {value!r}."
                 )
-        processor_patch_size = getattr(image_processor, "patch_size", None)
+        # The NM4 HF image processor stores its resize multiple (28) as patch_size;
+        # with a configured budget, check the processor's ViT patch size instead.
+        processor_patch_size = (
+            getattr(self.processor, "patch_size", None)
+            if budget is not None
+            else getattr(image_processor, "patch_size", None)
+        )
         if processor_patch_size != self.patch_dim:
             raise ValueError(
                 "Nemotron image processor patch size does not match task encoder: "
@@ -1183,6 +1314,16 @@ class _NemotronVisualProcessorAdapter:
                 timestamp = _optional_metadata_float(ref, "timestamp")
                 assert timestamp is not None
                 timestamps = (timestamp,)
+            # The N4 processor chat template delimits image rows like the HF
+            # processor, so dynamic geometry adds the same <image_break> tokens.
+            row_widths = (
+                tuple(
+                    sizes[index][0] // downsample_factor
+                    for index in range(0, len(sizes), self.temporal_patch_size)
+                )
+                if self._image_break_token_id is not None
+                else ()
+            )
             plans.append(
                 NemotronVisualPlan(
                     message_index=message_index,
@@ -1191,6 +1332,7 @@ class _NemotronVisualProcessorAdapter:
                     patch_sizes=sizes,
                     embedding_widths=embedding_widths,
                     frame_timestamps=timestamps,
+                    row_widths=row_widths,
                 )
             )
         return tuple(plans)
@@ -1424,13 +1566,20 @@ class _NemotronVisualProcessorAdapter:
                 value = value[0]
             if isinstance(value, (bytes, bytearray, memoryview)):
                 with Image.open(BytesIO(bytes(value))) as image:
+                    # The processor-template paths flatten transparency onto white
+                    # later, as the HF export processor does; keep the alpha here.
                     images = [
                         image.copy()
                         if self.prompt_format == "processor_chat_template"
                         else image.convert("RGB")
                     ]
             elif isinstance(value, str):
-                images = [resolve_to_image(value)]
+                images = [
+                    resolve_to_image(
+                        value,
+                        convert_rgb=self.prompt_format != "processor_chat_template",
+                    )
+                ]
             elif isinstance(value, Image.Image):
                 images = [value]
             else:
@@ -1517,7 +1666,7 @@ class _NemotronVisualProcessorAdapter:
         ):
             width = patch_width * self.patch_dim
             height = patch_height * self.patch_dim
-            if self.prompt_format == "processor_chat_template":
+            if self.visual_geometry == "hf":
                 # Honor processor-level overrides (Pixtral multiplies the
                 # resize patch size by its spatial merge factor here).
                 processed, _ = self.processor._process_images(
@@ -1532,14 +1681,21 @@ class _NemotronVisualProcessorAdapter:
                 pixels.append(tensor)
                 sizes.append((height, width))
                 continue
-            resized = image.convert("RGB").resize((width, height))
-            array = np.array(resized, copy=True)
-            tensor = (
-                torch.from_numpy(array)
-                .permute(2, 0, 1)
-                .to(dtype=torch.float32)
-                .div_(255)
-            )
+            if self.prompt_format == "processor_chat_template":
+                # Same pixels as the NM4 export processor at eval (vLLM), on the
+                # dynamic grid.
+                tensor = _resize_like_nm4_export(image, width, height)
+            else:
+                # Legacy formats keep the nemotron6-moe transform (alpha dropped, PIL
+                # bicubic) so existing recipes do not change.
+                resized = image.convert("RGB").resize((width, height))
+                array = np.array(resized, copy=True)
+                tensor = (
+                    torch.from_numpy(array)
+                    .permute(2, 0, 1)
+                    .to(dtype=torch.float32)
+                    .div_(255)
+                )
             pixels.append((tensor - mean) / std)
             sizes.append((height, width))
 

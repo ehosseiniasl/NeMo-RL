@@ -1792,13 +1792,17 @@ def extract_multimodal_model_inputs(
     return extracted
 
 
-def resolve_to_image(image_path_or_image: str | Image.Image) -> Image.Image:
+def resolve_to_image(
+    image_path_or_image: str | Image.Image, *, convert_rgb: bool = True
+) -> Image.Image:
     """Resolve the image path to a PIL.Image object.
 
     image_path can be either:
     - path to local file
     - url to image
     - base64 encoded image
+
+    convert_rgb=False keeps the decoded mode (for example the alpha channel).
     """
     if isinstance(image_path_or_image, Image.Image):
         return image_path_or_image
@@ -1807,19 +1811,25 @@ def resolve_to_image(image_path_or_image: str | Image.Image) -> Image.Image:
         # Handle URL
         response = requests.get(image_path_or_image)
         response.raise_for_status()
-        return Image.open(BytesIO(response.content)).convert("RGB")
+        image = Image.open(BytesIO(response.content))
     elif image_path_or_image.startswith("data:"):
         # Handle base64 encoded image
         # Format: data:image/jpeg;base64,/9j/4AAQSkZJRg...
         header, encoded = image_path_or_image.split(",", 1)
         image_data = base64.b64decode(encoded)
-        return Image.open(BytesIO(image_data)).convert("RGB")
+        image = Image.open(BytesIO(image_data))
     elif image_path_or_image.startswith("file://"):
         image_path = unquote(image_path_or_image.removeprefix("file://"))
-        return Image.open(image_path).convert("RGB")
+        image = Image.open(image_path)
     else:
         # Handle local file path
-        return Image.open(image_path_or_image).convert("RGB")
+        image = Image.open(image_path_or_image)
+    if convert_rgb:
+        return image.convert("RGB")
+    # convert() would have loaded the pixels; load them here too, so the result
+    # does not depend on a still-open file.
+    image.load()
+    return image
 
 
 def image_size_from_source(source: str | Image.Image) -> tuple[int, int]:

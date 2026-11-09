@@ -322,6 +322,9 @@ mcore = [
   # av is needed for Nemotron but we should not include in public container
   # because it includes ffmpeg
   "av==18.1.0",
+  # The NM4 processor_chat_template image path resizes with cv2.INTER_AREA, as the
+  # NM4 export processor does at eval. Version pinned in override-dependencies.
+  "opencv-python-headless",
   # Custom nemotron package for sparse attention
   "simplified-sparse-attention==0.1.0.dev8",
 ]

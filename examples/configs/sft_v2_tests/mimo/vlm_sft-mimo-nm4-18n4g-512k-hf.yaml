@@ -65,6 +65,17 @@ data:
     task_encoder:
       options:
         prompt_format: processor_chat_template
+        # Dynamic patch budget (the nemotron4_processor values), not the HF processor
+        # longest_edge resize (1036 px for this export, while evals run at 2048 px; that
+        # resize cost about 38 points on ScreenSpot-Pro in NM4 Nano SFT). This is also
+        # the default; setting it makes code without these options reject the config.
+        visual_geometry: dynamic
+        dynamic_image_budget:
+          min_num_patches: 1
+          max_num_patches: 12100
+          downsample_factor: 2
+          video_target_num_patches: 1024
+          video_maintain_aspect_ratio: false
       packing:
         buffer_size: 500
 sft:

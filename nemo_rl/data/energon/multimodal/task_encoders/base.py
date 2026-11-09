@@ -51,6 +51,15 @@ class BaseSFTTaskEncoder(
             for cooker in cooker_functions
         )
 
+    @classmethod
+    def loader_identity_config(cls, loader: dict[str, Any]) -> dict[str, Any]:
+        """Return the loader config that the resume identity hashes.
+
+        Encoders whose effective behavior differs from the written options (for
+        example a changed default) override this to record the effective values.
+        """
+        return loader
+
     @abstractmethod
     def preencode_sample(self, sample: CanonicalSFTSample) -> EncodedSFTSample:
         """Encode one sample before optional pack selection."""
