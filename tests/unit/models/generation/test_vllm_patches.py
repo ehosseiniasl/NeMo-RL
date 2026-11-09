@@ -42,6 +42,7 @@ import asyncio
 import inspect
 import logging
 import os
+import shutil
 import sys
 import types
 from types import SimpleNamespace
@@ -583,18 +584,33 @@ def test_capture_router_fallback_patch_fails_closed_when_required(
     assert source.read_text().startswith("def bind_routed_experts_capturer")
 
 
+@pytest.mark.parametrize("lookup_inside_branch", [False, True])
 def test_capture_router_fallback_patch_binds_router_for_unsupported_kernel(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, lookup_inside_branch
 ):
-    """Execute the patched binder body against stand-ins for both kernel kinds."""
+    """Execute the patched binder body against stand-ins for both kernel kinds,
+    in both vLLM layouts: the kernel resolved before the monolithic branch, or
+    (0.29.0+gd1e80546846c and later) read off quant_method.moe_kernel inside it."""
 
     old_snippet, _new_snippet = patch_snippets(_CAPTURER_PATCH_FN)
+    kernel_lookup = (
+        '            moe_kernel = getattr(quant_method, "moe_kernel", None)\n'
+        '            impl = getattr(moe_kernel, "impl", None)\n'
+        '            fused_experts = getattr(impl, "fused_experts", None)\n'
+        if lookup_inside_branch
+        else ""
+    )
     source = tmp_path / "routed_experts_capturer.py"
     source.write_text(
         "def bind(module, quant_method, fused_experts, capture_fn, "
         "FusedMoEExpertsMonolithic, BaseRouter):\n"
         "    num_bound = 0\n"
-        "    if True:\n" + old_snippet + "        return num_bound\n"
+        "    if True:\n"
+        # The anchor starts inside the monolithic branch, not at its `if` line.
+        "        if quant_method.is_monolithic:\n"
+        + kernel_lookup
+        + old_snippet
+        + "        return num_bound\n"
     )
     monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
     assert patches._patch_vllm_routed_experts_capture_router_fallback(
@@ -625,6 +641,9 @@ def test_capture_router_fallback_patch_binds_router_for_unsupported_kernel(
     quant_method = SimpleNamespace(is_monolithic=True)
 
     kernel, router = Monolithic(True), Router()
+    quant_method.moe_kernel = SimpleNamespace(
+        impl=SimpleNamespace(fused_experts=kernel)
+    )
     module = SimpleNamespace(router=router)
     assert (
         namespace["bind"](module, quant_method, kernel, capture_fn, Monolithic, Router)
@@ -633,6 +652,9 @@ def test_capture_router_fallback_patch_binds_router_for_unsupported_kernel(
     assert kernel.bound is capture_fn and router.bound is None
 
     kernel, router = Monolithic(False), Router()
+    quant_method.moe_kernel = SimpleNamespace(
+        impl=SimpleNamespace(fused_experts=kernel)
+    )
     module = SimpleNamespace(router=router)
     assert (
         namespace["bind"](module, quant_method, kernel, capture_fn, Monolithic, Router)
@@ -641,9 +663,57 @@ def test_capture_router_fallback_patch_binds_router_for_unsupported_kernel(
     assert kernel.bound is None and router.bound is capture_fn
 
     kernel = Monolithic(False)
+    quant_method.moe_kernel = SimpleNamespace(
+        impl=SimpleNamespace(fused_experts=kernel)
+    )
     module = SimpleNamespace(router=object())
     with pytest.raises(ValueError, match="not supported with monolithic"):
         namespace["bind"](module, quant_method, kernel, capture_fn, Monolithic, Router)
+
+
+@pytest.mark.vllm
+def test_every_vllm_source_patch_applies_to_installed_vllm(
+    monkeypatch, tmp_path, caplog
+):
+    """Detect stale anchors in every source patch without editing site-packages."""
+    installed = patches._get_vllm_file
+    copies: dict[str, str] = {}
+
+    def copy_of_installed(relative_path: str) -> str:
+        if relative_path not in copies:
+            copied = tmp_path / "vllm" / relative_path
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(installed(relative_path), copied)
+            copies[relative_path] = str(copied)
+        return copies[relative_path]
+
+    monkeypatch.setattr(patches, "_get_vllm_file", copy_of_installed)
+    # Model registration is not a source patch and changes the global registry.
+    monkeypatch.setattr(patches, "_register_nemotron4_vlm", lambda _logger: None)
+    # vLLM's logger may not propagate to pytest's root capture handler.
+    patch_logger = logging.getLogger("vllm_patch")
+    patch_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="vllm_patch"):
+            patches._apply_vllm_patches(
+                sys.executable,
+                require_moe_routed_experts_capture=True,
+            )
+    finally:
+        patch_logger.removeHandler(caplog.handler)
+
+    misses = sorted(
+        {
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "vllm_patch" and record.levelno >= logging.WARNING
+        }
+    )
+    assert not misses, "vLLM source patches did not apply:\n" + "\n".join(misses)
+    assert copies, "no vLLM file was patched"
+    for path in copies.values():
+        with open(path) as source:
+            ast.parse(source.read(), filename=path)
 
 
 def _install_fake_vllm_modules(monkeypatch):

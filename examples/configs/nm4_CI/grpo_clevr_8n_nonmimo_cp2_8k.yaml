@@ -17,6 +17,8 @@ grpo:
 checkpointing:
   pretrained_checkpoint: null
 policy:
+  router_replay:
+    enabled: true
   model_name: /data/models/nt4-nano-sft-vllm
   tokenizer:
     name: /data/models/nt4-nano-processor
@@ -92,6 +94,7 @@ policy:
       grad_reduce_in_fp32: true
       overlap_param_gather: false
     env_vars:
+      NRL_ROUTER_REPLAY_VALIDATE: '1'
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       FLA_TILELANG: '0'
       NVTE_CUTEDSL_FUSED_GROUPED_MLP: '1'

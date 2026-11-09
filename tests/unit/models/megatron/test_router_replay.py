@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -587,10 +589,7 @@ def test_build_router_replay_tensors_rejects_partial_padded_layer_payload():
 
         with pytest.raises(
             ValueError,
-            match=(
-                "Expected exactly 3 layers for compressed MoE-layer layout or "
-                "8 layers for vLLM full-transformer-layer layout"
-            ),
+            match=r"payload=6, supported widths=\[3, 8\]",
         ):
             build_router_replay_tensors(model, routed_experts)
     finally:
@@ -1604,6 +1603,38 @@ def test_global_moe_layer_numbers_hybrid_pattern_ignores_pipe_and_mtp():
 
 
 @pytest.mark.mcore
+@pytest.mark.parametrize("pattern", ["ME?E", "ME*E/*E/ME"])
+def test_global_moe_layer_numbers_rejects_invalid_hybrid_patterns(pattern):
+    from nemo_rl.models.megatron.router_replay import _global_moe_layer_numbers
+
+    with pytest.raises(ValueError):
+        _global_moe_layer_numbers(
+            SimpleNamespace(num_layers=4, hybrid_layer_pattern=pattern)
+        )
+
+
+@pytest.mark.mcore
+def test_nemotron4_default_wsm_pattern_uses_supported_grouping():
+    from megatron.bridge.models.nemotron4.nemotron4_provider import (
+        NEMOTRON4_NANO_HYBRID_LAYER_PATTERN,
+    )
+
+    from nemo_rl.models.megatron.router_replay import (
+        _grouped_hybrid_moe_columns,
+        _hybrid_layer_pattern,
+    )
+
+    # The bridge uses this same pattern as the VL provider's WSM default.
+    pattern = _hybrid_layer_pattern(
+        SimpleNamespace(hybrid_layer_pattern=NEMOTRON4_NANO_HYBRID_LAYER_PATTERN)
+    )
+    assert not set(pattern).intersection("GD+")
+    columns, width = _grouped_hybrid_moe_columns(pattern)
+    assert len(columns) == pattern.count("E")
+    assert width == len(pattern) - pattern.count("E")
+
+
+@pytest.mark.mcore
 def test_global_moe_layer_numbers_hybrid_pattern_length_must_match_num_layers():
     from nemo_rl.models.megatron.router_replay import _global_moe_layer_numbers
 
@@ -1639,10 +1670,24 @@ def test_router_replay_layout_carries_moe_layers_and_total_layer_count():
     layout = router_replay_layout(config)
 
     assert layout == RouteLayout(
-        moe_layer_numbers=(2, 5, 6), total_num_layers=6, top_k=3
+        moe_layer_numbers=(2, 5, 6),
+        total_num_layers=6,
+        top_k=3,
     )
     assert layout.num_moe_layers == 3
     assert layout.dims == (3, 3)
+
+
+def _nemotron4_config(**attrs):
+    """A Nemotron4 provider carrying only the attributes router replay reads."""
+    from megatron.bridge.models.nemotron4.nemotron4_provider import (
+        Nemotron4VLModelProvider,
+    )
+
+    config = object.__new__(Nemotron4VLModelProvider)
+    for name, value in attrs.items():
+        setattr(config, name, value)
+    return config
 
 
 @pytest.mark.mcore
@@ -1656,3 +1701,240 @@ def test_route_layout_column_indices_accept_moe_only_and_full_layer_payloads():
     assert layout.moe_column_indices(3) == (0, 1, 2)
     assert layout.moe_column_indices(6) == (1, 4, 5)
     assert layout.moe_column_indices(4) is None
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("provider_kind", ["text", "vl"])
+def test_router_replay_layout_matches_nemotron4_hf_config(provider_kind):
+    """Check route width and MTP exclusion against the real Nano HF config.
+
+    The fixture keeps the route-layout fields from the AGA NT4 Nano SFT HF
+    config. Reuse the production config class to derive decoder width without
+    duplicating remote configuration code or router replay's grouping rule.
+    """
+    from megatron.bridge.models.nemotron4.nemotron4_bridge import (
+        layer_types_to_hybrid_pattern,
+    )
+    from megatron.bridge.models.nemotron4.nemotron4_provider import (
+        Nemotron4ModelProvider,
+        Nemotron4VLModelProvider,
+    )
+
+    from nemo_rl.models.huggingface.nemotron4 import Nemotron4TextConfig
+    from nemo_rl.models.megatron.router_replay import router_replay_layout
+
+    fixture = Path(__file__).with_name("fixtures") / "nemotron4_nano" / "config.json"
+    hf = Nemotron4TextConfig(**json.loads(fixture.read_text())["text_config"])
+    pattern = layer_types_to_hybrid_pattern(hf.layer_types)
+    provider = (
+        Nemotron4ModelProvider if provider_kind == "text" else Nemotron4VLModelProvider
+    )
+    config = object.__new__(provider)
+    config.num_layers = len(pattern)
+    config.moe_router_topk = hf.num_experts_per_tok
+    config.hybrid_layer_pattern = pattern + "/*E" * hf.num_nextn_predict_layers
+
+    layout = router_replay_layout(config)
+    expected_columns = tuple(
+        i for i, layer in enumerate(hf.layer_types) if layer.startswith("shortcut_moe_")
+    )
+
+    assert hf.num_nextn_predict_layers > 0
+    assert layout.total_num_layers == len(pattern)
+    assert layout.num_moe_layers == len(expected_columns)
+    assert layout.extra_payload_columns == {hf.num_hidden_layers: expected_columns}
+    assert layout.moe_column_indices(hf.num_hidden_layers) == expected_columns
+    # MTP decoder blocks must not contribute columns to the replay payload.
+    assert (
+        layout.moe_column_indices(hf.num_hidden_layers + hf.num_nextn_predict_layers)
+        is None
+    )
+    assert layout.moe_column_indices(layout.num_moe_layers) == tuple(
+        range(layout.num_moe_layers)
+    )
+    assert layout.moe_column_indices(len(pattern)) == tuple(
+        n - 1 for n in layout.moe_layer_numbers
+    )
+
+
+@pytest.mark.mcore
+def test_grouped_hybrid_moe_columns_fuses_only_m_and_star_with_the_moe_after_them():
+    from nemo_rl.models.megatron.router_replay import _grouped_hybrid_moe_columns
+
+    # 'ME' and '*E' are one HF layer each; '-' and a mixer without an 'E' stand alone.
+    assert _grouped_hybrid_moe_columns("ME*E") == ((0, 1), 2)
+    assert _grouped_hybrid_moe_columns("M-*EME") == ((2, 3), 4)
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("pattern", ["MEE", "EM-", "M-E", "E"])
+def test_grouped_hybrid_moe_columns_rejects_an_e_that_does_not_follow_m_or_star(
+    pattern,
+):
+    from nemo_rl.models.megatron.router_replay import _grouped_hybrid_moe_columns
+
+    with pytest.raises(ValueError, match="Unsupported Nemotron4 hybrid block"):
+        _grouped_hybrid_moe_columns(pattern)
+
+
+@pytest.mark.mcore
+def test_route_layout_extra_payload_columns_must_fit():
+    from nemo_rl.experience.route_assembly import RouteLayout
+
+    with pytest.raises(ValueError, match="do not fit"):
+        RouteLayout(
+            moe_layer_numbers=(2, 4),
+            total_num_layers=4,
+            top_k=1,
+            extra_payload_columns={2: (0, 2)},
+        )
+    # One column per MoE layer is required, not just columns in range.
+    with pytest.raises(ValueError, match="do not fit"):
+        RouteLayout(
+            moe_layer_numbers=(2, 4),
+            total_num_layers=4,
+            top_k=1,
+            extra_payload_columns={2: (0,)},
+        )
+
+
+@pytest.mark.mcore
+def test_route_layout_select_moe_columns_picks_grouped_hf_layer_columns():
+    """The deferred route executor narrows each staged fragment through
+    select_moe_columns; a grouped payload must keep only the MoE columns."""
+    from nemo_rl.experience.route_assembly import RouteLayout
+
+    # 'M-*EME': MoE at Megatron layers 4 and 6; HF layers M, -, *E, ME.
+    layout = RouteLayout(
+        moe_layer_numbers=(4, 6),
+        total_num_layers=6,
+        top_k=2,
+        extra_payload_columns={4: (2, 3)},
+    )
+    routes = torch.tensor(
+        [
+            [[10, 11], [20, 21], [30, 31], [40, 41]],
+            [[12, 13], [22, 23], [32, 33], [42, 43]],
+        ],
+        dtype=torch.int16,
+    )
+
+    selected = layout.select_moe_columns(routes)
+
+    assert selected is not None
+    assert selected.tolist() == [[[30, 31], [40, 41]], [[32, 33], [42, 43]]]
+    # A grouped-width payload with the wrong top_k is still rejected.
+    assert layout.select_moe_columns(routes[:, :, :1]) is None
+
+
+@pytest.mark.mcore
+def test_build_router_replay_tensors_maps_grouped_hybrid_payload():
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from nemo_rl.models.megatron.router_replay import build_router_replay_tensors
+
+    RouterReplay.clear_global_router_replay_instances()
+
+    class DummyRouter(torch.nn.Module):
+        def __init__(self, replay, layer_number):
+            super().__init__()
+            self.router_replay = replay
+            self.layer_number = layer_number
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # 'M-*EME': 6 Megatron layers, MoE at 4 and 6; HF layers M, -, *E, ME.
+            self.config = _nemotron4_config(
+                num_layers=6,
+                moe_layer_freq=1,
+                moe_router_topk=2,
+                hybrid_layer_pattern="M-*EME",
+            )
+            self.router_4 = DummyRouter(RouterReplay(), layer_number=4)
+            self.router_6 = DummyRouter(RouterReplay(), layer_number=6)
+
+    try:
+        model = DummyModel()
+        routed_experts = torch.tensor(
+            [
+                [[10, 11], [20, 21], [30, 31], [40, 41]],
+                [[12, 13], [22, 23], [32, 33], [42, 43]],
+            ],
+            dtype=torch.int32,
+        )
+
+        replay_tensors = build_router_replay_tensors(model, routed_experts)
+
+        assert len(replay_tensors) == 2
+        assert torch.equal(replay_tensors[0], routed_experts[:, 2, :].to(torch.long))
+        assert torch.equal(replay_tensors[1], routed_experts[:, 3, :].to(torch.long))
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+def test_build_router_replay_tensors_rejects_unsupported_payload_width():
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from nemo_rl.models.megatron.router_replay import build_router_replay_tensors
+
+    RouterReplay.clear_global_router_replay_instances()
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # 'M-*EME': 2 MoE layers, 6 Megatron layers, 4 grouped HF layers.
+            self.config = _nemotron4_config(
+                num_layers=6,
+                moe_layer_freq=1,
+                moe_router_topk=2,
+                hybrid_layer_pattern="M-*EME",
+            )
+
+    try:
+        # Width 3 is none of 2 (MoE-only), 6 (full-layer) or 4 (grouped).
+        routed_experts = torch.zeros((2, 3, 2), dtype=torch.int32)
+        with pytest.raises(
+            ValueError, match=r"supported payload layout.*supported widths=\[2, 4, 6\]"
+        ):
+            build_router_replay_tensors(DummyModel(), routed_experts)
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+def test_other_hybrid_replay_does_not_assume_the_nemotron4_block_layout():
+    from nemo_rl.models.megatron.router_replay import router_replay_layout
+
+    # Same pattern shape as NT4's, but not a Nemotron4 provider: no grouped width.
+    config = SimpleNamespace(
+        num_layers=4, moe_router_topk=1, hybrid_layer_pattern="ME*E"
+    )
+
+    layout = router_replay_layout(config)
+
+    assert dict(layout.extra_payload_columns) == {}
+    assert layout.moe_column_indices(3) is None
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("payload_layers", [3, 8, 5])
+def test_nemotron4_replay_excludes_mtp_and_pipeline_separators(payload_layers):
+    from nemo_rl.models.megatron.router_replay import router_replay_layout
+
+    # Main decoder "M-ME*EME" (8 layers, MoE at 4, 6, 8); "/*E/*E" are MTP depths.
+    config = _nemotron4_config(
+        num_layers=8,
+        moe_router_topk=1,
+        hybrid_layer_pattern="M-ME|*EME/*E/*E",
+    )
+
+    layout = router_replay_layout(config)
+
+    assert layout.moe_layer_numbers == (4, 6, 8)
+    columns = layout.moe_column_indices(payload_layers)
+    # MoE-only (3), full-layer (8: layer n -> column n - 1), grouped (5 HF layers).
+    expected = {3: [0, 1, 2], 8: [3, 5, 7], 5: [2, 3, 4]}[payload_layers]
+    routes = torch.arange(payload_layers).reshape(1, payload_layers, 1)
+    assert [routes[0, column, 0].item() for column in columns] == expected

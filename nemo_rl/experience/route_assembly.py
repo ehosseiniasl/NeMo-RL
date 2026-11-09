@@ -27,7 +27,7 @@ returns a tensor or a failure reason and never decides policy.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
 import torch
@@ -77,18 +77,25 @@ def boundary_route_rows(prev_len: int) -> int:
 class RouteLayout:
     """Which columns of a staged route fragment belong to the trained MoE layers.
 
-    A fragment's layer axis comes in one of two layouts. MInf stages one
-    column per MoE layer (``num_moe_layers`` columns). vLLM stages one column
-    per transformer layer (``total_num_layers`` columns), so for a hybrid
-    Mamba/attention/MoE stack the executor must pick out the MoE columns by
-    ``moe_layer_numbers``. Both counts coincide for a stack where every layer
-    is MoE, in which case no selection happens.
+    A fragment's layer axis is recognised by its width, see
+    :meth:`payload_layouts`. MInf stages one column per MoE layer
+    (``num_moe_layers`` columns). vLLM stages one column per transformer layer
+    (``total_num_layers`` columns), so for a hybrid Mamba/attention/MoE stack
+    the executor must pick out the MoE columns by ``moe_layer_numbers``. Both
+    counts coincide for a stack where every layer is MoE, in which case no
+    selection happens.
+
+    A model whose vLLM payload has another width (Nemotron4 groups each MoE
+    with the mixer before it into one HF decoder layer) names it in
+    ``extra_payload_columns``.
     """
 
     moe_layer_numbers: tuple[int, ...]
     """1-based global layer numbers of the MoE layers, ascending."""
     total_num_layers: int
     top_k: int
+    extra_payload_columns: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
+    """Payload width -> column of each MoE layer, in ``moe_layer_numbers`` order."""
 
     def __post_init__(self) -> None:
         if not self.moe_layer_numbers or self.top_k <= 0:
@@ -103,6 +110,14 @@ class RouteLayout:
                 f"MoE layer numbers {self.moe_layer_numbers} do not fit in "
                 f"{self.total_num_layers} layers"
             )
+        for width, columns in self.extra_payload_columns.items():
+            if len(columns) != self.num_moe_layers or any(
+                not 0 <= c < width for c in columns
+            ):
+                raise ValueError(
+                    f"payload columns {columns} do not fit {self.num_moe_layers} "
+                    f"MoE layers in a payload of {width} layers"
+                )
 
     @classmethod
     def compressed(cls, *, num_moe_layers: int, top_k: int) -> "RouteLayout":
@@ -126,19 +141,26 @@ class RouteLayout:
         """The published ``(num_moe_layers, top_k)`` route tensor dims."""
         return self.num_moe_layers, self.top_k
 
-    def moe_column_indices(self, num_payload_layers: int) -> Optional[tuple[int, ...]]:
-        """Payload column for each MoE layer, in ``moe_layer_numbers`` order.
+    def payload_layouts(self) -> dict[int, tuple[int, ...]]:
+        """Payload width -> column of each MoE layer, in ``moe_layer_numbers`` order.
 
-        This is the one rule both replay paths share. A MoE-only payload
-        (MInf) maps the i-th MoE layer to column i; a full-layer payload
-        (vLLM) maps layer number ``n`` to column ``n - 1``. Any other width
-        is unsupported and returns None.
+        A MoE-only payload (MInf) maps the i-th MoE layer to column i; a
+        full-layer payload (vLLM) maps layer number ``n`` to column ``n - 1``.
+        When widths coincide, MoE-only wins over full-layer, which wins over
+        ``extra_payload_columns``.
         """
-        if num_payload_layers == self.num_moe_layers:
-            return tuple(range(self.num_moe_layers))
-        if num_payload_layers == self.total_num_layers:
-            return tuple(n - 1 for n in self.moe_layer_numbers)
-        return None
+        return {
+            **self.extra_payload_columns,
+            self.total_num_layers: tuple(n - 1 for n in self.moe_layer_numbers),
+            self.num_moe_layers: tuple(range(self.num_moe_layers)),
+        }
+
+    def moe_column_indices(self, num_payload_layers: int) -> Optional[tuple[int, ...]]:
+        """Payload column for each MoE layer, or None for an unsupported width.
+
+        This is the one rule both replay paths share.
+        """
+        return self.payload_layouts().get(num_payload_layers)
 
     def select_moe_columns(self, routes: torch.Tensor) -> Optional[torch.Tensor]:
         """Return ``routes`` as ``[T, num_moe_layers, top_k]`` or None if it fits neither layout."""

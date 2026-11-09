@@ -158,12 +158,6 @@ def _unwrap_model_config(model: Any) -> Optional[Any]:
     return None
 
 
-# Megatron-Core hybrid layer pattern symbols (megatron.core.models.hybrid.layers.utils.Symbols).
-_HYBRID_MOE_SYMBOL = "E"
-_HYBRID_PIPE_SYMBOL = "|"
-_HYBRID_MTP_SEPARATOR = "/"
-
-
 def _hybrid_layer_pattern(model_config: Any) -> Optional[str]:
     """The main-decoder hybrid layer pattern, or None for a plain transformer.
 
@@ -174,8 +168,18 @@ def _hybrid_layer_pattern(model_config: Any) -> Optional[str]:
     for name in ("hybrid_layer_pattern", "hybrid_override_pattern"):
         pattern = getattr(model_config, name, None)
         if pattern:
-            main = str(pattern).split(_HYBRID_MTP_SEPARATOR)[0]
-            return main.replace(_HYBRID_PIPE_SYMBOL, "")
+            # Deferred: plain transformers do not need Megatron's hybrid parser.
+            from megatron.core.models.hybrid.hybrid_layer_allocation import (
+                Symbols,
+                parse_hybrid_pattern,
+            )
+
+            main = parse_hybrid_pattern(str(pattern)).main_pattern
+            if not main:
+                raise ValueError(
+                    "router replay requires a nonempty main hybrid pattern"
+                )
+            return main.replace(Symbols.PIPE, "")
     return None
 
 
@@ -189,6 +193,9 @@ def _global_moe_layer_numbers(model_config: Any) -> list[int]:
     # placement or the [T, L, K] payload is rejected as a layout mismatch.
     hybrid_pattern = _hybrid_layer_pattern(model_config)
     if hybrid_pattern is not None:
+        # Deferred: only hybrid Megatron models need the upstream symbol table.
+        from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+
         if len(hybrid_pattern) != num_layers:
             raise ValueError(
                 f"hybrid layer pattern has {len(hybrid_pattern)} layers but "
@@ -197,7 +204,7 @@ def _global_moe_layer_numbers(model_config: Any) -> list[int]:
         return [
             layer_idx + 1
             for layer_idx, symbol in enumerate(hybrid_pattern)
-            if symbol == _HYBRID_MOE_SYMBOL
+            if symbol == Symbols.MOE
         ]
 
     moe_layer_freq = getattr(model_config, "moe_layer_freq", 1)
@@ -216,6 +223,44 @@ def _global_moe_layer_numbers(model_config: Any) -> list[int]:
         raise ValueError(f"Unsupported moe_layer_freq: {moe_layer_freq!r}")
 
     return [layer_idx + 1 for layer_idx, is_moe in enumerate(pattern) if is_moe]
+
+
+def _grouped_hybrid_moe_columns(pattern: str) -> tuple[tuple[int, ...], int]:
+    """HF decoder-layer column of each MoE layer in a Nemotron4 hybrid stack.
+
+    Nemotron4 packs a mixer and the MoE that follows it into one HF decoder
+    layer, so ``ME`` and ``*E`` are one layer each; a mixer not followed by an
+    ``E`` (``M``, ``*``, ``-``) is a layer of its own. Their vLLM model reports
+    routes per HF decoder layer. Any other block (an ``E`` that does not follow
+    ``M`` or ``*``) is not a layout this mapping knows, so it raises rather than
+    guessing a column. Returns ``(column per MoE layer, num_hf_layers)``.
+    """
+    columns: list[int] = []
+    block = 0
+    physical = 0
+    while physical < len(pattern):
+        if pattern[physical] in "M*" and pattern[physical + 1 : physical + 2] == "E":
+            columns.append(block)
+            physical += 2
+        elif pattern[physical] in "M*-":
+            physical += 1
+        else:
+            raise ValueError(
+                f"Unsupported Nemotron4 hybrid block {pattern[physical]!r} at layer "
+                f"{physical + 1} of {pattern!r} in router replay"
+            )
+        block += 1
+    return tuple(columns), block
+
+
+def _is_nemotron4_provider(model_config: Any) -> bool:
+    """Whether ``model_config`` is a Nemotron4 provider, the only grouped hybrid."""
+    # Deferred: megatron-bridge is only importable in the Megatron environment.
+    from megatron.bridge.models.nemotron4.nemotron4_provider import (
+        Nemotron4ModelProvider,
+    )
+
+    return isinstance(model_config, Nemotron4ModelProvider)
 
 
 def router_replay_dimensions(model_config: Any) -> tuple[int, int]:
@@ -239,10 +284,16 @@ def router_replay_layout(model_config: Any) -> RouteLayout:
     ``(num_moe_layers, top_k)`` projection.
     """
     num_moe_layers, top_k = router_replay_dimensions(model_config)
+    extra_payload_columns = {}
+    hybrid_pattern = _hybrid_layer_pattern(model_config)
+    if hybrid_pattern is not None and _is_nemotron4_provider(model_config):
+        columns, num_hf_layers = _grouped_hybrid_moe_columns(hybrid_pattern)
+        extra_payload_columns[num_hf_layers] = columns
     return RouteLayout(
         moe_layer_numbers=tuple(_global_moe_layer_numbers(model_config)),
         total_num_layers=int(getattr(model_config, "num_layers")),
         top_k=top_k,
+        extra_payload_columns=extra_payload_columns,
     )
 
 
@@ -548,10 +599,8 @@ def build_router_replay_assignments(
     if payload_columns is None:
         raise ValueError(
             "routed_experts layer axis does not match a supported payload layout: "
-            f"payload={num_payload_layers}, moe_layers={layout.num_moe_layers}, "
-            f"total_layers={layout.total_num_layers}. Expected exactly "
-            f"{layout.num_moe_layers} layers for compressed MoE-layer layout or "
-            f"{layout.total_num_layers} layers for vLLM full-transformer-layer layout."
+            f"payload={num_payload_layers}, "
+            f"supported widths={sorted(layout.payload_layouts())}"
         )
     moe_layer_to_payload_idx = dict(zip(global_moe_layers, payload_columns))
     model_instances = _router_replay_instances_for_model(model)
