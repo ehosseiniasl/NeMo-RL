@@ -1532,8 +1532,10 @@ def _patch_vllm_routed_experts_capture_router_fallback(
         return False
 
     marker = "NeMo-RL patch (router fallback for monolithic routed-experts capture)"
+    # Anchored inside the monolithic branch rather than on its `if` line: the
+    # 0.29.0+gd1e80546846c build reads fused_experts off quant_method.moe_kernel
+    # in three lines between the two, and both layouts share the block below.
     old_snippet = (
-        "        if quant_method.is_monolithic:\n"
         "            if not (\n"
         "                isinstance(fused_experts, FusedMoEExpertsMonolithic)\n"
         "                and fused_experts.supports_routing_replay_capture()\n"
@@ -1546,7 +1548,6 @@ def _patch_vllm_routed_experts_capture_router_fallback(
         "            num_bound += 1\n"
     )
     new_snippet = (
-        "        if quant_method.is_monolithic:\n"
         "            # NeMo-RL patch (router fallback for monolithic routed-experts capture):\n"
         "            # a monolithic kernel that does not capture routing itself is\n"
         "            # captured through the router; NeMo-RL's moe_runner patch fires\n"
