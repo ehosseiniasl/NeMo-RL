@@ -2461,10 +2461,13 @@ def _create_checkpoint_config(
         load_main_params_from_ckpt: Load optimizer main params from the checkpoint.
         ckpt_cfg: MegatronCheckpointConfig dict from YAML (``megatron_cfg.checkpoint``).
             Every knob (``async_save``, ``ckpt_assume_constant_structure``, and the
-            parallel-IO fields) is forwarded only when explicitly set in YAML — no
-            call-site default. When a field (or the whole block) is absent, Megatron
-            Bridge's own ``CheckpointConfig`` default applies, so ``async_save``
-            falls back to synchronous save for configs that don't set it.
+            parallel-IO fields) is forwarded only when explicitly set in YAML. For
+            all but one that means no call-site default: when a field (or the whole
+            block) is absent, Megatron Bridge's own ``CheckpointConfig`` default
+            applies, so ``async_save`` falls back to synchronous save for configs
+            that don't set it. ``fully_parallel_load`` is the exception — the kwargs
+            below pin it to ``True``, so YAML overrides this function's default
+            rather than Bridge's.
     """
     cfg = ckpt_cfg or {}
 
@@ -2502,11 +2505,11 @@ def _create_checkpoint_config(
         load_rng=weights_path is not None,
         load_main_params_from_ckpt=load_main_params_from_ckpt,
     )
-    # Forward checkpoint knobs only when explicitly set in YAML; otherwise Megatron
-    # Bridge's own CheckpointConfig defaults apply (the exemplar configs own the
-    # values). async_save is presence-checked exactly like the sibling Bridge knobs
-    # — no call-site default — so a config that omits the block keeps Bridge's
-    # default (synchronous save).
+    # Forward checkpoint knobs only when explicitly set in YAML; except where noted
+    # below, that leaves Megatron Bridge's own CheckpointConfig defaults in place
+    # (the exemplar configs own the values). async_save is presence-checked exactly
+    # like the sibling Bridge knobs — no call-site default — so a config that omits
+    # the block keeps Bridge's default (synchronous save).
     _optional_ckpt_fields = (
         "async_save",
         "ckpt_assume_constant_structure",
@@ -2514,6 +2517,12 @@ def _create_checkpoint_config(
         "ckpt_fully_parallel_save_process_group",
         "ckpt_fully_parallel_load_process_group",
         "ckpt_fully_parallel_load_exchange_algo",
+        # The one field here that also has a call-site default: the kwargs above
+        # pin it to True, overriding the False it inherits from Megatron-LM's
+        # CheckpointConfig. True has every rank read a disjoint subset of shards
+        # and exchanges them over dp_cp; False has each rank read its own shards
+        # straight from the checkpoint. Keep setup_reference_model_state in sync.
+        "fully_parallel_load",
     )
     for field in _optional_ckpt_fields:
         if field in cfg:
@@ -3644,14 +3653,21 @@ def setup_reference_model_state(
     pre_load_checkpoint_hook: Optional[Callable] = None,
 ) -> dict:
     """Setup the reference model for inference and return its state dict."""
-    # Create reference checkpoint config
-    ref_checkpoint_config = CheckpointConfig(
+    # Create reference checkpoint config. Bridge routes this load through the same
+    # FullyParallelLoadStrategyWrapper over the same dp_cp group as the policy load,
+    # so fully_parallel_load is pinned to True here too and honours the same YAML
+    # override: a run that turns the dp_cp shard exchange off needs it off for both.
+    ref_ckpt_kwargs: dict[str, Any] = dict(
         pretrained_checkpoint=pretrained_path,
         save=None,
         load=None,
         fully_parallel_load=True,
         load_rng=False,
     )
+    ckpt_cfg = config["megatron_cfg"].get("checkpoint") or {}
+    if "fully_parallel_load" in ckpt_cfg:
+        ref_ckpt_kwargs["fully_parallel_load"] = ckpt_cfg["fully_parallel_load"]
+    ref_checkpoint_config = CheckpointConfig(**ref_ckpt_kwargs)
 
     ref_ckpt_context = init_checkpointing_context(ref_checkpoint_config)
 
