@@ -219,6 +219,9 @@ def test_loader_constructs_real_packer_from_nested_options(
     encoder_type = Mock(
         side_effect=lambda **kwargs: SimpleNamespace(cookers=[], **kwargs)
     )
+    encoder_type.loader_identity_config = (
+        module.BaseSFTTaskEncoder.loader_identity_config
+    )
     monkeypatch.setattr(
         module.TASK_ENCODER_REGISTRY,
         "resolve_configured",
