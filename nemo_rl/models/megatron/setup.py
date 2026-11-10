@@ -3048,7 +3048,9 @@ def setup_model_and_optimizer(
                     model_module = model_module.llava_model
                 if hasattr(model_module, "language_model"):
                     model_module = model_module.language_model
-                for layer in model_module.decoder.layers:
+                # Shortcut blocks nest the MLP under moe_layer.
+                # Recurse within the decoder, preserving the existing MTP scope.
+                for layer in model_module.decoder.modules():
                     if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
                         layer.mlp.router.weight.requires_grad = False
 
