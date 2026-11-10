@@ -906,12 +906,18 @@ if [[ "${EXTERNAL_VLLM_MODE}" == inline ]]; then
   export COMMAND
 
   echo "[INFO] Starting NeMo RL while external vLLM pools load"
-  # ray.sub predates hetjobs and consumes the unsuffixed allocation variables.
-  # Restrict those variables to component 0; srun also defaults to hetgroup 0.
+  # ray.sub consumes the unsuffixed allocation variables. Restrict those
+  # variables to component 0; srun also defaults to hetgroup 0. ray.sub also
+  # runs one Ray cluster across every hetjob component while SLURM_HET_SIZE is
+  # set, which would put the pool nodes in NeMo RL's cluster (an extra node
+  # block, which MIMO's node-block placement rejects: v10 job 1666911), so
+  # RAY_HET_COMPONENTS=1 keeps it to component 0. SLURM_HET_SIZE stays set:
+  # srun needs it to place steps in the heterogeneous allocation.
   # `env` execs bash directly, so ray_sub_pid is the process that owns its traps.
   env \
     SLURM_JOB_NODELIST="${SLURM_JOB_NODELIST_HET_GROUP_0}" \
     SLURM_JOB_NUM_NODES="${#ray_nodes[@]}" \
+    RAY_HET_COMPONENTS=1 \
     bash "${RAY_SUB}" &
   ray_sub_pid=$!
 fi

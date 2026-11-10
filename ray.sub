@@ -50,9 +50,9 @@ maybe_gres_arg() {
   # ("gpu:8(S:0-3),shard:64"); only the gpu entry's count is read.
   local gres_lines gres_counts gpu_nodes gpu_group gpu_node_var
   gpu_nodes=${GPU_PROBE_NODELIST:-$SLURM_JOB_NODELIST}
-  if [[ -n "${SLURM_HET_SIZE:-}" ]]; then
+  if [[ -n "$RAY_HET_SIZE" ]]; then
     gpu_nodes=""
-    for (( gpu_group = HEAD_OWN_COMPONENT; gpu_group < SLURM_HET_SIZE; gpu_group++ )); do
+    for (( gpu_group = HEAD_OWN_COMPONENT; gpu_group < RAY_HET_SIZE; gpu_group++ )); do
       gpu_node_var=SLURM_JOB_NODELIST_HET_GROUP_$gpu_group
       gpu_nodes+="${gpu_nodes:+,}${!gpu_node_var}"
     done
@@ -296,6 +296,20 @@ case "$DEDICATED_RAY_HEAD" in
     ;;
 esac
 
+# A heterogeneous job runs one Ray cluster across its components. RAY_HET_COMPONENTS=<n>
+# keeps it to the first n; later components belong to services started beside the job
+# (e.g. tools/external_gym_vllm pools). srun must still see the whole allocation
+# (SLURM_HET_SIZE) to place steps, so the cluster's components are counted here instead.
+RAY_HET_SIZE=${SLURM_HET_SIZE:-}
+if [[ -n "$RAY_HET_SIZE" && -n "${RAY_HET_COMPONENTS:-}" ]]; then
+  if [[ ! "$RAY_HET_COMPONENTS" =~ ^[1-9][0-9]*$ ]] || (( RAY_HET_COMPONENTS > SLURM_HET_SIZE )); then
+    echo "Error: RAY_HET_COMPONENTS must be between 1 and SLURM_HET_SIZE ($SLURM_HET_SIZE), got '$RAY_HET_COMPONENTS'." >&2
+    exit 1
+  fi
+  RAY_HET_SIZE=$RAY_HET_COMPONENTS
+  echo "[INFO] Ray cluster on hetjob components 0..$((RAY_HET_SIZE - 1)) of $SLURM_HET_SIZE (RAY_HET_COMPONENTS)."
+fi
+
 # ray.sub probes the node type (GPU GRES, CPU count) from one component. With
 # DEDICATED_RAY_HEAD=1 in a heterogeneous job whose component 0 is a single node,
 # that node is the Ray head only and may sit on a CPU partition, so probe the
@@ -303,7 +317,7 @@ esac
 GPU_PROBE_PARTITION=$SLURM_JOB_PARTITION
 GPU_PROBE_NODELIST=$SLURM_JOB_NODELIST
 HEAD_OWN_COMPONENT=0
-if [[ -n "${SLURM_HET_SIZE:-}" && "${SLURM_HET_SIZE}" -gt 1 && "$DEDICATED_RAY_HEAD" == "1" && "${SLURM_JOB_NUM_NODES_HET_GROUP_0:-}" == "1" ]]; then
+if [[ -n "$RAY_HET_SIZE" && "$RAY_HET_SIZE" -gt 1 && "$DEDICATED_RAY_HEAD" == "1" && "${SLURM_JOB_NUM_NODES_HET_GROUP_0:-}" == "1" ]]; then
   HEAD_OWN_COMPONENT=1
   GPU_PROBE_PARTITION=${SLURM_JOB_PARTITION_HET_GROUP_1:-$SLURM_JOB_PARTITION}
   GPU_PROBE_NODELIST=$SLURM_JOB_NODELIST_HET_GROUP_1
@@ -504,9 +518,9 @@ WORKER_NUM_RETRIES=20
 # SLURM_JOB_NODELIST and SLURM_JOB_NUM_NODES describe only component 0. List
 # every component and record each node's component in NODE_HET_COMPONENT.
 declare -A NODE_HET_COMPONENT
-if [[ -n "${SLURM_HET_SIZE:-}" ]]; then
+if [[ -n "$RAY_HET_SIZE" ]]; then
   nodes=""
-  for (( _g = 0; _g < SLURM_HET_SIZE; _g++ )); do
+  for (( _g = 0; _g < RAY_HET_SIZE; _g++ )); do
     _nodelist_var=SLURM_JOB_NODELIST_HET_GROUP_$_g
     for _node in $(scontrol show hostnames "${!_nodelist_var}"); do
       nodes+="$_node"$'\n'
@@ -1280,7 +1294,7 @@ fi
 log_phase "launching Ray head + worker sruns"
 _het_component=""
 _het_args=""
-if [[ -n "${SLURM_HET_SIZE:-}" ]]; then
+if [[ -n "$RAY_HET_SIZE" ]]; then
   _het_component=0
   _het_args="--het-group=0"
 fi
@@ -1301,10 +1315,10 @@ SRUN_PIDS["ray-head"]=$!
 # count. In single-node mode there are no workers: the head already registers its
 # GPUs as Ray resources.
 _topo_rank_offset=0
-for (( _g = 0; _g < ${SLURM_HET_SIZE:-1}; _g++ )); do
+for (( _g = 0; _g < ${RAY_HET_SIZE:-1}; _g++ )); do
   _name=ray-workers
   _num_workers=$NUM_NODES
-  if [[ -n "${SLURM_HET_SIZE:-}" ]]; then
+  if [[ -n "$RAY_HET_SIZE" ]]; then
     _name+=-het$_g
     _num_nodes_var=SLURM_JOB_NUM_NODES_HET_GROUP_$_g
     _num_workers=${!_num_nodes_var}
@@ -1325,7 +1339,7 @@ for (( _g = 0; _g < ${SLURM_HET_SIZE:-1}; _g++ )); do
     # srun -o with %t produces per-task log files; zero-pad to the worker-count
     # width so ray-worker-*.log filenames sort naturally (e.g. ray-worker-007.log).
     _log="ray-worker-%0${#_num_workers}t.log"
-    if [[ -n "${SLURM_HET_SIZE:-}" ]]; then
+    if [[ -n "$RAY_HET_SIZE" ]]; then
       # In a heterogeneous job %t is off by one (task 0 -> 4294967295); name by node.
       _log="ray-worker-het$_g-%N.log"
     fi

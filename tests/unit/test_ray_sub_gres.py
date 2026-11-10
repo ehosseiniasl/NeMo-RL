@@ -41,7 +41,8 @@ def _run(tmp_path, sinfo_lines, gpus_per_node="8"):
     bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "sinfo"
     stub.write_text(
-        "#!/bin/bash\n" + "".join(f"echo '{line}'\n" for line in sinfo_lines)
+        '#!/bin/bash\nprintf "%s\\n" "$@" > "$SINFO_ARGS"\n'
+        + "".join(f"echo '{line}'\n" for line in sinfo_lines)
     )
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
     script = f"set -eou pipefail\n{_function_text()}\nmaybe_gres_arg\n"
@@ -55,6 +56,8 @@ def _run(tmp_path, sinfo_lines, gpus_per_node="8"):
             "SLURM_JOB_NODELIST": "node[1-2]",
             "SLURM_JOB_PARTITION": "batch",
             "GPUS_PER_NODE": gpus_per_node,
+            "RAY_HET_SIZE": "",
+            "SINFO_ARGS": str(tmp_path / "sinfo-args"),
         },
     )
 
@@ -101,7 +104,15 @@ def test_mixed_counts_inside_the_allocation_fail(tmp_path):
     assert "sbatch --gres=gpu:8" in result.stderr
 
 
-def test_the_query_is_scoped_to_the_allocation():
-    text = _function_text()
-    assert 'sinfo -N -n "$SLURM_JOB_NODELIST"' in text
-    assert "SLURM_JOB_PARTITION" not in text
+def test_the_query_is_scoped_to_the_allocation(tmp_path):
+    result = _run(tmp_path, ["gpu:8"])
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "sinfo-args").read_text().splitlines() == [
+        "-N",
+        "-n",
+        "node[1-2]",
+        "-a",
+        "-h",
+        "-o",
+        "%G",
+    ]
