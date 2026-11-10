@@ -378,6 +378,7 @@ def _loader_encoder_kwargs(
         max_sequence_length=524288,
         tokenizer=None,
         only_unmask_final=False,
+        sequence_length_pad_multiple=1,
     )
     return _CapturingEncoder.kwargs
 
