@@ -144,9 +144,7 @@ def _valid_setup_config(
         "backend": "energon",
         "validation": None,
         "max_input_seq_length": 128,
-        "energon": SimpleNamespace(
-            task_encoder=SimpleNamespace(packing=None), topology_mapper="default"
-        ),
+        "energon": EnergonLoaderConfig(model_family="qwen"),
     }
     data.update(data_overrides or {})
     policy = {
@@ -956,13 +954,15 @@ def test_setup_rejects_invalid_energon_packing_config(
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": max_sequence_length,
-            "energon": SimpleNamespace(
-                task_encoder=SimpleNamespace(
-                    packing=SimpleNamespace(
-                        name=sequence_packing.get("algorithm", "greedy_knapsack"),
-                        options=SimpleNamespace(),
-                    )
-                )
+            "energon": EnergonLoaderConfig(
+                model_family="qwen",
+                task_encoder={
+                    "packing": {
+                        "name": sequence_packing["algorithm"],
+                        "buffer_size": 64,
+                        "options": {},
+                    }
+                },
             ),
         },
         policy_overrides={
@@ -983,18 +983,18 @@ def test_setup_rejects_invalid_energon_packing_config(
 @pytest.mark.parametrize(
     "field", ["max_sequence_length", "sequence_length_pad_multiple"]
 )
-def test_packing_options_reject_removed_geometry_fields(field: str) -> None:
-    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
-        EnergonLoaderConfig(
-            model_family="qwen",
-            task_encoder={
-                "packing": {
-                    "name": "greedy_knapsack",
-                    "buffer_size": 64,
-                    "options": {field: 8},
-                }
-            },
-        )
+def test_packing_options_accept_legacy_geometry_fields(field: str) -> None:
+    config = EnergonLoaderConfig(
+        model_family="qwen",
+        task_encoder={
+            "packing": {
+                "name": "greedy_knapsack",
+                "buffer_size": 64,
+                "options": {field: 8},
+            }
+        },
+    )
+    assert config.task_encoder.packing.options.model_dump()[field] == 8
 
 
 @pytest.mark.parametrize("restored", [False, True])
@@ -1029,9 +1029,14 @@ def test_setup_loaders_passes_canonical_geometry_and_nested_packing(
     )
     controller._placement_plan = SimpleNamespace(
         logical_world_size=2,
-        copies=[0, 1],
+        copies=[
+            LoaderCopy(rank, 2, owner_rank=rank, delivery_ranks=(rank,))
+            for rank in range(2)
+        ],
         placement_hash="placement",
     )
+    controller._train_cluster = MagicMock()
+    controller._train_cluster.world_size.return_value = 2
     controller._loader_states = [{"shard": 0}, {"shard": 1}] if restored else None
     controller._tracer = None
     controller._trainer = MagicMock(mimo_config=None)
@@ -1094,13 +1099,15 @@ def test_setup_rejects_unsupported_energon_packing_layouts(
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": 130,
-            "energon": SimpleNamespace(
-                task_encoder=SimpleNamespace(
-                    packing=SimpleNamespace(
-                        name="greedy_knapsack",
-                        options=SimpleNamespace(),
-                    )
-                )
+            "energon": EnergonLoaderConfig(
+                model_family="qwen",
+                task_encoder={
+                    "packing": {
+                        "name": "greedy_knapsack",
+                        "buffer_size": 64,
+                        "options": {},
+                    }
+                },
             ),
         },
         policy_overrides={
@@ -1400,7 +1407,16 @@ def test_setup_requires_uneven_dispatch_padding_for_packed_hybridep(
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": 130,
-            "energon": EnergonLoaderConfig(model_family="qwen", task_encoder={"packing": {"name": "greedy_knapsack", "buffer_size": 64, "options": {}}}),
+            "energon": EnergonLoaderConfig(
+                model_family="qwen",
+                task_encoder={
+                    "packing": {
+                        "name": "greedy_knapsack",
+                        "buffer_size": 64,
+                        "options": {},
+                    }
+                },
+            ),
         },
         policy_overrides={
             "megatron_cfg": {
@@ -1510,7 +1526,16 @@ def test_mimo_hybridep_needs_dispatch_padding_only_across_replicas(
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": 130,
-            "energon": SimpleNamespace(packing_buffer_size=64),
+            "energon": EnergonLoaderConfig(
+                model_family="qwen",
+                task_encoder={
+                    "packing": {
+                        "name": "greedy_knapsack",
+                        "buffer_size": 64,
+                        "options": {},
+                    }
+                },
+            ),
         },
         policy_overrides={
             "megatron_cfg": {
@@ -1670,7 +1695,10 @@ def test_independent_loader_resume_restores_both_owners_per_lane() -> None:
     controller._train_cluster = MagicMock()
     controller._train_cluster.world_size.return_value = 4
     controller._master_config.data = {"max_input_seq_length": 8, "validation": None}
-    controller._master_config.policy = {"train_global_batch_size": 2}
+    controller._master_config.policy = {
+        "train_global_batch_size": 2,
+        "make_sequence_length_divisible_by": 1,
+    }
     controller._master_config.sft.only_unmask_final = False
     controller._placement_plan = SimpleNamespace(
         logical_world_size=2,

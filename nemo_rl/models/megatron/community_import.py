@@ -46,10 +46,6 @@ def iter_vlm_config_overrides(
         "freeze_vision_projection",
         "freeze_sound_encoder",
         "freeze_sound_projection",
-        "recompute_vision",
-        "vision_recompute_granularity",
-        "vision_recompute_method",
-        "vision_recompute_num_layers",
     )
     for key in keys:
         if key in megatron_config:

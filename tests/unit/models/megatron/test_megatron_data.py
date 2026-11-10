@@ -743,13 +743,18 @@ class TestProcessMicrobatch:
         assert torch.equal(result.input_ids_cp_sharded, data["input_ids"])
         assert torch.equal(
             result.packed_seq_params.cu_seqlens_q,
-            torch.tensor([0, 3, 6], dtype=torch.int32),
+            torch.tensor([0, 4, 8], dtype=torch.int32),
         )
         assert torch.equal(
             result.packed_seq_params.cu_seqlens_q_padded,
             torch.tensor([0, 4, 8], dtype=torch.int32),
         )
-        assert result.packed_seq_params.pad_between_seqs is True
+        # Attention uses physical spans; source metadata retains logical lengths.
+        assert result.packed_seq_params.pad_between_seqs is False
+        assert torch.equal(
+            data["cu_seqlens"][0],
+            torch.tensor([0, 3, 6], dtype=torch.int32),
+        )
         assert torch.equal(
             result.position_ids,
             torch.tensor([[0, 1, 2, 0, 0, 1, 2, 0]]),

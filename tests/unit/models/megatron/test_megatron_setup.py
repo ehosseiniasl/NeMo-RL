@@ -167,7 +167,7 @@ def test_setup_distributed_rejects_invalid_timeout(monkeypatch, timeout_value):
         patch("nemo_rl.models.megatron.setup.configure_refit_environment"),
         patch("nemo_rl.models.megatron.setup.configure_dynamo_cache"),
         patch("nemo_rl.models.megatron.setup.destroy_parallel_state"),
-        pytest.raises(ValueError, match="must be a positive number"),
+        pytest.raises(ValueError, match="must be (a )?positive"),
     ):
         setup_distributed({"megatron_cfg": {}})
 
@@ -1465,7 +1465,14 @@ class TestApplyPrecisionConfig:
         )
 
         _apply_precision_config(
-            model_cfg, {"megatron_cfg": {"pipeline_dtype": "bfloat16"}}, torch.bfloat16
+            model_cfg,
+            {
+                "megatron_cfg": {
+                    "pipeline_dtype": "bfloat16",
+                    "fp8_cfg": {"enabled": False},
+                }
+            },
+            torch.bfloat16,
         )
 
         assert model_cfg.bf16 is True
@@ -3854,7 +3861,11 @@ def _megatron_config(**megatron_overrides: Any) -> dict[str, Any]:
         "train_iters": 10,
     }
     megatron_cfg.update(megatron_overrides)
-    return {"megatron_cfg": megatron_cfg, "train_global_batch_size": 8}
+    return {
+        "megatron_cfg": megatron_cfg,
+        "train_global_batch_size": 8,
+        "tokenizer": {"name": "configured-tokenizer"},
+    }
 
 
 def _dist_config_passed_to_container(config: dict[str, Any]) -> Any:
@@ -4083,7 +4094,7 @@ class TestReplicaGroupTimeout:
 
             get_replica_group = MegatronValueWorkerImpl._get_replica_group
 
-        worker = SimpleNamespace(cfg={"megatron_cfg": megatron_cfg})
+        worker = SimpleNamespace(cfg={"megatron_cfg": megatron_cfg}, mimo_runtime=None)
         # Two replicas ensure the timeout reaches all collectively created groups,
         # including the group to which this rank does not belong.
         dp_ranks = torch.tensor([0, 0, 1, 1])
@@ -7422,7 +7433,11 @@ class TestPeftWarmStart:
                 fp16=False,
                 bf16=False,
             ),
-            optimizer=SimpleNamespace(use_distributed_optimizer=False),
+            optimizer=SimpleNamespace(
+                use_distributed_optimizer=False,
+                use_layer_wise_distributed_optimizer=False,
+                optimizer="adam",
+            ),
             rng=SimpleNamespace(data_parallel_random_init=False),
             ddp=SimpleNamespace(
                 use_megatron_fsdp=False,

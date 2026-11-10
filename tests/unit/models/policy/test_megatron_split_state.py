@@ -2624,7 +2624,8 @@ class TestManualGC:
         w.timer = MagicMock()
         w.fp8_cfg = None
         w.should_disable_forward_pre_hook = False
-        data = SimpleNamespace(size=w.cfg["train_global_batch_size"])
+        data = MagicMock(size=w.cfg["train_global_batch_size"])
+        data.__contains__.return_value = False
         global_batch = {
             "batch": _fake_batch(),
             "global_valid_seqs": torch.tensor(8.0),

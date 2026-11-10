@@ -211,7 +211,8 @@ class _MegatronRefitTask:
 
     @property
     def expected_shape(self) -> torch.Size:
-        return torch.Size(self.destination.shape)
+        tensor = self.destination.data if self.is_mxfp8 else self.destination
+        return torch.Size(tensor.shape)
 
     @property
     def is_mxfp8(self) -> bool:
@@ -1882,7 +1883,11 @@ class MegatronGenerationRefitMixin:
                 task=task,
                 spec=spec,
                 shape=spec.selected_shape(task.expected_shape),
-                device=task.destination.device,
+                device=(
+                    task.destination.data.device
+                    if task.is_mxfp8
+                    else task.destination.device
+                ),
                 destination=destination,
             )
 

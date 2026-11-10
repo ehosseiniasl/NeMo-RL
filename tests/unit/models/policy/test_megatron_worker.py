@@ -754,7 +754,6 @@ def test_megatron_m2n_stages_fused_mxfp8_weight_until_complete() -> None:
     destination = MXFP8Tensor(
         data=torch.empty((8, 2)),
         scale=torch.empty(1),
-        dtype=torch.bfloat16,
         backend="triton",
     )
     task = _make_refit_task(
@@ -763,6 +762,7 @@ def test_megatron_m2n_stages_fused_mxfp8_weight_until_complete() -> None:
         dependencies=(gate_name, up_name),
         local_specs=((gate_name, "gate"), (up_name, "up")),
     )
+    assert task.expected_shape == torch.Size([8, 2])
     refit_info = {
         "layer_names": ["model.layers.0"],
         "per_layer_params": {
@@ -779,6 +779,7 @@ def test_megatron_m2n_stages_fused_mxfp8_weight_until_complete() -> None:
 
     gate_spec = param_map.get(gate_name)
     gate_ctx = gate_spec.pre(None)
+    assert gate_ctx.buf.device == destination.data.device
     gate_ctx.buf.fill_(3)
     gate_spec.post(gate_ctx)
     worker._write_generation_refit_weight.assert_not_called()
@@ -986,7 +987,10 @@ def test_prepare_mxfp8_refit_replaces_only_quantized_parameters_idempotently(
 
     assert weight_task.destination is quantized_destination
     assert norm_task.destination is core.decoder.norm
-    quantize.assert_called_once_with(core.decoder, backend="triton")
+    expected_backend = (
+        "flashinfer" if grouped_gemm_backend == "flashinfer" else "triton"
+    )
+    quantize.assert_called_once_with(core.decoder, backend=expected_backend)
 
     # Rebuilds happen after lazy engine initialization. They must reuse the
     # persistent destination map instead of quantizing/rebinding storage again.
@@ -1410,6 +1414,7 @@ def test_full_vocab_logprobs_preserve_rollout_sampling(monkeypatch, full_vocab):
     from nemo_rl.models.policy.workers import megatron_policy_worker as worker_mod
 
     worker = object.__new__(worker_mod.MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = None
     worker.timer = MagicMock()
     worker.model = MagicMock()
     worker.cfg = {"logprob_batch_size": 1, "megatron_cfg": {}}
@@ -2530,6 +2535,8 @@ def test_megatron_save_checkpoint_onloads_model_before_save(monkeypatch):
 
     events = []
     worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker._num_checkpoint_saves = 0
+    worker.cfg = {"megatron_cfg": {}}
     _disable_opd_full(worker)
     worker.model = _FakeTrainableModel()
     worker.model.training = False
@@ -2580,6 +2587,8 @@ def test_megatron_save_checkpoint_records_scheduler_position(monkeypatch):
     )
 
     worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker._num_checkpoint_saves = 0
+    worker.cfg = {"megatron_cfg": {}}
     _disable_opd_full(worker)
     worker.mimo_runtime = None
     worker.model = _FakeTrainableModel()
@@ -2675,6 +2684,7 @@ def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
                 use_persistent_ckpt_worker=True,
                 ckpt_assume_constant_structure=True,
                 async_ckpt_use_cpu_shm=False,
+                async_strategy="nvrx",
             )
         )
     )
@@ -2693,7 +2703,10 @@ def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
         def cleanup_tensor_caches(cls):
             events.append(("cleanup_tensor_caches", None))
 
-    monkeypatch.setattr(worker_module, "FileSystemWriterAsync", _Writer)
+    monkeypatch.setattr(
+        "megatron.core.dist_checkpointing.strategies.torch.get_async_strategy",
+        lambda strategy: (None, {"FileSystemWriterAsync": _Writer}),
+    )
     monkeypatch.setattr(
         worker_module.gc, "collect", lambda: events.append(("gc_collect", None))
     )
@@ -3096,6 +3109,7 @@ def test_checkpoint_engine_prequant_handshake_exports_mxfp8_weights():
     name = "model.layers.0.mlp.down_proj.weight"
     weight = torch.randn(64, 64, dtype=torch.bfloat16)
     worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = None
     worker._refit_prequant_names = set()
     worker._refit_param_info_hf = None
     worker.fp8_cfg = None
@@ -3268,6 +3282,7 @@ def test_prepare_source_refit_info_resets_previous_prequantization_selection():
     )
 
     worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = None
     name = "model.weight"
     worker._refit_prequant_names = {name}
     worker._calculate_refit_param_info = lambda: {}
@@ -6956,6 +6971,7 @@ def test_megatron_mimo_checkpoint_uses_module_aware_bridge_context(monkeypatch):
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+    worker._num_checkpoint_saves = 0
     worker.model = _FakeTrainableModel()
     worker.model.training = True
     worker.optimizer = object()
@@ -6963,7 +6979,7 @@ def test_megatron_mimo_checkpoint_uses_module_aware_bridge_context(monkeypatch):
     worker.optimizer_cpu_offload = False
     worker.should_disable_forward_pre_hook = False
     worker.checkpointing_context = None
-    worker.cfg = {"generation": {}}
+    worker.cfg = {"generation": {}, "megatron_cfg": {}}
     worker._async_checkpoint_cuda_cache_active = False
     worker.mcore_state = SimpleNamespace(
         cfg=SimpleNamespace(

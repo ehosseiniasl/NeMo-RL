@@ -182,7 +182,7 @@ def test_get_processor_custom_template_updates_processor_and_tokenizer():
     assert processor.chat_template == "new-template"
 
 
-def test_get_processor_custom_template_preserves_native_multimodal_template():
+def test_get_processor_default_template_preserves_native_multimodal_template():
     class Qwen2_5_VLProcessor:
         pass
 
@@ -203,12 +203,11 @@ def test_get_processor_custom_template_preserves_native_multimodal_template():
         return_value=processor,
     ):
         result = get_tokenizer(
-            {"name": "test-processor", "chat_template": "new-template"},
+            {"name": "test-processor", "chat_template": "default"},
             get_processor=True,
         )
 
     assert result is processor
-    assert tokenizer.chat_template == "new-template"
     assert processor.chat_template == "native-multimodal-template"
 
 

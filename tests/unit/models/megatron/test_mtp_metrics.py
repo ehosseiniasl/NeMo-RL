@@ -269,6 +269,10 @@ def test_mimo_mtp_metrics_use_explicit_language_pipeline_group(
 
     worker = _fake_worker(mtp_num_layers=2)
     language_pp_group = object()
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda group: len(pipeline_ranks)
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
     worker.mimo_runtime = SimpleNamespace(
         local_pg_collection=SimpleNamespace(pp=language_pp_group)
     )
@@ -296,7 +300,7 @@ def test_mimo_mtp_metrics_use_explicit_language_pipeline_group(
     def broadcast(values, *, src, group):
         assert src == pipeline_ranks[-1]
         assert group is language_pp_group
-        assert values == [local_metrics]
+        assert values == ([local_metrics] if rank == pipeline_ranks[-1] else [None])
         values[0] = expected.copy()
 
     collective = MagicMock(side_effect=broadcast)
@@ -307,8 +311,12 @@ def test_mimo_mtp_metrics_use_explicit_language_pipeline_group(
     )
 
     assert metrics["mtp_metrics"] == expected
-    group_ranks.assert_called_once_with(language_pp_group)
-    collective.assert_called_once()
+    if len(pipeline_ranks) == 1:
+        group_ranks.assert_not_called()
+        collective.assert_not_called()
+    else:
+        group_ranks.assert_called_once_with(language_pp_group)
+        collective.assert_called_once()
 
 
 @pytest.mark.mcore
@@ -319,6 +327,12 @@ def test_loss_metric_broadcast_keeps_legacy_pipeline_group(
     from nemo_rl.models.megatron import pipeline_parallel
 
     pp_group = object()
+    monkeypatch.setattr(
+        pipeline_parallel, "get_pipeline_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.setattr(
+        pipeline_parallel, "is_pipeline_last_stage", lambda **kwargs: is_last_stage
+    )
     group_lookup = MagicMock(return_value=pp_group)
     last_rank_lookup = MagicMock(return_value=12)
     monkeypatch.setattr(

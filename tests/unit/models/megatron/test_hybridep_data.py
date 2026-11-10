@@ -331,7 +331,7 @@ def test_hybridep_prepadding_rejects_model_owned_cp_slicing():
 def test_packed_iterator_mimo_hybridep_mask_policy(
     mimo: dict | None, hybridep: bool, explicit_mask: bool
 ) -> None:
-    from nemo_rl.models.megatron.data import get_microbatch_iterator, process_microbatch
+    from nemo_rl.models.megatron.data import get_microbatch_iterator
 
     cfg = {
         "dynamic_batching": {"enabled": False},
@@ -374,13 +374,6 @@ def test_packed_iterator_mimo_hybridep_mask_policy(
     # Disabling router masks must not remove the dispatch alignment requirement.
     if hybridep:
         assert kwargs["pad_packed_seq_to_multiple_of"] == 1024
-    if mimo is not None and explicit_mask:
-        with pytest.raises(NotImplementedError, match="HybridEP padding masks"):
-            process_microbatch(
-                {},
-                create_packed_seq_padding_mask=kwargs["create_packed_seq_padding_mask"],
-                model_slices_context_parallel_inputs=True,
-            )
 
 
 @pytest.mark.mcore

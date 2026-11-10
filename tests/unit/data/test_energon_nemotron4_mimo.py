@@ -60,13 +60,14 @@ from nemo_rl.data.multimodal_utils import (
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
-pytestmark = pytest.mark.mcore
+pytestmark = [pytest.mark.mcore, pytest.mark.usefixtures("energon_worker_context")]
 
 
 def _encoder(
     role: str | None, dtype: torch.dtype | None = None
 ) -> Nemotron4MultiModalTaskEncoder:
     processor = SimpleNamespace(
+        image_token_id=18,
         tokenizer=SimpleNamespace(
             pad_token_id=0, convert_tokens_to_ids=lambda token: 18
         ),
@@ -247,6 +248,7 @@ def test_nm4_loader_passes_role_and_precision(
         only_unmask_final=False,
         mimo_role=role,
         pixel_transport_dtype=torch.bfloat16,
+        sequence_length_pad_multiple=1,
     )
     assert encoder._mimo_role == role
     assert encoder._multimodal_adapter.mimo_role == role
@@ -263,6 +265,7 @@ def test_generic_loader_supports_mimo_role_without_nm4_options() -> None:
         tokenizer=SimpleNamespace(pad_token_id=0),
         only_unmask_final=False,
         mimo_role="encoder",
+        sequence_length_pad_multiple=1,
     )
     assert encoder.adapter is not None
     with pytest.raises(ValueError, match="pixel_transport_dtype requires"):
@@ -275,6 +278,7 @@ def test_generic_loader_supports_mimo_role_without_nm4_options() -> None:
             only_unmask_final=False,
             mimo_role="encoder",
             pixel_transport_dtype=torch.bfloat16,
+            sequence_length_pad_multiple=1,
         )
 
 
@@ -347,7 +351,9 @@ def _split_encoder(shard: EncoderShard | None) -> Nemotron4MultiModalTaskEncoder
         convert_tokens_to_ids=lambda token: _IMAGE_TOKEN if token == "<image>" else 1,
     )
     processor = SimpleNamespace(
-        tokenizer=tokenizer, apply_chat_template=lambda *args, **kwargs: ""
+        tokenizer=tokenizer,
+        image_token_id=_IMAGE_TOKEN,
+        apply_chat_template=lambda *args, **kwargs: "",
     )
     adapter = HFMultimodalSFTProcessorAdapter(
         processor=processor,

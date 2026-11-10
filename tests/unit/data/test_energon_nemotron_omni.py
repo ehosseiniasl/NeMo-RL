@@ -22,10 +22,11 @@ import pytest
 pytest.importorskip("megatron.energon")
 pytest.importorskip("megatron.core")
 
-pytestmark = pytest.mark.mcore
+pytestmark = [pytest.mark.mcore, pytest.mark.usefixtures("energon_worker_context")]
 
 import soundfile as sf
 import torch
+from megatron.energon.cache.no_cache import NoCachePool
 
 from nemo_rl.data.energon.multimodal.cookers.nemotron import (
     cook_general_conversations_jsonl,
@@ -61,7 +62,7 @@ class _LazyAudio:
         self.waveform = waveform
         self.reads = 0
 
-    def get(self):
+    def get(self, sample=None):
         self.reads += 1
         return self.waveform
 
@@ -73,6 +74,11 @@ class _FakeTokenizer:
     pad_token_id = 0
     model_input_names = ["input_ids", "attention_mask"]
     _special_ids = {
+        "<|im_start|>": 11,
+        "<|im_end|>": 12,
+        "user": 20,
+        "assistant": 21,
+        "\n": 22,
         SOUND_START: 800,
         SOUND_PLACEHOLDER: 801,
         SOUND_END: 802,
@@ -81,6 +87,21 @@ class _FakeTokenizer:
     _pattern = re.compile(
         "(" + "|".join(re.escape(token) for token in _special_ids) + ")"
     )
+
+    def __init__(self) -> None:
+        self.rendered_texts: list[str] = []
+
+    def encode(self, text: str, **kwargs: object) -> list[int]:
+        return self(text, **kwargs)["input_ids"][0].tolist()
+
+    def apply_chat_template(self, messages: list[dict], **kwargs: object) -> str:
+        assert kwargs["tokenize"] is False
+        rendered = "".join(
+            f"<|im_start|>{message['role']}\n{message.get('content', '')}<|im_end|>\n"
+            for message in messages
+        )
+        self.rendered_texts.append(rendered)
+        return rendered
 
     def convert_tokens_to_ids(self, token):
         return self._special_ids.get(token, self.unk_token_id)
@@ -95,7 +116,7 @@ class _FakeTokenizer:
             if part in self._special_ids:
                 token_ids.append(self._special_ids[part])
             else:
-                token_ids.extend(ord(character) % 251 + 1 for character in part)
+                token_ids.extend(ord(character) + 1000 for character in part)
         tensor = torch.tensor([token_ids], dtype=torch.long)
         return {"input_ids": tensor, "attention_mask": torch.ones_like(tensor)}
 
@@ -139,6 +160,11 @@ class _FakeFeatureExtractor:
 
 class _FakeVisualProcessor:
     model_input_names = ["pixel_values", "imgs_sizes", "num_frames"]
+    patch_size = 16
+    _downsample_factor = 2
+    min_num_patches = 1
+    max_num_patches = 4096
+    video_target_num_patches = 1024
 
 
 class NemotronH_Nano_Omni_Reasoning_V3Processor:
@@ -208,6 +234,7 @@ def _audio_ref(
             {
                 "audio_num_samples": num_samples,
                 "audio_sample_rate": sampling_rate,
+                "audio_duration": num_samples / sampling_rate,
             }
         ),
     )
@@ -221,6 +248,8 @@ def _image_ref(image: _FakeImage) -> MediaRef:
             {
                 "processed_height": image.height,
                 "processed_width": image.width,
+                "height": image.height,
+                "width": image.width,
                 "num_tiles": 1,
             }
         ),
@@ -231,6 +260,7 @@ def _sample(content, media):
     return CanonicalSFTSample(
         __key__="omni-0",
         __restore_key__=("omni-0",),
+        __subflavors__={},
         messages=[
             {"role": "user", "content": content},
             {"role": "assistant", "content": "done"},
@@ -247,7 +277,7 @@ def test_loader_hf_adapter_builds_nemotron_omni_adapter() -> None:
         max_sequence_length=4_096,
         add_bos=False,
         add_eos=False,
-        add_generation_prompt=True,
+        add_generation_prompt=False,
     )
 
     encoder = NemotronMultiModalTaskEncoder(
@@ -260,7 +290,7 @@ def test_loader_hf_adapter_builds_nemotron_omni_adapter() -> None:
     assert isinstance(encoder.adapter, NemotronMultiModalProcessorAdapter)
     assert encoder.adapter.processor is processor
     assert encoder.adapter.max_sequence_length == 4_096
-    assert encoder.adapter.add_generation_prompt is True
+    assert encoder.adapter.add_generation_prompt is False
 
 
 def test_pinned_processor_audio_fields_build_feature_extractor(
@@ -284,6 +314,11 @@ def test_pinned_processor_audio_fields_build_feature_extractor(
 
     encoder = _encoder(processor)
 
+    # The audio frontend is built lazily, only when an audio payload is processed.
+    assert created == []
+    ref = _audio_ref(torch.zeros(1600))
+    plan = encoder.adapter._plan_audio(ref, media_index=0)
+    encoder.adapter._process_audio(ref, plan)
     assert created == [(128, 16_000, 160)]
     assert encoder.adapter.target_sampling_rate == 16_000
     assert encoder.adapter.hop_length == 160
@@ -467,15 +502,16 @@ def test_assistant_thinking_trace_is_normalized_for_omni() -> None:
     sample = _sample("question", [])
     sample.messages[1]["content"] = "<think>  reason  </think>  answer"
 
-    preencoded = encoder.preencode_sample(sample)
+    encoder.preencode_sample(sample)
 
     assert (
-        "<think>\nreason\n</think>\n\nanswer"
-        in preencoded.message_log[1]["content"][0]["text"]
+        "<think>\nreason\n</think>\n\nanswer" in processor.tokenizer.rendered_texts[-1]
     )
 
 
-def test_jsonl_audio_path_is_loaded_only_after_selection(tmp_path) -> None:
+def test_jsonl_audio_path_is_loaded_only_after_selection(
+    tmp_path, energon_worker_context: NoCachePool
+) -> None:
     processor = NemotronH_Nano_Omni_Reasoning_V3Processor()
     encoder = _encoder(processor)
     audio_path = tmp_path / "selected.wav"
@@ -485,12 +521,14 @@ def test_jsonl_audio_path_is_loaded_only_after_selection(tmp_path) -> None:
             "__key__": "audio-path-0",
             "__restore_key__": ("audio-path-0",),
             "__subflavors__": {},
+            "__sources__": (),
             "json": {
                 "audio": {
                     "path": str(audio_path),
                     "metadata": {
                         "audio_num_samples": 3_200,
                         "audio_sample_rate": 16_000,
+                        "audio_duration": 0.2,
                     },
                 },
                 "conversations": [
@@ -498,7 +536,8 @@ def test_jsonl_audio_path_is_loaded_only_after_selection(tmp_path) -> None:
                     {"from": "assistant", "value": "transcript"},
                 ],
             },
-        }
+        },
+        cache=energon_worker_context,
     )
 
     preencoded = encoder.preencode_sample(cooked)
@@ -524,7 +563,7 @@ def test_postencode_rejects_audio_frame_prediction_change() -> None:
     assert preencoded.pending_sample is sample
 
 
-def test_preencode_requires_exact_audio_sample_metadata() -> None:
+def test_preencode_requires_audio_duration_metadata() -> None:
     processor = NemotronH_Nano_Omni_Reasoning_V3Processor()
     encoder = _encoder(processor)
     sample = _sample(
@@ -538,7 +577,7 @@ def test_preencode_requires_exact_audio_sample_metadata() -> None:
         ],
     )
 
-    with pytest.raises(ValueError, match="audio_num_samples"):
+    with pytest.raises(ValueError, match="audio_duration"):
         encoder.preencode_sample(sample)
     assert processor.events == []
 
@@ -573,5 +612,6 @@ def test_adapter_requires_processor_audio_sizing_settings() -> None:
     processor = NemotronH_Nano_Omni_Reasoning_V3Processor()
     processor.feature_extractor.hop_length = None
 
-    with pytest.raises(ValueError, match="sampling_rate and hop_length"):
-        _encoder(processor)
+    encoder = _encoder(processor)
+    with pytest.raises(ValueError, match="require sampling_rate, hop_length"):
+        encoder.adapter._plan_audio(_audio_ref(torch.zeros(1600)), media_index=0)
