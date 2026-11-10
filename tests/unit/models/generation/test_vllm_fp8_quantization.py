@@ -838,6 +838,41 @@ def test_quantize_mxfp8_weight_restores_grouped_expert_shape(fp8_module, monkeyp
     )
 
 
+def test_quantize_mxfp8_weight_realigns_packed_buffer_views(fp8_module, monkeypatch):
+    """Views into a packed receive buffer at odd byte offsets reach the quantizer aligned."""
+    fp8 = fp8_module
+
+    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
+
+    seen: list[tuple[int, bool]] = []
+
+    def record_alignment_quantize(
+        tensor: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        seen.append((tensor.data_ptr() % 16, tensor.is_contiguous()))
+        rows = tensor.numel() // tensor.shape[-1]
+        return (
+            tensor.reshape(rows, tensor.shape[-1]).to(torch.float8_e4m3fn),
+            torch.ones(rows * (tensor.shape[-1] // 32), dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize", record_alignment_quantize)
+
+    # One element into a packed buffer: a 2-byte offset, contiguous but misaligned.
+    packed = torch.arange(1 + 4 * 64, dtype=torch.bfloat16)
+    weight = packed[1:].view(4, 64)
+    assert weight.data_ptr() % 16 != 0
+
+    value, scale = fp8.quantize_mxfp8_weight(weight)
+
+    assert seen == [(0, True)]
+    assert value.shape == weight.shape
+    assert torch.equal(
+        value.to(torch.bfloat16), weight.to(torch.float8_e4m3fn).to(torch.bfloat16)
+    )
+    assert scale.shape == (4, 2)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     ("is_gated", "intermediate_size", "hidden_size"),
@@ -1632,13 +1667,30 @@ def test_apply_fp8_patches_registers_modelopt_patches_only_for_mxfp8(
         patched_calls.append((path, replacement))
         return FakePatch(path)
 
+    def fake_patch_object(target, attribute, replacement):
+        path = f"{target.__module__}.{target.__qualname__}.{attribute}"
+        patched_calls.append((path, replacement))
+        return FakePatch(path)
+
+    fake_patch.object = fake_patch_object
     monkeypatch.setattr(fp8, "patch", fake_patch)
+    cutedsl_path = None
+    if fp8.cutedsl_mxfp8_moe is not None:
+        cutedsl_path = (
+            f"{fp8.cutedsl_mxfp8_moe.__name__}.FlashInferCuteDSLMxfp8Experts."
+            "process_weights_after_loading"
+        )
+    cutedsl_call = (
+        cutedsl_path,
+        fp8.process_weights_after_loading_cutedsl_mxfp8_experts,
+    )
 
     fp8.apply_fp8_patches(
         None,
         fp8.FP8Config(use_fp8_weights=True, model_parallel_size=1, is_mx=False),
     )
     assert not any("ModelOptMxFp8" in path for path, _replacement in patched_calls)
+    assert cutedsl_call not in patched_calls
     assert all(patcher.started for patcher in fp8.fp8_state.vllm_patches)
 
     fp8.fp8_state = fp8.FP8State()
@@ -1667,12 +1719,30 @@ def test_apply_fp8_patches_registers_modelopt_patches_only_for_mxfp8(
         fp8.FP8Config(use_fp8_weights=True, model_parallel_size=1, is_mx=True),
     )
 
-    expected_mxfp8_calls = [
-        (
+    if hasattr(fp8.vllm_modelopt, "ModelOptMxFp8LinearMethod"):
+        expected_linear_calls = [
+            (
+                "vllm.model_executor.layers.quantization.modelopt."
+                "ModelOptMxFp8LinearMethod.process_weights_after_loading",
+                fp8.process_weights_after_loading_mxfp8_linear,
+            )
+        ]
+    else:
+        # vLLM >= 0.29 builds MXFP8 linears with ModelOptLinearMethod, whose
+        # post-load route_mxfp8_linears_to_refit_override wraps instead.
+        expected_linear_calls = []
+        linear_path = (
             "vllm.model_executor.layers.quantization.modelopt."
-            "ModelOptMxFp8LinearMethod.process_weights_after_loading",
-            fp8.process_weights_after_loading_mxfp8_linear,
-        ),
+            "ModelOptLinearMethod.process_weights_after_loading"
+        )
+        # The replacement must be the routing wrapper, not vLLM's own post-load.
+        assert [
+            replacement.__name__
+            for path, replacement in patched_calls
+            if path == linear_path
+        ] == ["process_mxfp8_linears_for_refit"]
+    expected_mxfp8_calls = [
+        *expected_linear_calls,
         (
             "vllm.model_executor.layers.quantization.modelopt."
             "ModelOptMxFp8FusedMoE.create_weights",
@@ -1691,6 +1761,7 @@ def test_apply_fp8_patches_registers_modelopt_patches_only_for_mxfp8(
     ]
     actual_mxfp8_calls = [call for call in patched_calls if "ModelOptMxFp8" in call[0]]
     assert actual_mxfp8_calls == expected_mxfp8_calls
+    assert (cutedsl_call in patched_calls) == (cutedsl_path is not None)
     assert all(patcher.started for patcher in fp8.fp8_state.vllm_patches)
 
     fp8.fp8_state = fp8.FP8State()
@@ -1711,11 +1782,166 @@ def test_apply_fp8_patches_registers_modelopt_patches_only_for_mxfp8(
         path.endswith("process_weights_after_loading")
         for path, _replacement in patched_calls
     )
+    assert cutedsl_call not in patched_calls
     assert not any("ModelOptMxFp8" in path for path, _replacement in patched_calls)
     assert any(
         "per_token_group_quant_fp8" in path for path, _replacement in patched_calls
     )
     assert all(patcher.started for patcher in fp8.fp8_state.vllm_patches)
+
+
+@pytest.mark.parametrize("projection", ["up_proj", "down_proj"])
+@pytest.mark.parametrize("layout", ["aligned", "misaligned", "strided"])
+def test_nt4_native_refit_quantizes_fused_expert_slabs(
+    fp8_module, monkeypatch, projection, layout
+):
+    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
+
+    fp8 = fp8_module
+    name = f"model.layers.0.moe.experts.{projection}"
+    shape = (2, 32, 64) if projection == "up_proj" else (2, 64, 32)
+    if layout == "misaligned":
+        weight = torch.randn(4097, dtype=torch.bfloat16)[1:].reshape(shape)
+        assert weight.data_ptr() % 16 != 0
+    elif layout == "strided":
+        weight = torch.randn((*shape[:-1], shape[-1] * 2), dtype=torch.bfloat16)[
+            ..., ::2
+        ]
+        assert not weight.is_contiguous()
+    else:
+        weight = torch.randn(shape, dtype=torch.bfloat16)
+
+    experts = fp8.RoutedExperts.__new__(fp8.RoutedExperts)
+    torch.nn.Module.__init__(experts)
+    experts.quant_method = types.SimpleNamespace(mxfp8_backend=object())
+    monkeypatch.setattr(fp8, "get_module_from_param_name", lambda model, key: experts)
+    fp8.global_fp8_config = fp8.FP8Config(is_mx=True)
+    quantizer_inputs = []
+
+    def quantize(aligned_weight):
+        assert aligned_weight.is_contiguous()
+        assert aligned_weight.data_ptr() % 16 == 0
+        quantizer_inputs.append(aligned_weight.clone())
+        return aligned_weight.to(torch.float8_e4m3fn), torch.full(
+            (aligned_weight.shape[0], aligned_weight.shape[1] // 32),
+            127,
+            dtype=torch.uint8,
+        )
+
+    # Keep the shared wrapper real so its alignment and layout checks run.
+    monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize", quantize)
+    result = list(
+        fp8.get_quantized_weight_iterator(
+            [(name, weight)],
+            types.SimpleNamespace(model=object()),
+            refit_with_reload_api=False,
+        )
+    )
+
+    assert [key for key, _ in result] == [name, name + "_scale"]
+    assert result[0][1].shape == shape
+    assert result[0][1].dtype == torch.float8_e4m3fn
+    assert result[1][1].shape == (*shape[:-1], shape[-1] // 32)
+    assert result[1][1].dtype == torch.uint8
+    torch.testing.assert_close(
+        result[0][1].float(), weight.to(torch.float8_e4m3fn).float()
+    )
+    assert len(quantizer_inputs) == 1
+    torch.testing.assert_close(quantizer_inputs[0], weight.reshape(-1, shape[-1]))
+
+
+@pytest.mark.parametrize("case", ["bf16", "ignored", "mtp", "reload"])
+def test_nt4_refit_preserves_unquantized_and_reload_payloads(
+    fp8_module, monkeypatch, case
+):
+    fp8 = fp8_module
+    prefix = "model.mtp" if case == "mtp" else "model"
+    name = f"{prefix}.layers.0.moe.experts.up_proj"
+    weight = torch.ones((2, 32, 64), dtype=torch.bfloat16)
+    experts = fp8.RoutedExperts.__new__(fp8.RoutedExperts)
+    torch.nn.Module.__init__(experts)
+    experts.quant_method = (
+        None if case == "ignored" else types.SimpleNamespace(mxfp8_backend=object())
+    )
+    monkeypatch.setattr(fp8, "get_module_from_param_name", lambda model, key: experts)
+    fp8.global_fp8_config = fp8.FP8Config(is_mx=case != "bf16")
+
+    def unexpected_quantization(weight):
+        pytest.fail("This payload must not be quantized by the NT4 native refit path")
+
+    monkeypatch.setattr(fp8, "quantize_mxfp8_weight", unexpected_quantization)
+    result = list(
+        fp8.get_quantized_weight_iterator(
+            [(name, weight)],
+            types.SimpleNamespace(model=object()),
+            refit_with_reload_api=case == "reload",
+        )
+    )
+    assert len(result) == 1
+    assert result[0][0] == name
+    assert result[0][1] is weight
+
+
+def test_cutedsl_mxfp8_refit_updates_captured_scale_buffers(fp8_module, monkeypatch):
+    from vllm.utils import flashinfer
+
+    def swizzle(scale, **kwargs):
+        return scale.flatten().clone()
+
+    monkeypatch.setattr(
+        flashinfer, "flashinfer_convert_row_major_sf_to_mma_layout", swizzle
+    )
+    layer = types.SimpleNamespace(
+        w13_weight=torch.empty((2, 32, 64), dtype=torch.float8_e4m3fn),
+        w2_weight=torch.empty((2, 64, 32), dtype=torch.float8_e4m3fn),
+        w13_weight_scale=torch.ones((2, 32, 2), dtype=torch.uint8),
+        w2_weight_scale=torch.ones((2, 64, 1), dtype=torch.uint8),
+    )
+    experts = types.SimpleNamespace(_w1_sf=None, _w2_sf=None, _alpha=None)
+    fp8_module.process_weights_after_loading_cutedsl_mxfp8_experts(experts, layer)
+    captured = (experts._w1_sf, experts._w2_sf, experts._alpha)
+    pointers = tuple(tensor.data_ptr() for tensor in captured)
+
+    for w1_value, w2_value in ((7, 9), (11, 13)):
+        layer.w13_weight_scale.fill_(w1_value)
+        layer.w2_weight_scale.fill_(w2_value)
+        fp8_module.process_weights_after_loading_cutedsl_mxfp8_experts(experts, layer)
+        current = (experts._w1_sf, experts._w2_sf, experts._alpha)
+        assert tuple(tensor.data_ptr() for tensor in current) == pointers
+        assert all(old is new for old, new in zip(captured, current))
+        assert torch.all(captured[0] == w1_value)
+        assert torch.all(captured[1] == w2_value)
+        torch.testing.assert_close(captured[2], torch.ones(2))
+
+    monkeypatch.setattr(
+        flashinfer,
+        "flashinfer_convert_row_major_sf_to_mma_layout",
+        lambda scale, **kwargs: scale.flatten()[:-1].clone(),
+    )
+    with pytest.raises(RuntimeError, match="scale layout changed across refits"):
+        fp8_module.process_weights_after_loading_cutedsl_mxfp8_experts(experts, layer)
+
+
+@pytest.mark.parametrize("is_mx,is_bmm", [(True, False), (False, False), (True, True)])
+def test_modelopt_linear_refit_override_routes_only_mxfp8_linears(
+    fp8_module, monkeypatch, is_mx, is_bmm
+):
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
+
+    calls = []
+    monkeypatch.setattr(
+        fp8_module,
+        "process_weights_after_loading_mxfp8_linear",
+        lambda method, layer: calls.append("refit"),
+    )
+    wrapper = fp8_module.route_mxfp8_linears_to_refit_override(
+        lambda method, layer: calls.append("upstream")
+    )
+    method = types.SimpleNamespace(
+        spec=types.SimpleNamespace(weight=kMxfp8Static if is_mx else object())
+    )
+    wrapper(method, types.SimpleNamespace(is_bmm=is_bmm))
+    assert calls == (["refit"] if is_mx and not is_bmm else ["upstream"])
 
 
 def test_get_module_from_param_name_resolves_vllm_025_routed_experts(
@@ -3882,6 +4108,79 @@ def test_prequantized_mxfp8_scale_uses_native_linear_loader_name(
     )
 
     assert loaded == [(f"model.layers.0.mlp.up_proj.{expected_scale_name}", scale)]
+
+
+
+def test_get_module_keeps_unfused_module_named_like_a_packed_shard(fp8_module):
+    """A model-level packed mapping must not redirect a submodule that keeps the shard's name.
+
+    The leaf is remapped to the fused module only where its parent has no module
+    under the original name; otherwise the lookup fails and the weight is refit
+    as BF16 into a quantized layer.
+    """
+
+    class PlainMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.up_proj = torch.nn.Linear(4, 8, bias=False)
+            self.down_proj = torch.nn.Linear(8, 4, bias=False)
+
+    class FusedMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = torch.nn.Linear(4, 16, bias=False)
+            self.down_proj = torch.nn.Linear(8, 4, bias=False)
+
+    class Attn(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv_proj = torch.nn.Linear(4, 12, bias=False)
+            self.indexer = torch.nn.ModuleDict(
+                {
+                    name: torch.nn.Linear(4, 4, bias=False)
+                    for name in ("q_proj", "k_proj")
+                }
+            )
+
+    class Layer(torch.nn.Module):
+        def __init__(self, mlp):
+            super().__init__()
+            self.self_attn = Attn()
+            self.mlp = mlp
+
+    class Decoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([Layer(PlainMLP()), Layer(FusedMLP())])
+
+    class Model(torch.nn.Module):
+        packed_modules_mapping = {
+            "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+            "gate_up_proj": ["gate_proj", "up_proj"],
+        }
+
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="llama")
+            self.model = Decoder()
+
+    model = Model()
+    layers = model.model.layers
+    resolve = fp8_module.get_module_from_param_name
+
+    assert resolve(model, "model.layers.0.mlp.up_proj.weight") is layers[0].mlp.up_proj
+    assert (
+        resolve(model, "model.layers.1.mlp.up_proj.weight")
+        is layers[1].mlp.gate_up_proj
+    )
+    assert (
+        resolve(model, "model.layers.0.self_attn.k_proj.weight")
+        is layers[0].self_attn.qkv_proj
+    )
+    assert (
+        resolve(model, "model.layers.0.self_attn.indexer.k_proj.weight")
+        is layers[0].self_attn.indexer["k_proj"]
+    )
 
 
 def test_deepseek_parameter_names_fall_back_on_legacy_rope_type(

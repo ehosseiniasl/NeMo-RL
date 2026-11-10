@@ -83,12 +83,24 @@ def resolve_module_from_param_name(
             if reversed_mapping.setdefault(original_name, fused_name) != fused_name:
                 ambiguous_shards.add(original_name)
     leaf = module_path[-1]
-    if leaf in reversed_mapping and leaf not in ambiguous_shards:
-        module_path[-1] = reversed_mapping[leaf]
+    # A model-level packed_modules_mapping names the shards of its fused modules,
+    # but other submodules of the same model may keep a module under a shard's
+    # name unfused (a vision tower's gate_up_proj next to a language model's
+    # plain up_proj). Decide the leaf once its parent is known: keep the
+    # original name when the parent has that module, otherwise take the fused
+    # one.
+    fused_leaf = (
+        reversed_mapping[leaf]
+        if leaf in reversed_mapping and leaf not in ambiguous_shards
+        else None
+    )
 
     module_path = deepseek_v4_fp8.remap_packed_module_path(model, module_path)
+    if module_path[-1] != leaf:
+        fused_leaf = None
 
     current_module: torch.nn.Module = model
+    last_index = len(module_path) - 1
     for index, part in enumerate(module_path):
         if isinstance(current_module, MoERunner):
             return ModuleResolution(
@@ -102,6 +114,14 @@ def resolve_module_from_param_name(
             wrapped_model = getattr(current_module, "model", None)
             if wrapped_model is not None and hasattr(wrapped_model, part):
                 current_module = wrapped_model
+        if (
+            index == last_index
+            and fused_leaf is not None
+            and not isinstance(current_module, torch.nn.ModuleList)
+            and not hasattr(current_module, part)
+        ):
+            part = fused_leaf
+            module_path[-1] = fused_leaf
         try:
             if isinstance(current_module, torch.nn.ModuleList):
                 current_module = current_module[int(part)]

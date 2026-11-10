@@ -28,6 +28,7 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization import modelopt as vllm_modelopt
 from vllm.model_executor.utils import replace_parameter
 from vllm.triton_utils import tl, triton
 from vllm.v1.engine.core import EngineCoreProc
@@ -53,6 +54,14 @@ from nemo_rl.models.generation.vllm.quantization.utils import (
     resolve_module_from_param_name,
 )
 from nemo_rl.models.generation.vllm.utils import is_grouped_moe_expert_weight_name
+
+try:
+    # Only vLLM builds with FlashInfer's CuTe-DSL MXFP8 MoE experts ship this.
+    from vllm.model_executor.layers.fused_moe.experts import (
+        flashinfer_cutedsl_mxfp8_moe as cutedsl_mxfp8_moe,
+    )
+except ImportError:
+    cutedsl_mxfp8_moe = None
 
 logger = init_logger(__name__)
 
@@ -207,6 +216,26 @@ def apply_fp8_patches(self, fp8_config):
     # Apply weight-related patches only when using FP8 weights (precision=fp8)
     if global_fp8_config.use_fp8_weights:
         if not global_fp8_config.refit_with_reload_api:
+            if global_fp8_config.is_mx and cutedsl_mxfp8_moe is None:
+                logger.warning(
+                    "FlashInfer CuTe-DSL MXFP8 MoE experts are not available in this "
+                    "vLLM build; skipping the captured-scale refill patch. This is "
+                    "expected for builds without that backend. If it should be there, "
+                    "decode can read stale expert scales after refit."
+                )
+            if global_fp8_config.is_mx and cutedsl_mxfp8_moe is not None:
+                # Native NCCL refit re-runs the experts' post-load scale layout.
+                # Refill the buffers CUDA graphs captured at startup instead of
+                # allocating new ones the graphs never read.
+                # Written against vLLM 0.30.0; re-check the replaced upstream
+                # method (it sets _w1_sf/_w2_sf/_alpha) when bumping vLLM.
+                fp8_state.vllm_patches.append(
+                    patch.object(
+                        cutedsl_mxfp8_moe.FlashInferCuteDSLMxfp8Experts,
+                        "process_weights_after_loading",
+                        process_weights_after_loading_cutedsl_mxfp8_experts,
+                    )
+                )
             # Native reload_weights owns weight materialization and post-load
             # processing; these patches are only needed by the legacy refit path.
             # This patch is used to support torch.compile with vllm parameter
@@ -222,12 +251,25 @@ def apply_fp8_patches(self, fp8_config):
             patcher2 = patch(func2_path, process_weights_after_loading_moe)
             fp8_state.vllm_patches.append(patcher2)
             if global_fp8_config.is_mx:
-                fp8_state.vllm_patches.append(
-                    patch(
-                        "vllm.model_executor.layers.quantization.modelopt.ModelOptMxFp8LinearMethod.process_weights_after_loading",
-                        process_weights_after_loading_mxfp8_linear,
+                # vLLM 0.29 dropped ModelOptMxFp8LinearMethod (MXFP8 linears go
+                # through ModelOptLinearMethod; still so in the pinned 0.30.0),
+                # and starting a patch of a missing class raises in every worker.
+                if hasattr(vllm_modelopt, "ModelOptMxFp8LinearMethod"):
+                    fp8_state.vllm_patches.append(
+                        patch(
+                            "vllm.model_executor.layers.quantization.modelopt.ModelOptMxFp8LinearMethod.process_weights_after_loading",
+                            process_weights_after_loading_mxfp8_linear,
+                        )
                     )
-                )
+                else:
+                    fp8_state.vllm_patches.append(
+                        patch(
+                            "vllm.model_executor.layers.quantization.modelopt.ModelOptLinearMethod.process_weights_after_loading",
+                            route_mxfp8_linears_to_refit_override(
+                                vllm_modelopt.ModelOptLinearMethod.process_weights_after_loading
+                            ),
+                        )
+                    )
                 fp8_state.vllm_patches.append(
                     patch(
                         "vllm.model_executor.layers.quantization.modelopt.ModelOptMxFp8FusedMoE.create_weights",
@@ -624,6 +666,46 @@ def _is_fp8_grouped_moe_expert(name: str, model: Any) -> bool:
     )
 
 
+# Nemotron 4 checkpoints carry each layer's routed experts as two fused slabs
+# without a ``.weight`` suffix: ``*.moe.experts.up_proj`` [E, I, H] and
+# ``*.moe.experts.down_proj`` [E, H, I] (out x in per expert).
+_NT4_FUSED_EXPERT_SUFFIXES = (".moe.experts.up_proj", ".moe.experts.down_proj")
+
+
+def _is_nt4_fused_expert_slab(name: str) -> bool:
+    # MTP weights carry a bare "mtp." prefix on Nemotron 4 (see _is_mtp_weight in
+    # vllm_backend.py, which this mirrors).
+    is_mtp = name.startswith("mtp.") or ".mtp." in name
+    return name.endswith(_NT4_FUSED_EXPERT_SUFFIXES) and not is_mtp
+
+
+def _is_mxfp8_routed_experts(name: str, model: Any) -> bool:
+    """Whether vLLM built the routed experts owning ``name`` with an MXFP8 method."""
+    experts_module = get_module_from_param_name(model, name)
+    quant_method = getattr(experts_module, "quant_method", None)
+    return (
+        isinstance(experts_module, RoutedExperts)
+        and getattr(quant_method, "mxfp8_backend", None) is not None
+    )
+
+
+def _quantize_nt4_fused_expert_slab(
+    name: str, weight: torch.Tensor
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield an NT4 expert slab in vLLM's MXFP8 fused-expert checkpoint format.
+
+    vLLM's NT4 MoE loads MXFP8 experts from ``<slab>`` (E4M3) and
+    ``<slab>_scale`` (E8M0, one byte per 32 input elements); the blocks run along
+    the last (input) dimension of each expert's [out, in] matrix. Note this differs
+    from the ``*_scale_from_checkpoint`` names of the per-expert refit paths: the
+    NT4 slabs are loaded by vLLM's own model loader, not by this module's
+    ``create_weights_mxfp8_moe`` params.
+    """
+    value, scale = quantize_mxfp8_weight(weight.reshape(-1, weight.shape[-1]))
+    yield name, value.reshape(weight.shape)
+    yield name + "_scale", scale.reshape(*weight.shape[:-1], weight.shape[-1] // 32)
+
+
 def quantize_mxfp8_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a checkpoint-layout weight for MXFP8 weight loading and refit.
 
@@ -636,6 +718,11 @@ def quantize_mxfp8_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
         mxfp8_e4m3_quantize,
     )
 
+    # Collective refit hands out views into a packed receive buffer at arbitrary
+    # byte offsets; FlashInfer's CuTe-DSL quantizer requires contiguous input
+    # aligned to 16 bytes. A fresh allocation satisfies both.
+    if weight.data_ptr() % 16 or not weight.is_contiguous():
+        weight = weight.clone(memory_format=torch.contiguous_format)
     value, scale = mxfp8_e4m3_quantize(weight)
     value = value.reshape(weight.shape)
     return canonicalize_mxfp8_refit_output(weight.shape, value, scale)
@@ -686,6 +773,15 @@ def get_quantized_weight_iterator(
                 yield weight_name + "_scale", v
                 continue
 
+
+        if not refit_with_reload_api and _is_nt4_fused_expert_slab(k):
+            # Native NCCL refit loads the slab and scales in place, then the
+            # model-wide post-load pass refreshes the experts' runtime scales.
+            if global_fp8_config.is_mx and _is_mxfp8_routed_experts(k, model):
+                yield from _quantize_nt4_fused_expert_slab(k, v)
+            else:
+                yield k, v
+            continue
         grouped_weight_name = _grouped_expert_weight_name_from_scale(k)
         if grouped_weight_name is not None:
             if global_fp8_config.refit_prequantize and _is_fp8_weight(
@@ -1294,6 +1390,34 @@ def process_weights_after_loading_mxfp8_linear(self, layer) -> None:
     )
 
 
+def route_mxfp8_linears_to_refit_override(
+    original_process_weights_after_loading: Callable[[Any, torch.nn.Module], None],
+) -> Callable[[Any, torch.nn.Module], None]:
+    """Wrap vLLM's ModelOptLinearMethod.process_weights_after_loading for refit.
+
+    vLLM 0.29 (and the pinned 0.30.0) builds MXFP8 linears with the format-agnostic
+    ModelOptLinearMethod, whose post-load hands the layer to the selected kernel:
+    the preferred CuTe-DSL kernel replaces the weight with a transposed [K, N] copy
+    without its weight loader, which the next refit cannot load into, and both
+    FlashInfer kernels replace the checkpoint scale with its swizzled runtime
+    layout. MXFP8 linears go to process_weights_after_loading_mxfp8_linear instead;
+    other formats and MXFP8 BMMs keep vLLM's post-load. (As in smahdavi's NM4
+    MXFP8 pipeline mount.)
+    """
+    # Imported here: kMxfp8Static exists only in the vLLM builds this wraps.
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Static,
+    )
+
+    def process_mxfp8_linears_for_refit(self, layer: torch.nn.Module) -> None:
+        if self.spec.weight == kMxfp8Static and not getattr(layer, "is_bmm", False):
+            process_weights_after_loading_mxfp8_linear(self, layer)
+        else:
+            original_process_weights_after_loading(self, layer)
+
+    return process_mxfp8_linears_for_refit
+
+
 def create_weights_mxfp8_moe(
     self,
     layer: RoutedExperts,
@@ -1880,6 +2004,56 @@ def apply_monolithic_mxfp8_moe(
         routed_scaling_factor=layer.routed_scaling_factor,
     )
     return output[..., :unpadded_hidden_size].contiguous()
+
+
+def process_weights_after_loading_cutedsl_mxfp8_experts(
+    self, layer: torch.nn.Module
+) -> None:
+    """Swizzle CuTe-DSL MXFP8 expert scales into the buffers CUDA graphs captured.
+
+    Upstream allocates new swizzled scales on every call, but graphs captured
+    after the first (startup, dummy-load) call keep its addresses, so after every
+    refit they kept reading the dummy scales: decode ran the routed experts with
+    random scales while eager prefills used the new ones. Build the buffers once
+    and refill them in place afterwards (as in smahdavi's NM4 MXFP8 pipeline mount).
+    """
+    # Imported here: only installed as a patch when the CuTe-DSL experts exist.
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE,
+    )
+    from vllm.utils.flashinfer import flashinfer_convert_row_major_sf_to_mma_layout
+
+    num_experts, intermediate_size, hidden_size = layer.w13_weight.shape
+    _, output_size, w2_input_size = layer.w2_weight.shape
+    w1_sf = flashinfer_convert_row_major_sf_to_mma_layout(
+        layer.w13_weight_scale.data,
+        m=intermediate_size,
+        k=hidden_size,
+        num_groups=num_experts,
+        sf_vec_size=MXFP8_BLOCK_SIZE,
+    )
+    w2_sf = flashinfer_convert_row_major_sf_to_mma_layout(
+        layer.w2_weight_scale.data,
+        m=output_size,
+        k=w2_input_size,
+        num_groups=num_experts,
+        sf_vec_size=MXFP8_BLOCK_SIZE,
+    )
+    if self._w1_sf is None:
+        self._w1_sf, self._w2_sf = w1_sf, w2_sf
+        # MXFP8 has no global scales; the kernels take a per-expert alpha of one.
+        self._alpha = torch.ones(
+            num_experts, dtype=torch.float32, device=layer.w13_weight.device
+        )
+        return
+    for captured, rebuilt in ((self._w1_sf, w1_sf), (self._w2_sf, w2_sf)):
+        if captured.shape != rebuilt.shape or captured.stride() != rebuilt.stride():
+            raise RuntimeError(
+                "CuTe-DSL MXFP8 swizzled scale layout changed across refits: "
+                f"{tuple(captured.shape)}/{captured.stride()} -> "
+                f"{tuple(rebuilt.shape)}/{rebuilt.stride()}"
+            )
+        captured.copy_(rebuilt)
 
 
 def process_weights_after_loading_kv(self, layer) -> None:
