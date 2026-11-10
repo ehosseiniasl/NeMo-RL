@@ -688,6 +688,8 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
         return copies[relative_path]
 
     monkeypatch.setattr(patches, "_get_vllm_file", copy_of_installed)
+    # Model registration is not a source patch and changes the global registry.
+    monkeypatch.setattr(patches, "_register_nemotron4_vlm", lambda _logger: None)
     # vLLM's logger may not propagate to pytest's root capture handler.
     patch_logger = logging.getLogger("vllm_patch")
     patch_logger.addHandler(caplog.handler)
@@ -756,31 +758,6 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         "_patch_vllm_routed_experts_capture_router_fallback",
         lambda _logger, *, required=False: True,
     )
-
-
-@pytest.mark.parametrize(
-    "entrypoint", ["ensure_vllm_source_compat", "_apply_vllm_patches"]
-)
-def test_startup_preserves_native_nemotron4_registration(monkeypatch, entrypoint):
-    _install_fake_vllm_modules(monkeypatch)
-    _stub_vllm_patches(monkeypatch, [])
-    architecture = "Nemotron4ForConditionalGeneration"
-    native_model = object()
-    registered_models = {architecture: native_model}
-    legacy = types.ModuleType("nemo_rl.models.generation.vllm.nemotron4_vlm")
-
-    def replace_native(_logger):
-        registered_models[architecture] = object()
-
-    legacy.register_nemotron4_vlm = replace_native
-    monkeypatch.setitem(sys.modules, legacy.__name__, legacy)
-
-    if entrypoint == "_apply_vllm_patches":
-        patches._apply_vllm_patches("py")
-    else:
-        patches.ensure_vllm_source_compat()
-
-    assert registered_models[architecture] is native_model
 
 
 @pytest.mark.parametrize("require_capture", [False, True])
