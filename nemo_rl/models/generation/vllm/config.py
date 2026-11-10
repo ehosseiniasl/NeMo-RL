@@ -163,6 +163,12 @@ class VllmSpecificArgs(TypedDict):
     refit_with_reload_api: NotRequired[bool]
     # A filepath that can be imported to register a vLLM reasoning parser
     reasoning_parser_plugin: NotRequired[str]
+    # Token id that closes an assistant turn in the chat template. The HTTP
+    # server's chat-prefix splice locates turn boundaries by counting it; it
+    # defaults to the tokenizer's eos_token_id, which is wrong for tokenizers
+    # whose eos_token the template never emits (Nemotron 4: eos_token </s> = 2,
+    # turns end with <|im_end|> = 11).
+    prefix_splice_eos_token_id: NotRequired[int | None]
 
 
 # Read by the removed Nemotron-H fp32 LM-head source patch. Rejected in configs
