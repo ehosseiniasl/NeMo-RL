@@ -225,6 +225,7 @@ def test_setup_sft_dataloader_calls_current_loader_api(restored: bool) -> None:
     worker._is_replica_leader = MagicMock(return_value=True)
     worker._sft_loader = None
     worker._sft_processor = object()
+    worker.mimo_runtime = None
     data_config = {
         "train": {"path": "/dataset", "split": "train", "virtual_epoch_length": 8},
         "energon": EnergonLoaderConfig(model_family="qwen"),
@@ -251,6 +252,7 @@ def test_setup_sft_dataloader_calls_current_loader_api(restored: bool) -> None:
             only_unmask_final=False,
             restored_state=state,
             sequence_length_pad_multiple=8,
+            single_owner=False,
         )
         build_loader.assert_called_once_with(
             data_config=data_config,
@@ -264,6 +266,10 @@ def test_setup_sft_dataloader_calls_current_loader_api(restored: bool) -> None:
             placement_fingerprint="placement",
             only_unmask_final=False,
             sequence_length_pad_multiple=8,
+            mimo_role=None,
+            pixel_transport_dtype=None,
+            mimo_encoder_shard=None,
+            encoder_media_split_frame_weight=None,
         )
         if restored:
             build_loader.return_value.load_state_dict.assert_called_once_with(state)

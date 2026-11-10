@@ -796,7 +796,7 @@ class NemotronMultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             "sound_clips": PackedTensor(
                 sound_clips,
                 dim_to_pack=0,
-                pad_to_max_shape=True,
+                preprocess_mode="pad_to_max_shape",
             ),
             "sound_length": PackedTensor(
                 torch.tensor(valid_lengths, dtype=torch.long),

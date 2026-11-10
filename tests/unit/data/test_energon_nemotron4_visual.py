@@ -30,12 +30,13 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
 )
 from nemo_rl.data.energon.multimodal.types import MediaRef
 
-pytestmark = pytest.mark.mcore
+pytestmark = [pytest.mark.mcore, pytest.mark.usefixtures("energon_worker_context")]
 
 
 @pytest.fixture
 def adapter() -> _NemotronVisualProcessorAdapter:
     processor = SimpleNamespace(
+        image_token_id=18,
         tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda token: 18),
         apply_chat_template=lambda *args, **kwargs: "",
         image_processor=SimpleNamespace(

@@ -21,6 +21,47 @@ from nemo_rl.data.energon.config import EnergonLoaderConfig
 
 
 @pytest.mark.mcore
+@pytest.mark.parametrize(
+    "packing_options,expected",
+    [(None, 8), ({}, 8), ({"sequence_length_pad_multiple": 4}, 4)],
+)
+def test_task_encoder_preserves_loader_padding_unless_packing_overrides_it(
+    monkeypatch: pytest.MonkeyPatch,
+    packing_options: dict[str, int] | None,
+    expected: int,
+) -> None:
+    from nemo_rl.data.energon import sft_dataloader as module
+
+    task_encoder = (
+        {}
+        if packing_options is None
+        else {
+            "packing": {
+                "name": "greedy_knapsack",
+                "buffer_size": 10,
+                "options": packing_options,
+            }
+        }
+    )
+    config = EnergonLoaderConfig(model_family="qwen", task_encoder=task_encoder)
+    monkeypatch.setattr(
+        module.TASK_ENCODER_REGISTRY,
+        "resolve_configured",
+        Mock(return_value=lambda **kwargs: SimpleNamespace(**kwargs)),
+    )
+    encoder = module._task_encoder(
+        loader_config=config,
+        adapter=object(),
+        include_source_ids=True,
+        max_sequence_length=128,
+        tokenizer=object(),
+        only_unmask_final=False,
+        sequence_length_pad_multiple=8,
+    )
+    assert encoder.sequence_length_pad_multiple == expected
+
+
+@pytest.mark.mcore
 @pytest.mark.parametrize("cap", [None, 1, 2])
 def test_task_encoder_packing_cap_limits_actual_bin_membership(
     monkeypatch: pytest.MonkeyPatch, cap: int | None

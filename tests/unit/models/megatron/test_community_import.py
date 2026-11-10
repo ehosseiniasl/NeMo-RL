@@ -37,7 +37,7 @@ def _ensure_package(monkeypatch, name: str) -> ModuleType:
     if "." in name:
         parent_name, child_name = name.rsplit(".", 1)
         parent_module = _ensure_package(monkeypatch, parent_name)
-        setattr(parent_module, child_name, module)
+        monkeypatch.setattr(parent_module, child_name, module, raising=False)
 
     return module
 
@@ -72,7 +72,9 @@ def _load_community_import_module(monkeypatch):
     monkeypatch.setitem(sys.modules, "nemo_rl.models.policy", nemo_policy)
 
     module_name = "nemo_rl.models.megatron.community_import"
-    sys.modules.pop(module_name, None)
+    parent_module = importlib.import_module("nemo_rl.models.megatron")
+    monkeypatch.setattr(parent_module, "community_import", None, raising=False)
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
     return importlib.import_module(module_name)
 
 
@@ -83,14 +85,16 @@ def _install_runtime_stubs_for_hf_import(monkeypatch):
     parallel_state = ModuleType("megatron.core.parallel_state")
     parallel_state.model_parallel_is_initialized = lambda: False
     monkeypatch.setitem(sys.modules, "megatron.core.parallel_state", parallel_state)
-    core_module.parallel_state = parallel_state
+    monkeypatch.setattr(core_module, "parallel_state", parallel_state, raising=False)
 
     rerun_state_machine = ModuleType("megatron.core.rerun_state_machine")
     rerun_state_machine.destroy_rerun_state_machine = lambda: None
     monkeypatch.setitem(
         sys.modules, "megatron.core.rerun_state_machine", rerun_state_machine
     )
-    core_module.rerun_state_machine = rerun_state_machine
+    monkeypatch.setattr(
+        core_module, "rerun_state_machine", rerun_state_machine, raising=False
+    )
 
     tensor_parallel = ModuleType("megatron.core.tensor_parallel")
     tensor_parallel.model_parallel_cuda_manual_seed = lambda seed: None
@@ -102,7 +106,35 @@ def _install_runtime_stubs_for_hf_import(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "megatron.core.tensor_parallel.random", tensor_parallel_random
     )
-    core_module.tensor_parallel = tensor_parallel
+    monkeypatch.setattr(core_module, "tensor_parallel", tensor_parallel, raising=False)
+
+
+@pytest.mark.parametrize(
+    "name", ["parallel_state", "rerun_state_machine", "tensor_parallel"]
+)
+def test_runtime_stubs_restore_parent_attributes(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    core_module = _ensure_package(monkeypatch, "megatron.core")
+    original = ModuleType(f"megatron.core.{name}")
+    monkeypatch.setattr(core_module, name, original, raising=False)
+    with monkeypatch.context() as scoped:
+        _install_runtime_stubs_for_hf_import(scoped)
+        assert getattr(core_module, name) is not original
+    assert getattr(core_module, name) is original
+
+
+def test_vision_recompute_overrides_are_yielded_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_community_import_module(monkeypatch)
+    controls = {
+        "recompute_vision": True,
+        "vision_recompute_granularity": "full",
+        "vision_recompute_method": "uniform",
+        "vision_recompute_num_layers": 4,
+    }
+    assert list(module.iter_vlm_config_overrides(controls)) == list(controls.items())
 
 
 def test_iter_vlm_config_overrides_yields_super35_runtime_values(monkeypatch):

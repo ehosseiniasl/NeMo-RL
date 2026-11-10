@@ -454,10 +454,10 @@ class TestBindSocketInRange:
         assert mock_sock.bind.call_count == 4
 
     def test_single_port_range(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            port = _bind_socket_in_range(s, 12010, 12011)
-            assert port == 12010
+        sock = MagicMock(spec=socket.socket)
+        port = _bind_socket_in_range(sock, 12010, 12011)
+        assert port == 12010
+        sock.bind.assert_called_once_with(("", 12010))
 
     def test_exhaustive_selection_skips_excluded_ports(self, monkeypatch):
         mock_sock = MagicMock()
@@ -593,20 +593,21 @@ class TestGetFreeConsecutivePortsLocal:
                 14850, 14900, consecutive=1, start_port=15000
             )
 
-    def test_block_fits_exactly_against_high_boundary(self):
+    def test_block_fits_exactly_against_high_boundary(self, monkeypatch):
         # high is exclusive: a block whose last port is high-1 must still fit.
         n = 4
+        socks = [MagicMock(spec=socket.socket) for _ in range(n)]
+        socket_factory = MagicMock(side_effect=socks)
+        monkeypatch.setattr(virtual_cluster.socket, "socket", socket_factory)
+
         base = _get_free_consecutive_ports_local(14900, 14900 + n, consecutive=n)
+
         assert base == 14900
-        socks = []
-        try:
-            for offset in range(n):
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.bind(("", base + offset))
-                socks.append(s)
-        finally:
-            for s in socks:
-                s.close()
+        assert socket_factory.call_count == n
+        for offset, sock in enumerate(socks):
+            sock.bind.assert_called_once_with(("", base + offset))
+            sock.listen.assert_called_once_with(1)
+            sock.close.assert_called_once_with()
 
     def test_rejects_non_positive_consecutive(self):
         with pytest.raises(AssertionError, match="consecutive must be >= 1"):

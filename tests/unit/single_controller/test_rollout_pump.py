@@ -22,7 +22,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 import ray
@@ -62,6 +62,8 @@ from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome
 from nemo_rl.experience.rollout_reassembler import FinalizedGroup
+
+from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 from nemo_rl.experience.rollout_recovery import (
     RolloutRecoveryLedger,
     RolloutRecoveryState,
@@ -2338,6 +2340,14 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
 ) -> None:
     committed = outcome == "committed"
 
+    class _RecoveryBuffer(_RecordingBuffer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.aborted_group_ids: list[str] = []
+
+        def abort(self, group_id: str) -> None:
+            self.aborted_group_ids.append(group_id)
+
     class _RecoveryCaptureManager:
         def __init__(self) -> None:
             self.recovery_ledger = RolloutRecoveryLedger()
@@ -2401,7 +2411,16 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         ) -> Any:
             del prompt, target_step, inflight_registry
             assert self.recovery_ledger.get_group(lineage_group_id)
-            return SimpleNamespace(group_id=lineage_group_id), {}
+            return ReassemblyRequest(
+                group_id=lineage_group_id,
+                rollout_ids=("rollout-0",),
+                canonical_sample_ids=("canonical-0",),
+                receipts=({"manifest": [{"staging_key": "staging-0"}]},),
+                rewards=(0.0,),
+                fallback_weight_version=0,
+                prompt_idx=7,
+                mask_sample=(False,),
+            ), {}
 
     async def _main() -> None:
         manager = _RecoveryCaptureManager()
@@ -2415,11 +2434,19 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         )
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
-            token_capture=SimpleNamespace(min_valid_fraction_per_group=0.5),
+            token_capture=SimpleNamespace(
+                min_valid_fraction_per_group=0.5,
+                staging_partition="staging",
+            ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
-        ctrl._buffer = _RecordingBuffer()
+        ctrl._buffer = _RecoveryBuffer()
         ctrl._rollout_manager = manager
+        ctrl._rollout_recovery_ledger = manager.recovery_ledger
+        ctrl._partition_id = "canonical"
+        ctrl._call_dp = AsyncMock()
+        ctrl._finalizer_metrics_by_group = {}
+        ctrl._finalizer_rewards_by_group = {}
         ctrl._sampler = WindowedSampler(None, max_staleness_versions=1)
         ctrl._dataloader = [
             BatchedDataDict(
@@ -2474,6 +2501,25 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         # Only a quality rejection spends the dropped-prompt budget; a
         # structural finalizer drop is not this prompt's failure.
         assert manager.finalizer_dropped_prompts == int(outcome == "below_threshold")
+        if outcome == "below_threshold":
+            ctrl._call_dp.assert_has_awaits(
+                [
+                    call(
+                        "clear_samples",
+                        sample_ids=["canonical-0"],
+                        partition_id="canonical",
+                    ),
+                    call(
+                        "clear_samples",
+                        sample_ids=["staging-0"],
+                        partition_id="staging",
+                    ),
+                ]
+            )
+            assert len(ctrl._buffer.aborted_group_ids) == 1
+        else:
+            ctrl._call_dp.assert_not_awaited()
+            assert ctrl._buffer.aborted_group_ids == []
         assert ctrl._rollout_exhausted.is_set()
 
     asyncio.run(_main())

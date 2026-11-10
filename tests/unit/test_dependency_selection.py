@@ -11,10 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Selection contracts for the shared vLLM + Gym shard."""
+"""Selection contracts for dependency-specific unit tests."""
 
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -27,11 +27,19 @@ def config_for(*flags):
 
 @pytest.fixture
 def dependency_items(request, monkeypatch):
+    megatron = ModuleType("megatron")
+    megatron_core = ModuleType("megatron.core")
+    megatron.core = megatron_core
+    monkeypatch.setitem(sys.modules, "megatron", megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", megatron_core)
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "nemo_gym", SimpleNamespace(config_types=object()))
     items = []
     for name, markers in [
         ("base", []),
+        ("mcore", ["mcore"]),
+        ("mcore_gated", ["mcore", "hf_gated"]),
+        ("mcore_vllm", ["mcore", "vllm"]),
         ("vllm", ["vllm"]),
         ("gym", ["nemo_gym"]),
         ("both", ["vllm", "nemo_gym"]),
@@ -51,6 +59,10 @@ def dependency_items(request, monkeypatch):
     "flags,expected",
     [
         ((), ["base"]),
+        (("--include-mcore",), ["base", "mcore"]),
+        (("--include-mcore", "--hf-gated"), ["base", "mcore", "mcore_gated"]),
+        (("--mcore-only",), ["mcore"]),
+        (("--mcore-only", "--hf-gated"), ["mcore", "mcore_gated"]),
         (("--vllm-only",), ["vllm"]),
         (("--nemo-gym-only",), ["gym"]),
         (("--vllm-only", "--nemo-gym-only"), ["both"]),
@@ -60,6 +72,15 @@ def dependency_items(request, monkeypatch):
 def test_dependency_lane_selection(dependency_items, flags, expected):
     pytest_collection_modifyitems(config_for(*flags), dependency_items)
     assert [item.name for item in dependency_items] == expected
+
+
+@pytest.mark.parametrize("flag", ["--mcore-only", "--include-mcore"])
+def test_mcore_selection_requires_dependency(
+    dependency_items: list[pytest.Function], monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    monkeypatch.setitem(sys.modules, "megatron.core", None)
+    with pytest.raises(ImportError, match="Cannot run mcore tests"):
+        pytest_collection_modifyitems(config_for(flag), dependency_items)
 
 
 @pytest.mark.parametrize(

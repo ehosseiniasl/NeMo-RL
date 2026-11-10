@@ -23,7 +23,7 @@ import pytest
 pytest.importorskip("megatron.energon")
 pytest.importorskip("megatron.core")
 
-pytestmark = pytest.mark.mcore
+pytestmark = [pytest.mark.mcore, pytest.mark.usefixtures("energon_worker_context")]
 
 import torch
 from PIL import Image
@@ -63,8 +63,31 @@ class _FakeTokenizer:
     pad_token_id = 0
     model_input_names = ["input_ids", "attention_mask"]
     unk_token_id = -1
-    _special_ids = {"<image>": 803}
+    _special_ids = {
+        "<image>": 803,
+        "<so_embedding>": 801,
+        "<|im_start|>": 11,
+        "<|im_end|>": 12,
+        "user": 20,
+        "assistant": 21,
+        "\n": 22,
+    }
     _pattern = re.compile("(" + "|".join(map(re.escape, _special_ids)) + ")")
+
+    def __init__(self) -> None:
+        self.rendered_texts: list[str] = []
+
+    def encode(self, text: str, **kwargs: object) -> list[int]:
+        return self(text, **kwargs)["input_ids"][0].tolist()
+
+    def apply_chat_template(self, messages: list[dict], **kwargs: object) -> str:
+        assert kwargs["tokenize"] is False
+        rendered = "".join(
+            f"<|im_start|>{message['role']}\n{message.get('content', '')}<|im_end|>\n"
+            for message in messages
+        )
+        self.rendered_texts.append(rendered)
+        return rendered
 
     def convert_tokens_to_ids(self, token):
         return self._special_ids.get(token, self.unk_token_id)
@@ -79,7 +102,7 @@ class _FakeTokenizer:
             if part in self._special_ids:
                 ids.append(self._special_ids[part])
             else:
-                ids.extend(ord(character) % 251 + 1 for character in part)
+                ids.extend(ord(character) + 1000 for character in part)
         token_ids = torch.tensor(
             [ids],
             dtype=torch.long,
@@ -97,6 +120,7 @@ class _FakeVisualProcessor:
     min_num_patches = 1
     max_num_patches = 4_096
     max_model_len = 4_096
+    video_target_num_patches = 1_024
 
     def _compute_target_patches(self, image, tokens_available):
         assert tokens_available > 0
@@ -118,6 +142,7 @@ class NemotronH_Nano_Omni_Reasoning_V3Processor:
     name_or_path = "fake-nemotron-omni"
 
     def __init__(self) -> None:
+        self.tokenizer = _FakeTokenizer()
         self.visual_calls: list[tuple[str, object]] = []
 
     def apply_chat_template(self, messages, **kwargs):
@@ -179,6 +204,8 @@ def _metadata(
     values = {
         "processed_height": height,
         "processed_width": width,
+        "height": height,
+        "width": width,
     }
     if num_tiles is not None:
         values["num_tiles"] = num_tiles
@@ -186,6 +213,8 @@ def _metadata(
         values["sampled_num_frames"] = sampled_num_frames
     if sampled_fps is not None:
         values["sampled_fps"] = sampled_fps
+        if sampled_num_frames is not None:
+            values["video_duration"] = sampled_num_frames / sampled_fps
     return freeze_media_metadata(values)
 
 
@@ -196,6 +225,7 @@ def _sample(
     return CanonicalSFTSample(
         __key__="nemotron-0",
         __restore_key__=("nemotron-0",),
+        __subflavors__={},
         messages=[
             {"role": "user", "content": content},
             {"role": "assistant", "content": "done"},
@@ -231,7 +261,7 @@ def test_loader_hf_adapter_builds_nemotron_visual_adapter() -> None:
         max_sequence_length=4_096,
         add_bos=False,
         add_eos=False,
-        add_generation_prompt=True,
+        add_generation_prompt=False,
     )
 
     encoder = NemotronMultiModalTaskEncoder(
@@ -244,7 +274,7 @@ def test_loader_hf_adapter_builds_nemotron_visual_adapter() -> None:
     assert isinstance(encoder.adapter, NemotronMultiModalProcessorAdapter)
     assert encoder.adapter.processor is processor
     assert encoder.adapter.max_sequence_length == 4_096
-    assert encoder.adapter.add_generation_prompt is True
+    assert encoder.adapter.add_generation_prompt is False
     assert encoder.decoder is None
 
 
@@ -281,11 +311,10 @@ def test_assistant_thinking_trace_is_normalized_before_tokenization() -> None:
     sample = _sample("question", [])
     sample.messages[1]["content"] = "<think>  reason  </think>  answer"
 
-    preencoded = encoder.preencode_sample(sample)
+    encoder.preencode_sample(sample)
 
     assert (
-        "<think>\nreason\n</think>\n\nanswer"
-        in preencoded.message_log[1]["content"][0]["text"]
+        "<think>\nreason\n</think>\n\nanswer" in processor.tokenizer.rendered_texts[-1]
     )
 
 
@@ -380,7 +409,7 @@ def test_wds_image_bytes_are_decoded_only_after_selection() -> None:
 def test_wds_video_bytes_are_decoded_only_after_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nemo_rl.data.energon.multimodal.task_encoders import nemotron_visual
+    from nemo_rl.data.energon.multimodal.task_encoders import media
 
     processor = NemotronH_Nano_Omni_Reasoning_V3Processor()
     encoder = _encoder(processor)
@@ -393,7 +422,7 @@ def test_wds_video_bytes_are_decoded_only_after_selection(
     )
     decode_calls: list[tuple[object, str]] = []
     monkeypatch.setattr(
-        nemotron_visual,
+        media,
         "decode_selected_av_bytes",
         lambda value, *, modality: decode_calls.append((value, modality)) or decoded,
     )

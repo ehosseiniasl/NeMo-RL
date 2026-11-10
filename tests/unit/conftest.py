@@ -13,11 +13,11 @@
 # limitations under the License.
 import json
 import os
-import random
 import time
 import unittest.mock
 from datetime import datetime
 from io import StringIO
+from tempfile import TemporaryDirectory
 from typing import Callable, TypedDict
 
 import pytest
@@ -44,6 +44,12 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help="Run ONLY mcore tests (combine with --hf-gated to include mcore+hf_gated tests)",
+    )
+    parser.addoption(
+        "--include-mcore",
+        action="store_true",
+        default=False,
+        help="Include mcore tests alongside ordinary tests; retain other dependency filters",
     )
     parser.addoption(
         "--automodel-only",
@@ -81,6 +87,7 @@ def pytest_collection_modifyitems(config, items):
     """Modify test collection to skip tests based on markers unless explicitly requested."""
     run_hf_gated = config.getoption("--hf-gated")
     run_mcore_only = config.getoption("--mcore-only")
+    include_mcore = config.getoption("--include-mcore")
     run_automodel_only = config.getoption("--automodel-only")
     run_vllm_only = config.getoption("--vllm-only")
     run_sglang_only = config.getoption("--sglang-only")
@@ -124,7 +131,7 @@ def pytest_collection_modifyitems(config, items):
         ]
 
     # Filter by mcore marker
-    if run_mcore_only:
+    if run_mcore_only or include_mcore:
         # Validate that megatron.core is available
         try:
             import megatron.core  # noqa: F401
@@ -133,9 +140,10 @@ def pytest_collection_modifyitems(config, items):
                 "Cannot run mcore tests: megatron.core is not available.\n"
                 "Please run tests with: uv run --extra mcore --group test pytest ..."
             )
+    if run_mcore_only:
         # Include only mcore tests
         new_items = [item for item in new_items if item.get_closest_marker("mcore")]
-    else:
+    elif not include_mcore:
         # Exclude mcore tests by default
         new_items = [item for item in new_items if not item.get_closest_marker("mcore")]
 
@@ -449,20 +457,25 @@ def ray_gpu_monitor(init_ray_cluster):
 ####################################
 
 
-def _setup_distributed(rank, world_size, port, backend="nccl"):
+def _setup_distributed(
+    rank: int, world_size: int, init_method: str, backend: str = "nccl"
+) -> None:
     """Initialize the distributed environment for a test (internal use only)"""
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)  # Use the same port for all processes
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
 
-    # Initialize the process group
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
-    # Set the device for this process
-    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        backend=backend,
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+    )
 
 
-def _cleanup_distributed():
+def _cleanup_distributed() -> None:
     """Clean up the distributed environment after a test (internal use only)"""
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 @pytest.fixture
@@ -493,22 +506,22 @@ def distributed_test_runner():
                 f"Not enough GPUs available. Need {world_size}, got {torch.cuda.device_count()}"
             )
 
-        # Generate a single random port in the main process
-        port = random.randint(10000, 20000)
-
-        # Run the test on multiple processes
-        mp.spawn(
-            _distributed_test_wrapper,
-            args=(test_fn, world_size, port, backend),
-            nprocs=world_size,
-            join=True,
-        )
+        # All spawned ranks share this node's filesystem. A fresh, nonexistent
+        # FileStore path avoids competing with other jobs for a rendezvous port.
+        with TemporaryDirectory(prefix="nemo-rl-distributed-") as rendezvous_dir:
+            init_method = f"file://{rendezvous_dir}/store"
+            mp.spawn(
+                _distributed_test_wrapper,
+                args=(test_fn, world_size, init_method, backend),
+                nprocs=world_size,
+                join=True,
+            )
 
     return run_distributed_test
 
 
 def _distributed_test_wrapper(
-    rank: int, test_fn: Callable, world_size: int, port: int, backend: str
+    rank: int, test_fn: Callable, world_size: int, init_method: str, backend: str
 ) -> None:
     """Wrapper function that sets up the distributed environment before running the test function.
     Internal use only - use distributed_test_runner fixture instead.
@@ -517,22 +530,18 @@ def _distributed_test_wrapper(
         rank: Process rank
         test_fn: The test function to run
         world_size: Total number of processes
-        port: Port to use for distributed communication
+        init_method: Unique file rendezvous shared by this test's processes
         backend: PyTorch distributed backend to use
     """
     try:
         # Setup the distributed environment
-        _setup_distributed(rank, world_size, port, backend=backend)
+        _setup_distributed(rank, world_size, init_method, backend=backend)
 
         # Run the actual test function
         test_fn(rank, world_size)
 
-        # Clean up
+    finally:
         _cleanup_distributed()
-    except Exception as e:
-        print(f"Error in rank {rank}: {e}")
-        _cleanup_distributed()
-        raise
 
 
 @pytest.fixture
