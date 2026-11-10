@@ -3036,35 +3036,8 @@ def setup_model_and_optimizer(
 
     mixed_precision_wrapper = Float16Module
     if policy_cfg["megatron_cfg"]["freeze_moe_router"]:
-
-        def freeze_moe_router(megatron_model):
-            if not isinstance(megatron_model, list):
-                megatron_model = [megatron_model]
-            for model_module in megatron_model:
-                # Handle both wrapped (Float16Module) and unwrapped models
-                if isinstance(model_module, Float16Module):
-                    model_module = model_module.module
-                # Handle VLM models
-                if hasattr(model_module, "thinker"):
-                    model_module = model_module.thinker
-                # NemotronVLModel / NemotronOmniModel wrap the GPT under
-                # `.llava_model.language_model`; unwrap that layer first so the
-                # generic `.language_model.decoder.layers` walk below finds the
-                # MoE router.
-                if getattr(model_module, "llava_model", None) is not None and hasattr(
-                    model_module.llava_model, "language_model"
-                ):
-                    model_module = model_module.llava_model
-                if hasattr(model_module, "language_model"):
-                    model_module = model_module.language_model
-                # Shortcut blocks nest the MLP under moe_layer.
-                # Recurse within the decoder, preserving the existing MTP scope.
-                for layer in model_module.decoder.modules():
-                    if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
-                        layer.mlp.router.weight.requires_grad = False
-
         mixed_precision_wrapper = MoEFloat16Module
-        pre_wrap_hook.extend([freeze_moe_router])
+        pre_wrap_hook.extend([freeze_moe_router_weights])
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:
@@ -3438,6 +3411,39 @@ def _validate_mimo_encoder_media_split(
         )
 
 
+def freeze_moe_router_weights(megatron_model: Any) -> Any:
+    """Freeze language decoder router weights before distributed wrapping."""
+    original_model = megatron_model
+    if not isinstance(megatron_model, list):
+        megatron_model = [megatron_model]
+    for model_module in megatron_model:
+        # Handle both wrapped (Float16Module) and unwrapped models
+        if isinstance(model_module, Float16Module):
+            model_module = model_module.module
+        # Handle VLM models
+        if hasattr(model_module, "thinker"):
+            model_module = model_module.thinker
+        # NemotronVLModel / NemotronOmniModel wrap the GPT under
+        # `.llava_model.language_model`; unwrap that layer first so the
+        # generic `.language_model.decoder.layers` walk below finds the
+        # MoE router.
+        if getattr(model_module, "llava_model", None) is not None and hasattr(
+            model_module.llava_model, "language_model"
+        ):
+            model_module = model_module.llava_model
+        if hasattr(model_module, "language_model"):
+            model_module = model_module.language_model
+        if model_module is None:
+            continue
+        # Shortcut blocks nest the MLP under moe_layer.
+        # Recurse within the decoder, preserving the existing MTP scope.
+        for layer in model_module.decoder.modules():
+            if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
+                layer.mlp.router.weight.requires_grad = False
+
+    return original_model
+
+
 def configure_megatron_mimo(
     policy_cfg: PolicyConfig,
     megatron_cfg: ConfigContainer,
@@ -3502,6 +3508,9 @@ def configure_megatron_mimo(
         name: bool(getattr(standard_provider, "freeze_vision_projection", False))
         for name in encoder_module_names
     }
+
+    if policy_cfg["megatron_cfg"].get("freeze_moe_router"):
+        mimo_provider.register_pre_wrap_hook(freeze_moe_router_weights)
 
     megatron_cfg.model = mimo_provider
     megatron_mimo_runtime_config_update(megatron_cfg)
