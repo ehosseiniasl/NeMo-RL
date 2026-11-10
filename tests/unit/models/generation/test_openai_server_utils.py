@@ -208,3 +208,20 @@ def test_replace_prefix_tokens_qwen3_think_shift_picks_assistant_eos_not_user_eo
 
     assert result == [11, 12, 99, 99, 99, 55, 2, 70, 71, 2, 40, 41]
     assert 70 in result and 71 in result
+
+
+def test_nt4_turn_boundary_override_preserves_rollout_tokens() -> None:
+    from nemo_rl.models.generation.openai_server_utils import splice_prefix_tokens
+
+    class Tokenizer:
+        eos_token_id = 2
+
+    rollout = [101, 11, 777, 11]
+    result = splice_prefix_tokens(
+        tokenizer=Tokenizer(),
+        model_prefix_token_ids=rollout,
+        template_prefix_token_ids=[101, 11, 888, 11],
+        template_token_ids=[101, 11, 888, 11, 300, 301],
+        eos_token_id=11,
+    )
+    assert result.token_ids == rollout + [300, 301]

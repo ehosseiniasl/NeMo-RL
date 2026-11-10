@@ -366,11 +366,15 @@ class NeMoRLOpenAIServingMixin:
         if isinstance(request, NeMoRLChatCompletionRequest):
             # The request's SamplingParams carry it to the engine client.
             request._template_reasoning_ended = rendered.reasoning_ended
+        # Explicit NT4 boundary overrides default stop/EOS matching.
+        splice_eos_token_id = host.cfg["vllm_cfg"].get("prefix_splice_eos_token_id")
         plan = await prepare_prompt(
             rendered,
             resolve_prefix=host._resolve_admission_prefix,
-            turn_end_token_ids=turn_end_token_ids(
-                self._model_stop_token_ids, self.renderer.tokenizer
+            turn_end_token_ids=(
+                turn_end_token_ids(self._model_stop_token_ids, self.renderer.tokenizer)
+                if splice_eos_token_id is None
+                else frozenset({splice_eos_token_id})
             ),
             max_model_len=self.model_config.max_model_len,
             # /tokenize counts a prompt of any length, so only chat calls clamp.
