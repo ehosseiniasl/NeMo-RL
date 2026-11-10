@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import functools
 import gc
 import inspect
 import logging
@@ -275,6 +276,34 @@ def _log_effective_quantization_ignore_patterns(
         "ignore", []
     )
     print(f"NRL_MXFP8_EFFECTIVE_IGNORE={effective_ignore}")
+
+
+def _wrap_mtp_quantization_hf_overrides(
+    vllm_kwargs: dict[str, Any], mtp_enabled: bool
+) -> None:
+    """Forward ``quantization_config`` to an MTP draft model, in place.
+
+    The MTP draft inherits the target's quantization method, but vLLM forwards
+    only callable HF overrides to it. When MTP is enabled and the dict
+    ``hf_overrides`` holds a non-empty ``quantization_config``, replace the dict
+    with a picklable callable that applies the overrides to the target and only
+    ``quantization_config`` to the draft. Otherwise leave ``vllm_kwargs`` as is.
+    """
+    hf_overrides = vllm_kwargs.get("hf_overrides")
+    if not (
+        mtp_enabled
+        and isinstance(hf_overrides, dict)
+        and hf_overrides.get("quantization_config")
+    ):
+        return
+    # Defer this import because fp8 loads the optional vLLM backend.
+    from nemo_rl.models.generation.vllm.quantization.fp8 import (
+        apply_mtp_quantization_hf_overrides,
+    )
+
+    vllm_kwargs["hf_overrides"] = functools.partial(
+        apply_mtp_quantization_hf_overrides, copy.deepcopy(hf_overrides)
+    )
 
 
 def _configure_nvfp4_pertoken_engine_kwargs(
@@ -788,6 +817,7 @@ class BaseVllmGenerationWorker:
         )
         _validate_worker_extension_cls(vllm_kwargs, default_worker_extension_cls)
         _log_effective_quantization_ignore_patterns(self.cfg["vllm_cfg"], vllm_kwargs)
+        _wrap_mtp_quantization_hf_overrides(vllm_kwargs, self._mtp_speculative_enabled)
         llm_kwargs = dict(
             model=self.model_name,
             served_model_name=self.model_name,

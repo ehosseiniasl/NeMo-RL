@@ -16,6 +16,7 @@ import os
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, get_args
 from unittest.mock import patch
@@ -25,6 +26,7 @@ import torch
 from accelerate import init_empty_weights
 from transformers import AutoConfig, AutoModel, DeepseekV3Config, PretrainedConfig
 from vllm import envs
+from vllm.config.speculative import MTPModelTypes
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
@@ -544,6 +546,56 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
         "hf_overrides": {"quantization_config": fp8_block_quant_kwargs},
     }
     return vllm_kwargs
+
+
+def _update_nested_hf_config(
+    config: PretrainedConfig | dict[str, Any], overrides: dict[str, Any]
+) -> None:
+    """Merge nested HF config fields with vLLM's dict-override semantics."""
+    for key, value in overrides.items():
+        current = (
+            config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+        )
+        if isinstance(value, dict) and isinstance(current, (PretrainedConfig, dict)):
+            _update_nested_hf_config(current, value)
+        elif isinstance(config, dict):
+            config[key] = deepcopy(value)
+        else:
+            setattr(config, key, deepcopy(value))
+
+
+def apply_mtp_quantization_hf_overrides(
+    overrides: dict[str, Any], hf_config: PretrainedConfig
+) -> PretrainedConfig:
+    """Apply target overrides, forwarding only quantization to an MTP draft.
+
+    vLLM forwards callable overrides to the draft after converting its model
+    type and architecture to MTP. Dict overrides stay target-only. The draft
+    inherits the target's quantization method and needs its config, including
+    exclusions, even when all draft weights are left unquantized. Other target
+    overrides must not overwrite the draft's MTP configuration.
+
+    ``overrides`` must contain ``quantization_config``; the worker only binds
+    this function when it does. Bind this module-level function with
+    functools.partial so vLLM can pickle the callable for engine subprocesses.
+
+    Note: vLLM applies callable overrides inside ``get_config``, before its rope
+    patching, while dict overrides were applied after it. Nested keys such as
+    ``text_config.rope_parameters`` are therefore now patched afterwards.
+    """
+    if hf_config.model_type in get_args(MTPModelTypes):
+        hf_config.quantization_config = deepcopy(overrides["quantization_config"])
+        return hf_config
+
+    # Top-level dict values replace existing dictionaries; nested HF configs
+    # are merged recursively, as in vLLM's ModelConfig._apply_dict_overrides.
+    for key, value in overrides.items():
+        current = getattr(hf_config, key, None)
+        if isinstance(value, dict) and isinstance(current, PretrainedConfig):
+            _update_nested_hf_config(current, value)
+        else:
+            setattr(hf_config, key, deepcopy(value))
+    return hf_config
 
 
 def is_fp8_model(vllm_config):

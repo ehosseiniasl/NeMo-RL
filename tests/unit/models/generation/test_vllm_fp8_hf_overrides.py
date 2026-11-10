@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for merging fp8 kwargs with user-supplied hf_overrides.
+"""Regression tests for fp8 ``hf_overrides`` handling in the vLLM worker.
+
+Covers merging fp8 kwargs with user-supplied hf_overrides, and forwarding
+``quantization_config`` to an MTP draft model through a callable override.
+
+Merging fp8 kwargs with user-supplied hf_overrides:
 
 The fp8 path returns a nested ``hf_overrides`` (holding ``quantization_config``).
 A naive ``vllm_kwargs.update(fp8_kwargs)`` shallow-merges and clobbers any
@@ -21,11 +26,19 @@ silently reverted (#2188), and re-fixed (#2904). These tests pin the merge
 behavior so it cannot regress a third time.
 """
 
+import copy
+import functools
+import pickle
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
+from transformers import PretrainedConfig
 
 from nemo_rl.models.generation.vllm.vllm_worker import (
     _log_effective_quantization_ignore_patterns,
     _merge_fp8_kwargs,
+    _wrap_mtp_quantization_hf_overrides,
 )
 
 
@@ -192,3 +205,184 @@ def test_vllm_keeps_target_dict_overrides_out_of_draft_model():
     )
 
     assert draft_hf_overrides is SpeculativeConfig.hf_config_override
+
+
+@pytest.fixture
+def mtp_hf_overrides() -> functools.partial:
+    # Load the optional vLLM backend only when these tests run.
+    from nemo_rl.models.generation.vllm.quantization.fp8 import (
+        apply_mtp_quantization_hf_overrides,
+    )
+
+    return functools.partial(
+        apply_mtp_quantization_hf_overrides,
+        {
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MXFP8",
+                "ignore": ["mtp.*", "lm_head"],
+            },
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "num_nextn_predict_layers": 7,
+            "max_position_embeddings": 8192,
+            "text_config": {
+                "hidden_size": 128,
+                "rope_parameters": {"factor": 2.0},
+            },
+        },
+    )
+
+
+@pytest.mark.vllm
+def test_mtp_callable_preserves_target_override_semantics(
+    mtp_hf_overrides: functools.partial,
+) -> None:
+    target = PretrainedConfig(
+        model_type="nemotron_h",
+        architectures=["OriginalModel"],
+        text_config=PretrainedConfig(
+            hidden_size=64,
+            num_hidden_layers=2,
+            rope_parameters={"rope_type": "linear", "factor": 1.0},
+        ),
+        quantization_config={"stale": True},
+    )
+    original_overrides = copy.deepcopy(mtp_hf_overrides.args[0])
+
+    assert mtp_hf_overrides(target) is target
+    assert target.architectures == ["NemotronHForCausalLM"]
+    assert target.num_nextn_predict_layers == 7
+    assert target.max_position_embeddings == 8192
+    assert target.text_config.hidden_size == 128
+    assert target.text_config.num_hidden_layers == 2
+    assert target.text_config.rope_parameters == {"rope_type": "linear", "factor": 2.0}
+    assert target.quantization_config == original_overrides["quantization_config"]
+    target.quantization_config["ignore"].append("target.only")
+    assert mtp_hf_overrides.args[0] == original_overrides
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_mtp_draft_receives_only_quantization_overrides(
+    mtp_hf_overrides: functools.partial, multimodal: bool
+) -> None:
+    from vllm.config.speculative import SpeculativeConfig
+
+    original = PretrainedConfig(
+        model_type="nemotron_h",
+        architectures=["NemotronHForCausalLM"],
+        num_nextn_predict_layers=1,
+        max_position_embeddings=4096,
+    )
+    if multimodal:
+        original = PretrainedConfig(
+            model_type="nemotron_h_omni",
+            architectures=["NemotronH_Omni_Reasoning_V3"],
+            text_config=original,
+        )
+    expected_draft = SpeculativeConfig.hf_config_override(copy.deepcopy(original))
+    expected_draft.quantization_config = copy.deepcopy(
+        mtp_hf_overrides.args[0]["quantization_config"]
+    )
+
+    # Engine subprocesses must be able to deserialize the composed callable.
+    compose = SpeculativeConfig.compose_draft_hf_overrides(mtp_hf_overrides)
+    draft = pickle.loads(pickle.dumps(compose))(original)
+
+    assert draft.to_dict() == expected_draft.to_dict()
+    assert draft.model_type == "nemotron_h_mtp"
+    assert draft.architectures == ["NemotronHMTPModel"]
+    assert draft.n_predict == 1
+    assert draft.max_position_embeddings == 4096
+    draft.quantization_config["ignore"].append("draft.only")
+    assert mtp_hf_overrides.args[0]["quantization_config"]["ignore"] == [
+        "mtp.*",
+        "lm_head",
+    ]
+
+
+@pytest.mark.vllm
+def test_mtp_exclusions_survive_quant_config_loading(
+    mtp_hf_overrides: functools.partial,
+) -> None:
+    from vllm.config import LoadConfig
+    from vllm.config.speculative import SpeculativeConfig
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+    from vllm.model_executor.model_loader.weight_utils import get_quant_config
+
+    compose = SpeculativeConfig.compose_draft_hf_overrides(mtp_hf_overrides)
+    draft = compose(
+        PretrainedConfig(
+            model_type="nemotron_h",
+            architectures=["NemotronHForCausalLM"],
+            num_nextn_predict_layers=1,
+        )
+    )
+    # No checkpoint path: loading must use the propagated config, not fall
+    # back to searching the BF16 checkpoint for a quantization config file.
+    model_config = SimpleNamespace(
+        quantization="modelopt_mxfp8",
+        quantization_config=None,
+        hf_config=draft,
+        hf_overrides=compose,
+    )
+    quant_config = get_quant_config(model_config, LoadConfig())
+
+    assert quant_config.get_name() == "modelopt_mxfp8"
+    assert quant_config.is_layer_excluded("mtp.layers.0.mlp.experts")
+    assert not quant_config.is_layer_excluded("model.layers.0.mlp.experts")
+    assert isinstance(
+        quant_config.get_quant_method(Mock(spec=LinearBase), "mtp.layers.0.eh_proj"),
+        UnquantizedLinearMethod,
+    )
+
+
+@pytest.mark.parametrize(
+    "mtp_enabled, hf_overrides",
+    [
+        (False, {"quantization_config": {"quant_method": "modelopt"}}),
+        (True, None),
+        (True, {}),
+        (True, {"quantization_config": {}}),
+        (True, {"max_position_embeddings": 8192}),
+        (True, lambda config: config),
+    ],
+)
+def test_wrap_mtp_hf_overrides_leaves_kwargs_unchanged(
+    mtp_enabled: bool, hf_overrides
+) -> None:
+    vllm_kwargs = {"hf_overrides": hf_overrides}
+    expected = copy.copy(vllm_kwargs)
+
+    _wrap_mtp_quantization_hf_overrides(vllm_kwargs, mtp_enabled)
+
+    assert vllm_kwargs == expected
+    assert vllm_kwargs["hf_overrides"] is hf_overrides
+
+
+def test_wrap_mtp_hf_overrides_ignores_missing_hf_overrides() -> None:
+    vllm_kwargs: dict = {}
+
+    _wrap_mtp_quantization_hf_overrides(vllm_kwargs, True)
+
+    assert vllm_kwargs == {}
+
+
+@pytest.mark.vllm
+def test_wrap_mtp_hf_overrides_binds_picklable_partial() -> None:
+    from nemo_rl.models.generation.vllm.quantization.fp8 import (
+        apply_mtp_quantization_hf_overrides,
+    )
+
+    overrides = {"quantization_config": {"quant_method": "modelopt", "ignore": ["a"]}}
+    vllm_kwargs = {"hf_overrides": overrides}
+
+    _wrap_mtp_quantization_hf_overrides(vllm_kwargs, True)
+
+    wrapped = vllm_kwargs["hf_overrides"]
+    assert isinstance(wrapped, functools.partial)
+    assert wrapped.func is apply_mtp_quantization_hf_overrides
+    assert wrapped.args == (overrides,)
+    assert wrapped.args[0] is not overrides
+    assert pickle.loads(pickle.dumps(wrapped)).args == wrapped.args
