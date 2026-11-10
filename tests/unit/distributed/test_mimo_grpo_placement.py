@@ -226,6 +226,17 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(gen.node_resource_constraints, expected_gen)
         self.assertIsNone(train.segment_size)
         self.assertIsNone(gen.segment_size)
+        # Ray beside a judge component has one block, which does not encode
+        # separate encoder/language fleets. Preserve ordinary placement.
+        cfg.cluster.segment_size = None
+        for counts in ({}, {0: 9}):
+            with self.subTest(node_blocks=counts):
+                ns["get_node_block_counts"] = lambda: counts
+                train, gen, _ = ns["_build_clusters"](cfg)
+                self.assertIsNone(train.node_resource_constraints)
+                self.assertIsNone(gen.node_resource_constraints)
+                self.assertEqual(train.bundle_ct_per_node_list, [4] * 5)
+                self.assertEqual(gen.bundle_ct_per_node_list, [4] * 4)
         cfg.policy["megatron_cfg"] = {}
         cfg.cluster.segment_size = None
         train, gen, _ = ns["_build_clusters"](cfg)

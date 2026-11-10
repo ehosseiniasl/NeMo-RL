@@ -1280,7 +1280,8 @@ def setup(
         inference_node_resource_constraints = None
         inference_segment_size = None
         mimo = (policy_config.get("megatron_cfg") or {}).get("mimo")
-        if mimo is not None and get_node_block_counts():
+        # One node block carries no encoder/language split: place as usual.
+        if mimo is not None and len(get_node_block_counts()) > 1:
             if train_gpus_per_node != inference_gpus_per_node:
                 raise ValueError(
                     "MIMO node-block placement requires separate full-node fleets."

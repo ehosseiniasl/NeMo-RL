@@ -530,7 +530,9 @@ def _build_clusters(
     inference_segment_size = None
     teacher_topology = None
     mimo = (master_config.policy.get("megatron_cfg") or {}).get("mimo")
-    if mimo is not None and get_node_block_counts():
+    # One node block (all Ray nodes in one Slurm component, e.g. Ray beside a
+    # judge component) carries no encoder/language split: place as usual.
+    if mimo is not None and len(get_node_block_counts()) > 1:
         if teacher_nodes or train_gpus_per_node != inference_gpus_per_node:
             raise ValueError(
                 "MIMO node-block placement requires full-node policy/generation fleets "
