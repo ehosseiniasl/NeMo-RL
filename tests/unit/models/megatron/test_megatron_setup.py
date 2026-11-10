@@ -3469,6 +3469,34 @@ class TestCreateCheckpointConfig:
             == BridgeCheckpointConfig.async_ckpt_use_cpu_shm
         )
 
+    def test_fully_parallel_load_is_forwarded(self, tmp_path):
+        """fully_parallel_load reaches Bridge's CheckpointConfig when set."""
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        checkpoint_config = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            str(tmp_path / "weights"),
+            str(tmp_path / "optimizer"),
+            ckpt_cfg={"fully_parallel_load": False},
+        )
+
+        # The call site sets True for every run; the YAML knob has to win, or a
+        # resume keeps the dp_cp shard exchange that hung at 192 ranks.
+        assert checkpoint_config.fully_parallel_load is False
+
+    def test_absent_fully_parallel_load_stays_parallel(self, tmp_path):
+        """Omitting fully_parallel_load leaves the load parallel, as before."""
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        checkpoint_config = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            str(tmp_path / "weights"),
+            str(tmp_path / "optimizer"),
+            ckpt_cfg={},
+        )
+
+        assert checkpoint_config.fully_parallel_load is True
+
     def test_absent_ckpt_assume_constant_structure_uses_bridge_default(self, tmp_path):
         """ckpt_assume_constant_structure is omitted unless set in YAML."""
         from megatron.bridge.training.config import (
@@ -5553,6 +5581,64 @@ class TestSetupReferenceModelState:
         captured = capsys.readouterr()
         assert "Reference model loaded" in captured.out
         mock_clear_global_router_replay_instances.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("ckpt_cfg", "expected"),
+        [
+            pytest.param({"fully_parallel_load": False}, False, id="yaml-opts-out"),
+            pytest.param({"fully_parallel_load": True}, True, id="yaml-opts-in"),
+            pytest.param({}, True, id="absent-keeps-call-site-default"),
+            pytest.param(None, True, id="no-checkpoint-block"),
+        ],
+    )
+    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
+    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
+    @patch("nemo_rl.models.megatron.setup.GlobalState")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.checkpoint_exists")
+    @patch("nemo_rl.models.megatron.setup.clear_global_router_replay_instances")
+    @patch("nemo_rl.models.megatron.setup.load_checkpoint")
+    @patch("nemo_rl.models.megatron.setup.HAVE_FSDP2", False)
+    def test_reference_load_honours_fully_parallel_load(
+        self,
+        mock_load_checkpoint,
+        mock_clear_global_router_replay_instances,
+        mock_checkpoint_exists,
+        mock_get_model,
+        mock_global_state,
+        mock_init_ckpt_context,
+        mock_pg_collection,
+        ckpt_cfg,
+        expected,
+    ):
+        """The reference load reads the same YAML knob as the policy load.
+
+        Bridge wraps this load in the same FullyParallelLoadStrategyWrapper over the
+        same dp_cp group, so a run that sets the knob to escape that shard exchange
+        has to escape it here too.
+        """
+        from nemo_rl.models.megatron.setup import setup_reference_model_state
+
+        mock_global_state.return_value = MagicMock()
+        mock_megatron_cfg = MagicMock()
+        mock_megatron_cfg.dist.use_torch_fsdp2 = False
+        mock_model = MagicMock()
+        mock_model.state_dict.return_value = {"layer1.weight": torch.tensor([1.0])}
+        mock_get_model.return_value = [mock_model]
+        mock_checkpoint_exists.return_value = True
+
+        megatron_cfg: dict[str, Any] = {"freeze_moe_router": False}
+        if ckpt_cfg is not None:
+            megatron_cfg["checkpoint"] = ckpt_cfg
+
+        setup_reference_model_state(
+            config={"megatron_cfg": megatron_cfg},
+            megatron_cfg=mock_megatron_cfg,
+            pretrained_path="/path/to/pretrained",
+        )
+
+        ref_checkpoint_config = mock_init_ckpt_context.call_args[0][0]
+        assert ref_checkpoint_config.fully_parallel_load is expected
 
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")

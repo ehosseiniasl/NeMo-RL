@@ -442,6 +442,12 @@ class MegatronCheckpointConfig(TypedDict, total=False):
     # checkpoint files on load (nemo_rl/models/megatron/ckpt_parallel_read.py); 1 = off.
     parallel_read_threads: int
 
+    # NeMo RL pins this to True at the call site; Megatron-LM's own default is
+    # False. Set False to skip the dp_cp shard exchange on load and have every
+    # rank read its own shards from the checkpoint. Applies to both the policy
+    # load and the reference-model load.
+    fully_parallel_load: bool
+
 
 class MegatronConfig(TypedDict):
     enabled: Literal[True]
