@@ -29,6 +29,7 @@ import os
 import pickle
 import sys
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from datetime import timedelta
 from pathlib import Path
@@ -5248,10 +5249,126 @@ class TestHandleModelImport:
         mock_ps.destroy_model_parallel.assert_not_called()
 
 
+def _check_router_freeze_hook(
+    hook: Callable[[Any], None],
+    *,
+    freeze_enabled: bool,
+    vlm: bool,
+    model_list: bool,
+) -> None:
+    """Exercise the registered hook with real parameters and an optimizer step."""
+
+    def container(**children: torch.nn.Module) -> torch.nn.Module:
+        module = torch.nn.Module()
+        for name, child in children.items():
+            module.add_module(name, child)
+        return module
+
+    chunks = []
+    projections = []
+    mlps_by_chunk = []
+    backbone_weights = []
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(123)
+        for _ in range(2):
+            mlps = [
+                container(
+                    router=torch.nn.Linear(4, 3),
+                    experts=torch.nn.Linear(3, 2, bias=False),
+                )
+                for _ in range(4)
+            ]
+            for mlp in mlps:
+                mlp.router.register_buffer("expert_bias", torch.zeros(3))
+            projection = torch.nn.Linear(4, 4)
+            language_model = container(
+                decoder=container(
+                    layers=torch.nn.ModuleList(
+                        [
+                            container(mlp=mlps[0]),
+                            # A shortcut block owns the MoE transformer layer.
+                            container(
+                                compute_layer=torch.nn.Identity(),
+                                moe_layer=container(mlp=mlps[1]),
+                            ),
+                            container(inner_layer=container(mlp=mlps[2])),
+                            container(mlp=torch.nn.Linear(4, 4)),
+                        ]
+                    )
+                ),
+                input_projection=projection,
+                mtp=container(
+                    layers=torch.nn.ModuleList(
+                        [container(mtp_model_layer=container(mlp=mlps[3]))]
+                    )
+                ),
+            )
+            chunks.append(
+                container(language_model=language_model) if vlm else language_model
+            )
+            projections.append(projection)
+            mlps_by_chunk.append(mlps)
+            backbone_weights.extend(mlp.router.weight for mlp in mlps[:3])
+
+    if model_list:
+        hook(chunks)
+    else:
+        for chunk in chunks:
+            hook(chunk)
+
+    frozen_ids = (
+        {id(weight) for weight in backbone_weights} if freeze_enabled else set()
+    )
+    parameters = [parameter for chunk in chunks for parameter in chunk.parameters()]
+    for chunk_index, chunk in enumerate(chunks):
+        for name, parameter in chunk.named_parameters():
+            assert parameter.requires_grad == (id(parameter) not in frozen_ids), (
+                f"chunk {chunk_index}: {name}"
+            )
+
+    optimizer = torch.optim.SGD(
+        [parameter for parameter in parameters if parameter.requires_grad],
+        lr=0.1,
+        weight_decay=0.1,
+    )
+    optimizer_ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    assert not frozen_ids.intersection(optimizer_ids)
+    before = {id(parameter): parameter.detach().clone() for parameter in parameters}
+
+    inputs = torch.arange(28, dtype=torch.float32).reshape(7, 4) / 28
+    loss = sum(
+        mlp.experts(mlp.router(projection(inputs)).softmax(dim=-1)).square().mean()
+        for projection, mlps in zip(projections, mlps_by_chunk)
+        for mlp in mlps
+    )
+    loss.backward()
+    for weight in backbone_weights:
+        assert (weight.grad is None) == freeze_enabled
+    for projection, mlps in zip(projections, mlps_by_chunk):
+        assert projection.weight.grad is not None
+        assert projection.weight.grad.abs().sum() > 0
+        for mlp in mlps:
+            assert mlp.experts.weight.grad is not None
+            assert mlp.experts.weight.grad.abs().sum() > 0
+            # Gate bias and expert-bias policy are unchanged by weight freezing.
+            assert mlp.router.bias.grad is not None
+            assert torch.equal(mlp.router.expert_bias, torch.zeros(3))
+        assert mlps[3].router.weight.grad is not None  # MTP remains trainable.
+
+    optimizer.step()
+    for weight in backbone_weights:
+        assert torch.equal(weight, before[id(weight)]) == freeze_enabled
+    for mlps in mlps_by_chunk:
+        assert not torch.equal(mlps[3].router.weight, before[id(mlps[3].router.weight)])
+
+
 @pytest.mark.mcore
 class TestSetupModelAndOptimizer:
     """Tests for setup_model_and_optimizer function."""
 
+    @pytest.mark.parametrize("freeze_enabled", [False, True])
+    @pytest.mark.parametrize("vlm", [False, True])
+    @pytest.mark.parametrize("model_list", [False, True])
     @patch("nemo_rl.models.megatron.setup.classify_gtp_remat_chains")
     @patch("nemo_rl.models.megatron.setup.configure_gtp_remat")
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
@@ -5266,10 +5383,8 @@ class TestSetupModelAndOptimizer:
     @patch("nemo_rl.models.megatron.setup.MoEFloat16Module")
     @patch("torch.distributed.all_reduce")
     @patch("torch.distributed.barrier")
-    @patch("torch.tensor")
     def test_setup_with_param_sync_and_frozen_moe_router(
         self,
-        mock_tensor,
         mock_barrier,
         mock_all_reduce,
         mock_custom_float16,
@@ -5284,6 +5399,9 @@ class TestSetupModelAndOptimizer:
         mock_pg_collection,
         mock_configure_gtp,
         mock_classify_gtp,
+        freeze_enabled: bool,
+        vlm: bool,
+        model_list: bool,
     ):
         """Test setup_model_and_optimizer with MoE router freezing."""
         from nemo_rl.models.megatron.setup import setup_model_and_optimizer
@@ -5315,15 +5433,11 @@ class TestSetupModelAndOptimizer:
         mock_scheduler = MagicMock()
         mock_setup_optimizer.return_value = (mock_optimizer, mock_scheduler)
 
-        mock_tensor_instance = MagicMock()
-        mock_tensor_instance.item.return_value = 0.0
-        mock_tensor.return_value = mock_tensor_instance
-
         mock_checkpoint_exists.return_value = False
 
         policy_cfg = {
             "megatron_cfg": {
-                "freeze_moe_router": True,  # Enable MoE router freezing
+                "freeze_moe_router": freeze_enabled,
             }
         }
 
@@ -5333,11 +5447,14 @@ class TestSetupModelAndOptimizer:
         calls.attach_mock(mock_classify_gtp, "classify")
         calls.attach_mock(mock_setup_optimizer, "optimizer")
 
-        result = setup_model_and_optimizer(
-            policy_cfg=policy_cfg,
-            megatron_cfg=mock_megatron_cfg,
-            load_optimizer=True,
-        )
+        # Only the initialization timing tensor requires CUDA. Keep real tensor
+        # construction available for the hook's CPU autograd/optimizer checks.
+        with patch("torch.tensor", return_value=torch.zeros(1)):
+            result = setup_model_and_optimizer(
+                policy_cfg=policy_cfg,
+                megatron_cfg=mock_megatron_cfg,
+                load_optimizer=True,
+            )
 
         assert [call[0] for call in calls.mock_calls] == [
             "configure",
@@ -5352,8 +5469,14 @@ class TestSetupModelAndOptimizer:
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
         assert call_kwargs["use_layer_wise_distributed_optimizer"] is True
-        # Check that pre_wrap_hook is not empty when freeze_moe_router is True
-        assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
+        hooks = call_kwargs["pre_wrap_hook"]
+        assert len(hooks) == int(freeze_enabled)
+        _check_router_freeze_hook(
+            hooks[0] if freeze_enabled else lambda model: None,
+            freeze_enabled=freeze_enabled,
+            vlm=vlm,
+            model_list=model_list,
+        )
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
