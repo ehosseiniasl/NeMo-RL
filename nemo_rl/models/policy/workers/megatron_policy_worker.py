@@ -126,8 +126,12 @@ from nemo_rl.models.megatron.pipeline_parallel import (
     broadcast_tensors_from_last_stage,
 )
 from nemo_rl.models.megatron.router_replay import (
+    format_router_replay_agreement,
+    pop_router_replay_agreement,
+    router_replay_agreement_enabled,
     router_replay_enabled,
     router_replay_layout,
+    validate_router_replay_instances,
 )
 from nemo_rl.models.megatron.setup import (
     _distributed_timeout_minutes,
@@ -1252,6 +1256,15 @@ class MegatronPolicyWorkerImpl(
         log_gpu_memory_diagnostics(
             label="after_model_setup", worker_type="MegatronPolicyWorker"
         )
+        if self._router_replay_enabled:
+            replay_model = self._router_replay_model()
+            if replay_model is not None:
+                # One line per router-holding rank: each one passed the check.
+                log.info(
+                    "[r3] rank %d: %d MoE routers replay rollout routes",
+                    self.rank,
+                    validate_router_replay_instances(replay_model),
+                )
 
         # Set the param sync function for the model if needed
         if param_sync_func is not None:
@@ -2491,19 +2504,70 @@ class MegatronPolicyWorkerImpl(
         state["global_valid_seqs"] = global_valid_seqs
         state["global_valid_toks"] = global_valid_toks
 
-        losses_reduced = megatron_mimo_forward_backward(
-            model=self.model,
-            data_iterator=data_iterator,
-            num_microbatches=num_microbatches,
-            seq_length=forward_length,
-            mbs=micro_batch_size,
-            mimo_runtime=self.mimo_runtime,
-            post_processing_fn=post_processing_fn,
-            sampling_params=self.sampling_params,
-            global_valid_seqs=global_valid_seqs,
-            global_valid_toks=global_valid_toks,
+        use_router_replay = self._use_mimo_router_replay(
+            data, stage="train", require=True
         )
+        with maybe_r3_trace_stage("train", enabled=use_router_replay):
+            losses_reduced = megatron_mimo_forward_backward(
+                model=self.model,
+                data_iterator=data_iterator,
+                num_microbatches=num_microbatches,
+                seq_length=forward_length,
+                mbs=micro_batch_size,
+                mimo_runtime=self.mimo_runtime,
+                post_processing_fn=post_processing_fn,
+                sampling_params=self.sampling_params,
+                global_valid_seqs=global_valid_seqs,
+                global_valid_toks=global_valid_toks,
+                use_router_replay=use_router_replay,
+                router_replay_train=True,
+            )
+        if use_router_replay and router_replay_agreement_enabled():
+            self._log_mimo_router_replay_agreement("train")
         state["mimo_losses_reduced"] = list(losses_reduced or [])
+
+    def _router_replay_model(self) -> Optional[Any]:
+        """The module whose routers replay rollout routes; None on encoder ranks."""
+        if self.mimo_runtime is None:
+            return self.model
+        # Keep Bridge's experimental MIMO utilities out of ordinary Megatron imports.
+        from megatron.bridge.training.megatron_mimo_parallel_utils import (
+            unwrap_megatron_mimo_model,
+        )
+
+        return unwrap_megatron_mimo_model(self.model).language_model
+
+    def _log_mimo_router_replay_agreement(self, stage: str) -> None:
+        """Log how often the routers' own top-k matched the replayed routes.
+
+        Agreement (``NRL_R3_AGREEMENT``) is measured on the MIMO path only: the
+        non-MIMO forward passes no generated-token mask, so it records nothing.
+        Every rank resets its sums; one rank per data-parallel lane logs its
+        context-parallel shard.
+        """
+        replay_model = self._router_replay_model()
+        if replay_model is None:
+            return
+        agreement = pop_router_replay_agreement(replay_model)
+        assert self.mimo_runtime is not None
+        if agreement and self.mimo_runtime.local_pg_collection.tp_cp.rank() == 0:
+            log.info(format_router_replay_agreement(stage, agreement))
+
+    def _use_mimo_router_replay(
+        self, data: Optional[BatchedDataDict[Any]], *, stage: str, require: bool
+    ) -> bool:
+        """Whether this MIMO rank replays rollout routes for ``stage``.
+
+        Only language ranks hold routers; encoder ranks run no MoE layer.
+        """
+        if not self._router_replay_enabled or data is None:
+            return False
+        assert self.mimo_runtime is not None
+        if self.mimo_runtime.active_module_name != MIMO_LANGUAGE_MODULE_KEY:
+            return False
+        return _should_use_router_replay(
+            enabled=True, data=data, stage=stage, require=require
+        )
 
     def _mimo_dataless_forward_length(self, sequence_length: int) -> int:
         """The forward length for a rank the controller handed no batch.
@@ -3273,6 +3337,7 @@ class MegatronPolicyWorkerImpl(
             return self._get_logprobs_mimo(
                 data=data,
                 micro_batch_size=micro_batch_size,
+                require_router_replay=require_router_replay,
                 num_microbatches=num_microbatches,
                 sequence_length=sequence_length,
                 split_encoder_media=split_encoder_media,
@@ -3517,6 +3582,7 @@ class MegatronPolicyWorkerImpl(
         *,
         data: Optional[BatchedDataDict[Any]],
         micro_batch_size: Optional[int],
+        require_router_replay: bool,
         num_microbatches: Optional[int],
         sequence_length: Optional[int],
         split_encoder_media: bool = False,
@@ -3602,17 +3668,24 @@ class MegatronPolicyWorkerImpl(
                 "use_fused_linear_logprobs", False
             ),
         )
-        list_of_logprobs = megatron_mimo_forward_backward(
-            model=self.model,
-            data_iterator=mb_iterator,
-            num_microbatches=num_microbatches,
-            seq_length=forward_length,
-            mbs=mbs,
-            mimo_runtime=self.mimo_runtime,
-            post_processing_fn=logprobs_post_processor,
-            forward_only=True,
-            sampling_params=self.sampling_params,
+        use_router_replay = self._use_mimo_router_replay(
+            data, stage="prev-logprob", require=require_router_replay
         )
+        with maybe_r3_trace_stage("prev-logprob", enabled=use_router_replay):
+            list_of_logprobs = megatron_mimo_forward_backward(
+                model=self.model,
+                data_iterator=mb_iterator,
+                num_microbatches=num_microbatches,
+                seq_length=forward_length,
+                mbs=mbs,
+                mimo_runtime=self.mimo_runtime,
+                post_processing_fn=logprobs_post_processor,
+                forward_only=True,
+                sampling_params=self.sampling_params,
+                use_router_replay=use_router_replay,
+            )
+        if use_router_replay and router_replay_agreement_enabled():
+            self._log_mimo_router_replay_agreement("prev-logprob")
 
         if is_language_rank:
             padded = []

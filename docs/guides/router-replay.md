@@ -4,6 +4,10 @@ Router Replay, or R3, records MoE router choices made during rollout generation 
 
 Router Replay is disabled by default. It is not needed for dense models. The current NeMo RL integration supports MoE policy training on the Megatron and Automodel backends with vLLM rollout generation, and Megatron policy training with Megatron Inference (MInf) generation through the SingleController token-capture path. Other inference/generation backends are not wired into Router Replay.
 
+On the Megatron MIMO path replay runs on the language model's routers for the
+training and prev-logprob forwards; reference logprobs do not replay. Sequence
+parallelism on the MIMO language model is not supported with Router Replay yet.
+
 ## Configuration
 
 Set `policy.router_replay.enabled=true` in the training config:
@@ -13,6 +17,13 @@ policy:
   router_replay:
     enabled: true
 ```
+
+The Megatron policy must run the unfused router. Set
+`policy.megatron_cfg.moe_router_fusion: false`; Megatron's fused top-k kernel
+never calls the replay hook, so config validation rejects
+`router_replay.enabled: true` together with `moe_router_fusion: true`. A
+`megatron_bridge` checkpoint carries its own value when the recipe omits the key,
+so model setup also rejects a checkpoint that turns fusion on.
 
 ### vLLM generation
 
@@ -85,6 +96,7 @@ The variables below apply to the Megatron policy only; the automodel policy alwa
 | --- | --- | --- |
 | `NRL_ROUTER_REPLAY_EXCLUDE_MTP` | `1` | Skip routers under MCore MTP layers. Set to `0` to include MTP routers in replay. |
 | `NRL_ROUTER_REPLAY_VALIDATE` | `0` | Validate replay tensors before Megatron installs them, rejecting partially missing routes, duplicate top-k expert IDs, and out-of-range expert IDs. |
+| `NRL_R3_AGREEMENT` | `0` | Log, per step and stage, the fraction of replayed experts the router's own top-k also picks, split into prompt and generated (trained) tokens. Megatron MIMO path only; one line per data-parallel lane. |
 | `NRL_R3_TRACE` | `0` | Master switch for R3 JSONL trace emission. |
 | `NRL_R3_TRACE_STEPS` | `1` | Number of training steps to trace. |
 | `NRL_R3_TRACE_SAMPLES` | `2` | Number of samples with full tensor previews. |

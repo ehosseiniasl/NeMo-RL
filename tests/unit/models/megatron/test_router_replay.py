@@ -159,6 +159,28 @@ def test_validate_router_replay_config_rejects_unsupported_generation_backend():
         validate_router_replay_config(config)
 
 
+@pytest.mark.parametrize("fusion", [True, False, None], ids=["on", "off", "unset"])
+@pytest.mark.mcore
+def test_validate_router_replay_config_rejects_router_fusion(fusion):
+    """The fused top-k kernel bypasses the replay hook, so replay must refuse it."""
+    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+
+    megatron_cfg = {"enabled": True}
+    if fusion is not None:
+        megatron_cfg["moe_router_fusion"] = fusion
+    config = {
+        "router_replay": {"enabled": True},
+        "generation": {"backend": "vllm", "vllm_cfg": {}, "vllm_kwargs": {}},
+        "megatron_cfg": megatron_cfg,
+    }
+
+    if fusion:
+        with pytest.raises(ValueError, match="moe_router_fusion=false"):
+            validate_router_replay_config(config)
+    else:
+        validate_router_replay_config(config)
+
+
 @pytest.mark.mcore
 def test_normalize_routed_experts_dense_batch_uses_seq_major_order():
     from nemo_rl.models.megatron.router_replay import (
@@ -1366,6 +1388,180 @@ def test_router_replay_backward_queue_is_fifo_across_replayed_microbatches():
         )
         assert torch.equal(backward_indices_1, target_1)
         assert replay.replay_backward_list == []
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+def test_set_router_replay_forward_resolves_missing_routes_per_layer():
+    """Armed layers replay their routes; a missing row takes the router's own top-k."""
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from nemo_rl.models.megatron import router_replay
+
+    RouterReplay.clear_global_router_replay_instances()
+
+    class DummyRouter(torch.nn.Module):
+        def __init__(self, layer_number):
+            super().__init__()
+            self.router_replay = RouterReplay()
+            self.layer_number = layer_number
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                num_layers=4, moe_layer_freq=[1, 0, 1, 0], moe_router_topk=2
+            )
+            self.router_1 = DummyRouter(layer_number=1)
+            self.router_3 = DummyRouter(layer_number=3)
+
+    def default_compute_topk(scores, topk, num_groups=None, group_topk=None):
+        return torch.topk(scores, k=topk, dim=1)
+
+    try:
+        model = DummyModel()
+        # [tokens, moe_layers, topk]: layer 3 has no route for the second token.
+        routed_experts = torch.tensor(
+            [[[0, 1], [1, 2]], [[2, 0], [-1, -1]]], dtype=torch.int32
+        )
+        router_replay.set_router_replay_forward(model, routed_experts)
+        replay_1 = model.router_1.router_replay
+        replay_3 = model.router_3.router_replay
+        for replay in (replay_1, replay_3):
+            assert replay.target_topk_idx.dtype == torch.long
+            assert replay.target_topk_idx.is_contiguous()
+
+        scores = torch.tensor([[0.1, 0.9, 0.5], [0.8, 0.3, 0.6]])
+        _, forward_1 = replay_1.get_replay_topk(
+            scores, 2, default_compute_topk=default_compute_topk
+        )
+        assert torch.equal(forward_1, torch.tensor([[0, 1], [2, 0]]))
+        _, forward_3 = replay_3.get_replay_topk(
+            scores, 2, default_compute_topk=default_compute_topk
+        )
+        # The missing row takes the router's own top-k.
+        expected_3 = torch.tensor([[1, 2], [0, 2]])
+        assert torch.equal(forward_3, expected_3)
+
+        router_replay.set_router_replay_backward(model)
+        _, backward_3 = replay_3.get_replay_topk(
+            scores, 2, default_compute_topk=default_compute_topk
+        )
+        assert torch.equal(backward_3, expected_3)
+        assert replay_3.replay_backward_list == []
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+def _two_router_model(extra_router_layer=None):
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    class DummyRouter(torch.nn.Module):
+        def __init__(self, layer_number):
+            super().__init__()
+            self.router_replay = RouterReplay()
+            self.layer_number = layer_number
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                num_layers=4, moe_layer_freq=[1, 0, 1, 0], moe_router_topk=2
+            )
+            self.router_1 = DummyRouter(layer_number=1)
+            self.router_3 = DummyRouter(layer_number=3)
+            if extra_router_layer is not None:
+                self.extra = DummyRouter(layer_number=extra_router_layer)
+
+    return DummyModel()
+
+
+@pytest.mark.mcore
+def test_router_replay_agreement_splits_prompt_and_generated(monkeypatch):
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from nemo_rl.models.megatron import router_replay
+
+    monkeypatch.setenv("NRL_R3_AGREEMENT", "1")
+    RouterReplay.clear_global_router_replay_instances()
+
+    def default_compute_topk(scores, topk, num_groups=None, group_topk=None):
+        return torch.topk(scores, k=topk, dim=1)
+
+    try:
+        model = _two_router_model()
+        # The router's own top-2 is [1, 2] for token 0 and [0, 2] for token 1.
+        scores = torch.tensor([[0.1, 0.9, 0.5], [0.8, 0.3, 0.6]])
+        # Layer 1: token 0 (prompt) shares 1 of 2 experts, token 1 (generated) 2 of 2.
+        # Layer 3: token 0 matches fully; token 1 has no route and is not counted.
+        routed_experts = torch.tensor(
+            [[[0, 1], [2, 1]], [[2, 0], [-1, -1]]], dtype=torch.int32
+        )
+        router_replay.set_router_replay_forward(
+            model, routed_experts, generated_tokens=torch.tensor([False, True])
+        )
+        for replay in (model.router_1.router_replay, model.router_3.router_replay):
+            replay.get_replay_topk(scores, 2, default_compute_topk=default_compute_topk)
+
+        agreement = router_replay.pop_router_replay_agreement(model)
+        assert agreement[1] == (0.5, 1.0)
+        assert agreement[3][0] == 1.0
+        assert agreement[3][1] != agreement[3][1]  # NaN: nothing generated replayed
+        assert router_replay.pop_router_replay_agreement(model) == {}
+        line = router_replay.format_router_replay_agreement("train", agreement)
+        assert "prompt_mean=0.7500 prompt_min=0.5000@layer1" in line
+        assert "generated_mean=1.0000 generated_min=1.0000@layer1" in line
+
+        # Without the opt-in nothing is measured.
+        monkeypatch.setenv("NRL_R3_AGREEMENT", "0")
+        router_replay.clear_router_replay(model)
+        router_replay.set_router_replay_forward(
+            model, routed_experts, generated_tokens=torch.tensor([False, True])
+        )
+        model.router_1.router_replay.get_replay_topk(
+            scores, 2, default_compute_topk=default_compute_topk
+        )
+        assert router_replay.pop_router_replay_agreement(model) == {}
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("extra_router_layer", [None, 2])
+def test_validate_router_replay_instances_requires_one_router_per_moe_layer(
+    extra_router_layer,
+):
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from nemo_rl.models.megatron.router_replay import validate_router_replay_instances
+
+    RouterReplay.clear_global_router_replay_instances()
+    try:
+        model = _two_router_model(extra_router_layer)
+        if extra_router_layer is None:
+            assert validate_router_replay_instances(model) == 2
+        else:
+            with pytest.raises(RuntimeError, match="exactly one RouterReplay"):
+                validate_router_replay_instances(model)
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+def test_validate_router_replay_instances_rejects_moe_layer_without_router():
+    """A local MoE layer whose router carries no RouterReplay would silently never replay."""
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from nemo_rl.models.megatron.router_replay import validate_router_replay_instances
+
+    RouterReplay.clear_global_router_replay_instances()
+    try:
+        model = _two_router_model()
+        # Layer 3 is still a local MoE layer, but its router no longer replays.
+        del model.router_3.router_replay
+        with pytest.raises(RuntimeError, match="exactly one RouterReplay"):
+            validate_router_replay_instances(model)
     finally:
         RouterReplay.clear_global_router_replay_instances()
 
