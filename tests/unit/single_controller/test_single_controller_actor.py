@@ -2433,6 +2433,9 @@ class _NoOpTrainer:
     def offload_to_cpu(self) -> None:
         pass
 
+    def offload_before_refit(self) -> None:
+        pass
+
     def pause_train_step_with_offloading(self) -> None:
         pass
 
