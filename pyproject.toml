@@ -187,7 +187,7 @@ vllm = [
   # Custom build from gitlab-internal-pypi (see [tool.uv.sources]). vllm only
   # appears in this extra, so no cross-extra version conflict to reconcile --
   # pinned directly here rather than via override-dependencies.
-  "vllm==0.29.0+h.gb.g1a31db154e8c.cu132",
+  "vllm==0.29.0+h.gb.g277f7e469699.cu132",
   "num2words>=0.5.14",
   # Custom builds from gitlab-internal-pypi, paired with the vllm build
   # above. No [tool.uv.sources] entry for these -- Megatron-Bridge's own
@@ -326,7 +326,7 @@ mcore = [
   # NM4 export processor does at eval. Version pinned in override-dependencies.
   "opencv-python-headless",
   # Custom nemotron package for sparse attention
-  "simplified-sparse-attention==0.1.0.dev8",
+  "simplified-sparse-attention==0.1.0.dev18",
 ]
 # TRT-LLM is built from source via 3rdparty/TensorRT-LLM-workspace's custom PEP 517
 # backend (_backend.py). The path source lets uv lock resolve the dep graph
@@ -680,9 +680,9 @@ override-dependencies = [
   # flashinfer-python==0.6.18.post1 pin (in its own pyproject.toml, not ours)
   # with the version we actually want for vllm/mcore. It also sweeps sglang
   # onto this build, since override-dependencies can't be scoped per-extra.
-  "flashinfer-python==0.7.0+h.gb.g2088377db725.cu132",
-  "flashinfer-cubin==0.7.0+h.gb.g2088377db725.cu132",
-  "flashinfer-jit-cache==0.7.0+h.gb.g2088377db725.cu132",
+  "flashinfer-python==0.7.0+h.gb.g1d8961eb4e75.cu132",
+  "flashinfer-cubin==0.7.0+h.gb.g1d8961eb4e75.cu132",
+  "flashinfer-jit-cache==0.7.0+h.gb.g1d8961eb4e75.cu132",
   # The flashinfer-python build above requires nvidia-cutlass-dsl>=4.6.2a0,
   # conflicting with sglang's nvidia-cutlass-dsl[cu13]==4.6.0 pin. Override
   # only sglang's requirement so vllm's 4.7.1 and mcore's 4.6.2 pins remain
