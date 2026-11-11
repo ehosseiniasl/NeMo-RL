@@ -212,6 +212,28 @@ def _process_mxfp8_modules_after_native_reload(
             quant_method.process_weights_after_loading(module)
 
 
+def routed_experts_capture_layer_ids(model: torch.nn.Module) -> list[int]:
+    """Return the capture-buffer columns the model's MoE layers write, sorted.
+
+    Mirrors the module walk of vLLM's ``bind_routed_experts_capturer``: every
+    capture source and every ``MoERunner`` records its routes in column
+    ``layer_id``; the other columns of the buffer stay unwritten.
+    """
+    # Version-sensitive vLLM internals, needed only when routes are returned.
+    from vllm.model_executor.layers.fused_moe.layer import MoERunner
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        RoutedExpertsCaptureSource,
+    )
+
+    return sorted(
+        {
+            int(module.layer_id)
+            for module in model.modules()
+            if isinstance(module, (RoutedExpertsCaptureSource, MoERunner))
+        }
+    )
+
+
 def _model_uses_unquantized_flashinfer_trtllm(model: torch.nn.Module) -> bool:
     """Return whether a model realized the unquantized TRTLLM MoE backend."""
     return bool(_unquantized_flashinfer_trtllm_modules(model))
@@ -1044,6 +1066,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     def report_node_hostname(self) -> str:
         """Return the host shared by worker processes on this node."""
         return socket.gethostname()
+
+    def report_routed_experts_layer_ids(self) -> list[int]:
+        """Return the routed-experts capture columns this worker's model writes."""
+        return routed_experts_capture_layer_ids(self.model_runner.model)
 
     def get_zmq_address(self):
         """Get the ZMQ address for the current device."""

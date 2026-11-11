@@ -56,8 +56,10 @@ from nemo_rl.models.generation.vllm.utils import (
     FINISHED_REASON_LABEL,
     HISTOGRAM_COUNT_PART,
     HISTOGRAM_SUM_PART,
+    RoutedExpertsStats,
     encode_counter_key,
     format_prompt_for_vllm_generation,
+    merge_routed_experts_layer_ids,
     pad_and_align_routed_expert_indices,
     validate_rollout_prompt,
 )
@@ -548,6 +550,9 @@ class BaseVllmGenerationWorker:
         self.model_name = self.cfg["model_name"]
         # Refined from the model's expert count in _load_model.
         self.routed_experts_dtype = ROUTED_EXPERTS_FALLBACK_DTYPE
+        # Capture columns of the MoE layers, set at post-init when routes are returned.
+        self._routed_experts_layer_ids: Optional[list[int]] = None
+        self._routed_experts_stats = RoutedExpertsStats()
         self.tensor_parallel_size = self.cfg["vllm_cfg"]["tensor_parallel_size"]
         self.pipeline_parallel_size = self.cfg["vllm_cfg"]["pipeline_parallel_size"]
         self.expert_parallel_size = self.cfg["vllm_cfg"]["expert_parallel_size"]
@@ -1129,6 +1134,14 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                         "generation.nvfp4_pertoken_rollout selected no "
                         "RoutedExperts targets across the vLLM model"
                     )
+            if self.cfg.get("vllm_kwargs", {}).get(
+                "enable_return_routed_experts", False
+            ):
+                self._routed_experts_layer_ids = merge_routed_experts_layer_ids(
+                    self.llm.collective_rpc(
+                        "report_routed_experts_layer_ids", args=tuple()
+                    )
+                )
         self.vllm_device_ids = self.report_device_id()
         if self._mtp_speculative_enabled:
             self.llm.collective_rpc(
@@ -1332,6 +1345,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                 require_complete_routed_experts=return_routed_experts,
                 return_stats=True,
                 routed_experts_dtype=self.routed_experts_dtype,
+                layer_ids=self._routed_experts_layer_ids,
             )
             if return_routed_experts and full_routed_experts is None:
                 raise RuntimeError(

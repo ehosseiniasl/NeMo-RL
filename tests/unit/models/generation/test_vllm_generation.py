@@ -64,6 +64,8 @@ from nemo_rl.models.generation.vllm.config import (
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import GENERATION_CUT_ROUTE
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
+
+from nemo_rl.models.generation.vllm.utils import RoutedExpertsStats
 from nemo_rl.models.generation.vllm.vllm_worker import (
     BaseVllmGenerationWorker,
     VllmGenerationWorkerImpl,
@@ -835,6 +837,9 @@ async def test_async_vllm_worker_stops_http_server_before_engine(
     worker.llm = Engine()
     worker._api_server_pool = None
     worker.tokenizer = MagicMock()
+    # A partial window of route stats: shutdown logs it and restarts the window.
+    worker._routed_experts_stats = RoutedExpertsStats()
+    worker._routed_experts_stats.add({"missing_routes": 1, "surplus_routes": 0})
     monkeypatch.setattr(
         "nemo_rl.models.generation.vllm.vllm_worker_async.shutdown_telemetry",
         lambda: None,
@@ -849,6 +854,7 @@ async def test_async_vllm_worker_stops_http_server_before_engine(
 
     assert await worker.shutdown()
     assert calls == ["server", "sparse-refit", "engine-cleanup", "engine-shutdown"]
+    assert worker._routed_experts_stats.choices == 0
     assert worker.http_server.should_exit is True
     assert worker.server_thread is None
     assert worker.llm is None
@@ -1581,6 +1587,51 @@ def test_vllm_chat_endpoint_serves_a_streamed_call_and_fails_its_capture(
     assert isinstance(response, StreamingResponse)
     assert response.body_iterator is stream
     token_capture.fail_call.assert_called_once_with(call, reason="streaming_response")
+
+
+def _captured_request_state(prev_len: int):
+    """The slice of CapturedRequest that _routed_experts_prompt_start reads."""
+    return types.SimpleNamespace(
+        call=types.SimpleNamespace(admission=types.SimpleNamespace(prev_len=prev_len))
+    )
+
+
+@pytest.mark.parametrize(
+    ("prev_len", "expected_prompt_start"),
+    [
+        # First call of a rollout: no previous message, no boundary row.
+        (0, 0),
+        # Later call: skip the staged prefix except the boundary row its
+        # prefill rewrites (prev_len - boundary_route_rows(prev_len)).
+        (4, 3),
+    ],
+)
+def test_routed_experts_prompt_start_for_a_captured_request(
+    prev_len, expected_prompt_start
+):
+    request = _fake_chat_request()
+    worker = types.SimpleNamespace(
+        _capture_calls={id(request): _captured_request_state(prev_len)}
+    )
+
+    assert (
+        VllmAsyncGenerationWorkerImpl._routed_experts_prompt_start(worker, request)
+        == expected_prompt_start
+    )
+
+
+def test_routed_experts_prompt_start_is_zero_for_an_uncaptured_request():
+    # Auxiliary inference calls have no capture state: the engine returns the
+    # routes of the whole prompt, as before this field was set.
+    request = _fake_chat_request()
+    other_request = _fake_chat_request()
+    worker = types.SimpleNamespace(
+        _capture_calls={id(other_request): _captured_request_state(4)}
+    )
+
+    assert (
+        VllmAsyncGenerationWorkerImpl._routed_experts_prompt_start(worker, request) == 0
+    )
 
 
 def _stalled_engine_generator(started: asyncio.Event, cancelled: asyncio.Event):

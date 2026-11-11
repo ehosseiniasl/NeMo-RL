@@ -79,9 +79,12 @@ class RouteLayout:
 
     A fragment's layer axis is recognised by its width, see
     :meth:`payload_layouts`. MInf stages one column per MoE layer
-    (``num_moe_layers`` columns). vLLM stages one column per transformer layer
-    (``total_num_layers`` columns), so for a hybrid Mamba/attention/MoE stack
-    the executor must pick out the MoE columns by ``moe_layer_numbers``. Both
+    (``num_moe_layers`` columns), and so does the vLLM worker now that it
+    selects the MoE columns itself. Older vLLM workers staged one column per
+    transformer layer (``total_num_layers`` columns), so for a hybrid
+    Mamba/attention/MoE stack the executor must pick out the MoE columns by
+    ``moe_layer_numbers``; the full-width and Nemotron4 mappings remain for
+    fragments staged by those workers. Both
     counts coincide for a stack where every layer is MoE, in which case no
     selection happens.
 
@@ -144,8 +147,9 @@ class RouteLayout:
     def payload_layouts(self) -> dict[int, tuple[int, ...]]:
         """Payload width -> column of each MoE layer, in ``moe_layer_numbers`` order.
 
-        A MoE-only payload (MInf) maps the i-th MoE layer to column i; a
-        full-layer payload (vLLM) maps layer number ``n`` to column ``n - 1``.
+        A MoE-only payload (MInf, vLLM) maps the i-th MoE layer to column i; a
+        full-layer payload (older vLLM workers) maps layer number ``n`` to
+        column ``n - 1``.
         When widths coincide, MoE-only wins over full-layer, which wins over
         ``extra_payload_columns``.
         """

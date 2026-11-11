@@ -59,11 +59,14 @@ def _routes(*rows: list[int]) -> torch.Tensor:
 def _assemble(calls: list[tuple[torch.Tensor, int, int]]) -> torch.Tensor:
     """Stage each call like the vLLM worker, then run the route executor.
 
-    Each call is ``(vllm_routes, prev_len, prompt_len)``.
+    Each call is ``(vllm_routes, prev_len, prompt_len)`` with the routes of the
+    whole engine sequence; the engine returns them from the call's
+    ``routed_experts_prompt_start`` on.
     """
     spans, fragments = [], {}
     for index, (vllm_routes, prev_len, prompt_len) in enumerate(calls):
-        payload = {"choices": [{"message": {"routed_experts": vllm_routes}}]}
+        prompt_start = prev_len - boundary_route_rows(prev_len)
+        payload = {"choices": [{"message": {"routed_experts": vllm_routes[prompt_start:]}}]}
         staged = VllmAsyncGenerationWorkerImpl._delta_align_routed_experts(
             payload,
             prev_len=prev_len,
@@ -134,3 +137,19 @@ def test_turn_boundary_gets_the_next_calls_route(monkeypatch) -> None:
 
     assert routed[3].tolist() == [[16, 17]], "boundary token has no route"
     assert torch.equal(routed, call2)
+
+
+def test_delta_align_drops_routes_that_ignore_the_prompt_start() -> None:
+    # Call 2 should come back from position 3 on (prev_len 4, one boundary row).
+    # Routes for the whole sequence mean the engine skipped no prompt rows, so
+    # they cannot be placed and are dropped instead of being staged misaligned.
+    call2 = _routes([10, 11], [12, 13], [14, 15], [16, 17], [18, 19], NO_ROUTE)
+    payload = {
+        "choices": [{"message": {"routed_experts": call2}}]
+    }
+
+    VllmAsyncGenerationWorkerImpl._delta_align_routed_experts(
+        payload, prev_len=4, prompt_len=5, generated_len=1
+    )
+
+    assert "routed_experts" not in payload["choices"][0]["message"]

@@ -14,7 +14,7 @@
 
 from collections import ChainMap, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import is_dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from typing import Any, Optional, cast
 
 import numpy as np
@@ -860,6 +860,22 @@ def format_prompt_for_vllm_generation(
     return prompts if return_all else prompts[0]
 
 
+def merge_routed_experts_layer_ids(per_worker: Sequence[Sequence[int]]) -> list[int]:
+    """Merge the capture-buffer columns each vLLM worker's MoE layers write.
+
+    vLLM's capture buffer has one column per hidden layer, but only MoE layers
+    write theirs. The union over workers (each one may hold a subset of the
+    layers) gives the columns that carry routes, in layer order.
+    """
+    layer_ids = sorted({int(layer_id) for ids in per_worker for layer_id in ids})
+    if not layer_ids:
+        raise RuntimeError(
+            "vLLM returns routed experts, but no MoE layer is bound to its "
+            "routed-experts capture buffer."
+        )
+    return layer_ids
+
+
 def pad_and_align_routed_expert_indices(
     request_output: Any,
     completion_output: Any,
@@ -871,8 +887,17 @@ def pad_and_align_routed_expert_indices(
     allow_missing_routed_experts_fallback: bool = True,
     return_stats: bool = False,
     routed_experts_dtype: torch.dtype = ROUTED_EXPERTS_FALLBACK_DTYPE,
+    prompt_start: int = 0,
+    layer_ids: Optional[Sequence[int]] = None,
 ) -> Optional[torch.Tensor] | tuple[Optional[torch.Tensor], dict[str, int]]:
-    """Return full-sequence-aligned routed experts as ``[S, L, topk]`` in ``routed_experts_dtype``."""
+    """Return routed experts aligned to positions ``[prompt_start, padded_length)``.
+
+    The result is ``[padded_length - prompt_start, L, topk]`` in ``routed_experts_dtype``.
+    ``prompt_start`` is the request's ``routed_experts_prompt_start``: the engine
+    returned no routes for the prompt positions before it. ``layer_ids`` keeps
+    only those capture-buffer columns (the MoE layers, see
+    :func:`merge_routed_experts_layer_ids`), so ``L`` is the MoE layer count.
+    """
     routed = getattr(completion_output, "routed_experts", None)
     prompt_routed = getattr(request_output, "prompt_routed_experts", None)
 
@@ -890,7 +915,9 @@ def pad_and_align_routed_expert_indices(
     elif prompt_routed is not None:
         routed = prompt_routed
 
-    expected_routes = min(max(valid_length - 1, 0), padded_length)
+    expected_routes = min(
+        max(valid_length - 1 - prompt_start, 0), padded_length - prompt_start
+    )
     stats = {
         "actual_routes": 0,
         "expected_routes": expected_routes,
@@ -904,6 +931,15 @@ def pad_and_align_routed_expert_indices(
         raise ValueError(
             "vLLM routed_experts must have shape [tokens, num_moe_layers, topk], "
             f"got {tuple(routed.shape)}"
+        )
+    if layer_ids is not None:
+        if max(layer_ids) >= routed.shape[1]:
+            raise ValueError(
+                f"routed_experts has {routed.shape[1]} layer columns, but the "
+                f"MoE layer ids reach {max(layer_ids)}"
+            )
+        routed = routed.index_select(
+            1, torch.tensor(layer_ids, dtype=torch.long, device=routed.device)
         )
 
     stats["actual_routes"] = int(routed.shape[0])
@@ -940,7 +976,7 @@ def pad_and_align_routed_expert_indices(
         )
 
     full = torch.full(
-        (padded_length, routed.shape[1], routed.shape[2]),
+        (padded_length - prompt_start, routed.shape[1], routed.shape[2]),
         R3_MISSING_ROUTE_SENTINEL,
         dtype=routed_experts_dtype,
         device=device,
@@ -949,6 +985,58 @@ def pad_and_align_routed_expert_indices(
     if routes_to_copy > 0:
         full[:routes_to_copy] = routed[:routes_to_copy].to(device=device)
     return (full, stats) if return_stats else full
+
+
+@dataclass
+class RoutedExpertsStats:
+    """Route rows a vLLM worker returned across chat choices, logged as one line per window."""
+
+    choices: int = 0
+    choices_with_missing: int = 0
+    missing_rows: int = 0
+    surplus_rows: int = 0
+
+    def add(self, stats: Mapping[str, int]) -> None:
+        """Count one choice's ``pad_and_align_routed_expert_indices`` stats."""
+        self.choices += 1
+        self.choices_with_missing += int(stats["missing_routes"] > 0)
+        self.missing_rows += stats["missing_routes"]
+        self.surplus_rows += stats["surplus_routes"]
+
+    def log_and_reset(self, logger: Any, *, every: int) -> None:
+        """Log and restart the window once it holds ``every`` choices."""
+        if self.choices < every:
+            return
+        logger.info(
+            "R3 routes over %d chat choices: %d with missing rows (%d rows, "
+            "replayed with Megatron's own router), %d surplus rows.",
+            self.choices,
+            self.choices_with_missing,
+            self.missing_rows,
+            self.surplus_rows,
+        )
+        self.choices = self.choices_with_missing = 0
+        self.missing_rows = self.surplus_rows = 0
+
+
+def require_routed_experts_prompt_start(sampling_params_cls: Any) -> None:
+    """Raise if this vLLM build cannot return routes from a prompt position on.
+
+    vLLM's ``SamplingParams`` is a ``msgspec.Struct`` declared with ``dict=True``,
+    so assigning ``routed_experts_prompt_start`` on a build without that field
+    succeeds and never reaches the engine: routes would come back for the whole
+    prompt and later calls of a rollout would fail alignment with an error that
+    points at the engine.
+    """
+    if "routed_experts_prompt_start" not in getattr(
+        sampling_params_cls, "__struct_fields__", ()
+    ):
+        raise RuntimeError(
+            "This vLLM build has no SamplingParams.routed_experts_prompt_start; "
+            "R3 routes would come back for the whole prompt and fail alignment. "
+            "Use a vLLM build with routed-experts prompt-start support or turn "
+            "off enable_return_routed_experts."
+        )
 
 
 def chat_routed_experts(
@@ -960,6 +1048,9 @@ def chat_routed_experts(
     logger: Any,
     routed_experts_dtype: torch.dtype,
     encode_for_wire: bool = True,
+    prompt_start: int = 0,
+    layer_ids: Optional[Sequence[int]] = None,
+    route_stats: Optional[RoutedExpertsStats] = None,
 ) -> str | torch.Tensor:
     """The routes the chat endpoint attaches to one choice.
 
@@ -978,6 +1069,8 @@ def chat_routed_experts(
             require_complete_routed_experts=True,
             return_stats=True,
             routed_experts_dtype=routed_experts_dtype,
+            prompt_start=prompt_start,
+            layer_ids=layer_ids,
         ),
     )
     if routed_experts is None:
@@ -986,7 +1079,9 @@ def chat_routed_experts(
             "OpenAI-compatible chat endpoint but the generation "
             "output did not include routed_experts."
         )
-    if r3_stats["missing_routes"] > 0 and logger is not None:
+    if route_stats is not None:
+        route_stats.add(r3_stats)
+    elif r3_stats["missing_routes"] > 0 and logger is not None:
         logger.warning(
             "R3 router replay fallback: vLLM returned incomplete "
             "routed_experts for chat choice_idx=%d, "
@@ -1014,8 +1109,15 @@ def attach_routed_experts_to_chat_response_choices(
     logger: Any = None,
     routed_experts_dtype: torch.dtype = ROUTED_EXPERTS_FALLBACK_DTYPE,
     encode_for_wire: bool = True,
+    prompt_start: int = 0,
+    layer_ids: Optional[Sequence[int]] = None,
+    route_stats: Optional[RoutedExpertsStats] = None,
 ) -> Any:
-    """Attach aligned routes, retaining tensors for worker-local capture."""
+    """Attach routed experts aligned from ``prompt_start`` to OpenAI chat response choices.
+
+    With ``route_stats`` each choice's missing and surplus rows are counted
+    there instead of logged one warning per choice.
+    """
     outputs_by_index = {
         output.index: output for output in getattr(final_request_output, "outputs", [])
     }
@@ -1038,6 +1140,9 @@ def attach_routed_experts_to_chat_response_choices(
             logger=logger,
             routed_experts_dtype=routed_experts_dtype,
             encode_for_wire=encode_for_wire,
+            prompt_start=prompt_start,
+            layer_ids=layer_ids,
+            route_stats=route_stats,
         )
 
     if len(attached_choice_indices) != len(choices):

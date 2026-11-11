@@ -33,6 +33,8 @@ from nemo_rl.models.generation.vllm import utils as vllm_utils
 from nemo_rl.models.generation.vllm.utils import (
     R3_MISSING_ROUTE_SENTINEL,
     _as_routed_experts_tensor,
+
+    RoutedExpertsStats,
     aggregate_spec_decode_counters,
     attach_routed_experts_to_chat_response_choices,
     attach_sampler_topk_logprobs_to_chat_response_choices,
@@ -43,6 +45,7 @@ from nemo_rl.models.generation.vllm.utils import (
     encode_counter_key,
     extract_generation_logprobs,
     format_prompt_for_vllm_generation,
+    merge_routed_experts_layer_ids,
     model_dump_chat_response_with_dynamic_message_fields,
     pad_and_align_routed_expert_indices,
     remap_multimodal_placeholders,
@@ -384,6 +387,88 @@ def test_normalize_routed_experts_final_token_is_sentinel_even_if_vllm_returns_r
     assert routed_experts[2].eq(R3_MISSING_ROUTE_SENTINEL).all()
 
 
+def test_normalize_routed_experts_aligns_from_prompt_start():
+    class Output:
+        pass
+
+    # Prompt of 6 tokens, 2 generated. The engine skipped the first 4 prompt
+    # rows, so it returns positions 4..6 (the final token has no route).
+    request_output = Output()
+    request_output.prompt_routed_experts = torch.tensor(
+        [[[4, 5]], [[6, 7]]], dtype=ROUTED_EXPERTS_FALLBACK_DTYPE
+    )
+    completion_output = Output()
+    completion_output.routed_experts = torch.tensor(
+        [[[8, 9]]], dtype=ROUTED_EXPERTS_FALLBACK_DTYPE
+    )
+
+    routed_experts, stats = pad_and_align_routed_expert_indices(
+        request_output,
+        completion_output,
+        valid_length=8,
+        padded_length=8,
+        device=torch.device("cpu"),
+        require_complete_routed_experts=True,
+        return_stats=True,
+        prompt_start=4,
+    )
+
+    assert stats == {
+        "actual_routes": 3,
+        "expected_routes": 3,
+        "missing_routes": 0,
+        "surplus_routes": 0,
+    }
+    assert routed_experts.shape == (4, 1, 2)
+    assert routed_experts[:3].tolist() == [[[4, 5]], [[6, 7]], [[8, 9]]]
+    assert routed_experts[3].eq(R3_MISSING_ROUTE_SENTINEL).all()
+
+
+def test_normalize_routed_experts_keeps_only_moe_layer_columns():
+    class Output:
+        pass
+
+    # Four capture columns; layers 0 and 2 are dense and never written.
+    request_output = Output()
+    completion_output = Output()
+    completion_output.routed_experts = torch.tensor(
+        [
+            [[0, 0], [1, 2], [0, 0], [3, 4]],
+            [[0, 0], [5, 6], [0, 0], [7, 8]],
+        ],
+        dtype=ROUTED_EXPERTS_FALLBACK_DTYPE,
+    )
+
+    routed_experts = pad_and_align_routed_expert_indices(
+        request_output,
+        completion_output,
+        valid_length=3,
+        padded_length=3,
+        device=torch.device("cpu"),
+        layer_ids=[1, 3],
+    )
+
+    assert routed_experts.shape == (3, 2, 2)
+    assert routed_experts[:2].tolist() == [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
+    assert routed_experts[2].eq(R3_MISSING_ROUTE_SENTINEL).all()
+
+    with pytest.raises(ValueError, match="layer columns"):
+        pad_and_align_routed_expert_indices(
+            request_output,
+            completion_output,
+            valid_length=3,
+            padded_length=3,
+            device=torch.device("cpu"),
+            layer_ids=[1, 4],
+        )
+
+
+def test_merge_routed_experts_layer_ids_unions_workers_in_layer_order():
+    assert merge_routed_experts_layer_ids([[5, 1], [3, 1], []]) == [1, 3, 5]
+    with pytest.raises(RuntimeError, match="no MoE layer"):
+        merge_routed_experts_layer_ids([[], []])
+
+
 def test_normalize_routed_experts_strict_mode_marks_missing_routes_for_fallback():
     class Output:
         pass
@@ -599,6 +684,94 @@ def test_attach_routed_experts_to_chat_response_choices_warns_on_missing_routes(
         [[R3_MISSING_ROUTE_SENTINEL]],
         [[R3_MISSING_ROUTE_SENTINEL]],
     ]
+
+
+def test_attach_routed_experts_aggregates_missing_routes_instead_of_warning():
+    final_res = SimpleNamespace(
+        prompt_token_ids=[101, 102, 103],
+        outputs=[
+            SimpleNamespace(
+                index=0,
+                token_ids=[200, 201],
+                routed_experts=torch.tensor(
+                    [[[10]], [[11]]], dtype=ROUTED_EXPERTS_FALLBACK_DTYPE
+                ),
+            )
+        ],
+    )
+    logger = MagicMock()
+    stats = RoutedExpertsStats()
+
+    for _ in range(2):
+        attach_routed_experts_to_chat_response_choices(
+            SimpleNamespace(
+                choices=[SimpleNamespace(index=0, message=SimpleNamespace())]
+            ),
+            final_res,
+            device=torch.device("cpu"),
+            logger=logger,
+            route_stats=stats,
+        )
+        stats.log_and_reset(logger, every=3)
+
+    logger.warning.assert_not_called()
+    logger.info.assert_not_called()
+    assert (stats.choices, stats.choices_with_missing, stats.missing_rows) == (2, 2, 4)
+    stats.log_and_reset(logger, every=2)
+    assert logger.info.call_args.args[1:] == (2, 2, 4, 0)
+    assert (stats.choices, stats.missing_rows) == (0, 0)
+
+
+def test_attach_routed_experts_passes_prompt_start_and_layer_ids_through():
+    # Prompt of 3 tokens, 2 generated, routes returned from position 2 on; two
+    # capture columns of which only column 1 belongs to an MoE layer.
+    final_res = SimpleNamespace(
+        prompt_token_ids=[101, 102, 103],
+        prompt_routed_experts=torch.tensor(
+            [[[0], [10]]], dtype=ROUTED_EXPERTS_FALLBACK_DTYPE
+        ),
+        outputs=[
+            SimpleNamespace(
+                index=0,
+                token_ids=[200, 201],
+                routed_experts=torch.tensor(
+                    [[[0], [11]]], dtype=ROUTED_EXPERTS_FALLBACK_DTYPE
+                ),
+            )
+        ],
+    )
+    choice = SimpleNamespace(index=0, message=SimpleNamespace())
+
+    attach_routed_experts_to_chat_response_choices(
+        SimpleNamespace(choices=[choice]),
+        final_res,
+        device=torch.device("cpu"),
+        prompt_start=2,
+        layer_ids=[1],
+    )
+
+    # Positions 2..4 only, MoE column only, final token is the sentinel.
+    assert _decoded_routes(choice.message.routed_experts) == [
+        [[10]],
+        [[11]],
+        [[R3_MISSING_ROUTE_SENTINEL]],
+    ]
+
+
+def test_require_routed_experts_prompt_start_accepts_a_build_with_the_field():
+    sampling_params_cls = SimpleNamespace(
+        __struct_fields__=("n", "routed_experts_prompt_start")
+    )
+
+    vllm_utils.require_routed_experts_prompt_start(sampling_params_cls)
+
+
+def test_require_routed_experts_prompt_start_rejects_a_build_without_the_field():
+    # Without the field the assignment on SamplingParams is a silent no-op.
+    sampling_params_cls = SimpleNamespace(__struct_fields__=("n",))
+
+    with pytest.raises(RuntimeError, match="routed_experts_prompt_start"):
+        vllm_utils.require_routed_experts_prompt_start(sampling_params_cls)
 
 
 def test_attach_routed_experts_to_chat_response_choices_raises_for_unmatched_choice():

@@ -19,6 +19,7 @@ its output tensors for ``generate_async``.
 """
 
 import logging
+from collections.abc import Sequence
 from typing import Any, Optional, cast
 
 import torch
@@ -49,6 +50,7 @@ def rollout_result(
     return_routed_experts: bool,
     routed_experts_dtype: torch.dtype,
     device: torch.device,
+    layer_ids: Optional[Sequence[int]] = None,
 ) -> RolloutResult:
     """Build the result of a finished rollout from vLLM's final RequestOutput.
 
@@ -58,6 +60,7 @@ def rollout_result(
         return_routed_experts: Router replay is on, so routes are required.
         routed_experts_dtype: The dtype router replay consumes.
         device: Where to place the routed-experts tensor.
+        layer_ids: Engine capture columns corresponding to MoE layers.
     """
     completion = final_output.outputs[0]
     token_ids = list(completion.token_ids)
@@ -74,6 +77,7 @@ def rollout_result(
             require_complete_routed_experts=return_routed_experts,
             return_stats=True,
             routed_experts_dtype=routed_experts_dtype,
+            layer_ids=layer_ids,
         ),
     )
     if return_routed_experts and routed_experts is None:

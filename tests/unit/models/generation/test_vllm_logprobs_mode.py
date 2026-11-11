@@ -100,6 +100,7 @@ def test_worker_generate_records_sampled_token_logprob(
         "vllm_kwargs": {},
     }
     worker.routed_experts_dtype = torch.int32
+    worker._routed_experts_layer_ids = None
     worker._native_lora_request = native_lora_request
     worker.llm = SimpleNamespace(
         generate=MagicMock(return_value=[raw_output]),
