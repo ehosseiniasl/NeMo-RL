@@ -29,6 +29,7 @@ monitor whose verdict arrives on a probe schedule.
 
 import asyncio
 import concurrent.futures
+import gc
 import threading
 import time
 from types import SimpleNamespace
@@ -106,6 +107,7 @@ def _make_controller(
     ctrl = object.__new__(controller_cls)
     ctrl._async_cfg = SimpleNamespace(
         recompute_kv_cache_after_weight_updates=False,
+        controller_manual_gc=False,
         generation_fleet_health=SimpleNamespace(
             probe_timeout_s=1.0,
             probe_interval_s=0.01,
@@ -166,6 +168,89 @@ def _make_controller(
 
 
 ABORTED = RefitAborted("refit broadcast exceeded 60.0s and was aborted")
+
+
+@pytest.mark.parametrize(
+    ("enabled", "fail_pause"), [(False, False), (True, False), (True, True)]
+)
+def test_controller_manual_gc_collects_once_per_refit(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, fail_pause: bool
+) -> None:
+    ctrl, _, sync = _make_controller(ABORTED)
+    ctrl._async_cfg.controller_manual_gc = enabled
+    events = []
+
+    def pause(**kwargs) -> bool:
+        events.append("pause")
+        if fail_pause and events.count("pause") == 1:
+            raise ABORTED
+        return True
+
+    ctrl._gen.pause_generation_for_refit.side_effect = pause
+    sync.sync_weights = MagicMock(side_effect=lambda **_: events.append("sync"))
+    monkeypatch.setattr(gc, "collect", lambda *_: events.append("gc"))
+
+    asyncio.run(ctrl._sync_weights())
+
+    assert [event for event in events if event != "gc"] == [
+        "pause",
+        *(["pause"] if fail_pause else []),
+        "sync",
+    ]
+    assert events.count("gc") == int(enabled)
+    if enabled:
+        assert events.index("gc") < events.index("sync")
+
+
+@pytest.mark.parametrize(
+    ("enabled", "gc_was_enabled", "outcome"),
+    [
+        (True, True, "success"),
+        (True, True, "failure"),
+        (True, False, "cancel"),
+        (False, True, "success"),
+    ],
+)
+def test_run_restores_controller_gc(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    gc_was_enabled: bool,
+    outcome: str,
+) -> None:
+    ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
+    ctrl._async_cfg = SimpleNamespace(controller_manual_gc=enabled)
+    ctrl._is_ppo = False
+    calls = []
+    monkeypatch.setattr(gc, "isenabled", lambda: gc_was_enabled)
+    for name in ("collect", "freeze", "disable", "unfreeze", "enable"):
+        monkeypatch.setattr(gc, name, lambda *_, name=name: calls.append(name))
+    monkeypatch.setattr(
+        "nemo_rl.algorithms.single_controller.shutdown_telemetry", lambda: None
+    )
+
+    async def pumps() -> dict:
+        calls.append("run")
+        if outcome == "failure":
+            raise RuntimeError("pump failed")
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+        return {"train_steps": 1}
+
+    ctrl._run_pumps = pumps
+
+    if outcome == "success":
+        assert asyncio.run(ctrl.run()) == {"train_steps": 1}
+    else:
+        error = RuntimeError if outcome == "failure" else asyncio.CancelledError
+        with pytest.raises(error):
+            asyncio.run(ctrl.run())
+
+    expected = ["run"]
+    if enabled:
+        expected = ["collect", "freeze", "disable", "run", "unfreeze"]
+        if gc_was_enabled:
+            expected.append("enable")
+    assert calls == expected
 
 
 @pytest.mark.parametrize("failure", [ABORTED, ray.exceptions.ActorDiedError()])

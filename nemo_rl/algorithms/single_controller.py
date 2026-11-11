@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import logging
 import math
 import os
@@ -858,6 +859,11 @@ class SingleControllerActor:
     # ── public API ─────────────────────────────────────────────────────────
     async def run(self) -> dict[str, Any]:
         """Main entry point. Runs until max_train_steps is reached."""
+        gc_was_enabled = gc.isenabled()
+        if self._async_cfg.controller_manual_gc:
+            gc.collect()
+            gc.freeze()
+            gc.disable()
         try:
             with umbrella_span(
                 RLSpanGroup.U_JOB,
@@ -867,6 +873,10 @@ class SingleControllerActor:
             ):
                 result = await self._run_pumps()
         finally:
+            if self._async_cfg.controller_manual_gc:
+                gc.unfreeze()
+                if gc_was_enabled:
+                    gc.enable()
             # Outside the span so the job span is flushed too, and off the
             # event loop because the exporter's flush blocks. Shielded, and a
             # cancel swallowed, because teardown is exactly when cancellation
@@ -5222,6 +5232,10 @@ class SingleControllerActor:
         # one parameter all-gather, so keep this outside the retry block.
         with self._timer.time("prepare_for_generation/sync_policy_params"):
             await asyncio.to_thread(self._trainer.sync_params_before_refit)
+
+        if self._async_cfg.controller_manual_gc:
+            # Once per refit, including a failed pause followed by recovery.
+            gc.collect()
 
         clear_cache = self._async_cfg.recompute_kv_cache_after_weight_updates
         timeout_s = self._refit_await_budget_s()

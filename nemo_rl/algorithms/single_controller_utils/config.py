@@ -569,6 +569,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # gpus_per_node x (segment + buffer). With storage units on
     # (storage_unit_segment_size > 0) the segment is 0; only the buffer remains.
     num_advantage_workers: NonNegativeInt = 0
+    # Collect controller cycles at refit boundaries instead of during rollouts.
+    controller_manual_gc: bool = False
 
     @model_validator(mode="after")
     def _reject_renamed_blocks(self) -> "AsyncRLConfig":
