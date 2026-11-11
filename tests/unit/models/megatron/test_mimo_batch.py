@@ -27,9 +27,14 @@ from nemo_rl.data.multimodal_utils import (
     IMAGE_TOKEN_PLACEMENT_KEY,
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
     PackedTensor,
+    attach_media_token_validity_mask,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.models.megatron.train import _mimo_encoder_batch, _mimo_language_batch
+from nemo_rl.models.megatron.train import (
+    _mimo_encoder_batch,
+    _mimo_language_batch,
+    mimo_media_placeholder_token_id,
+)
 
 pytestmark = pytest.mark.mcore
 
@@ -62,11 +67,18 @@ def test_mimo_language_batch_preserves_packed_positions_and_boundaries():
 
 
 def _language_microbatch(
-    input_ids: torch.Tensor, placement: torch.Tensor | None
+    input_ids: torch.Tensor,
+    placement: torch.Tensor | None,
+    validity: torch.Tensor | None = None,
 ) -> SimpleNamespace:
-    data = {"token_mask": torch.ones_like(input_ids), "sample_mask": torch.ones(1)}
+    data = {
+        "token_mask": torch.ones_like(input_ids),
+        "sample_mask": torch.ones(input_ids.shape[0]),
+    }
     if placement is not None:
         data[IMAGE_TOKEN_PLACEMENT_KEY] = PackedTensor([placement], dim_to_pack=0)
+    if validity is not None:
+        data["media_token_validity_mask"] = validity
     return SimpleNamespace(
         input_ids=input_ids,
         position_ids=None,
@@ -131,6 +143,176 @@ def test_image_token_placement_without_images_or_with_a_wrong_row_count():
             _language_microbatch(torch.tensor([[1, 9, 9]]), torch.tensor([[0, 1]])),
             model,
         )
+
+
+def test_mimo_media_placeholder_token_id_comes_from_the_models_one_modality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from megatron.bridge.training import megatron_mimo_parallel_utils
+
+    # Every MIMO role wraps the same model, so the unwrap is what makes the id
+    # the same on an encoder rank as on a language one.
+    monkeypatch.setattr(
+        megatron_mimo_parallel_utils,
+        "unwrap_megatron_mimo_model",
+        lambda model: model.inner,
+    )
+    inner = SimpleNamespace(special_token_ids={"images": 18})
+    assert mimo_media_placeholder_token_id(SimpleNamespace(inner=inner)) == 18
+
+    # The validity mask marks one id per position, so a second modality would
+    # need the caller to say which one it means.
+    inner.special_token_ids = {"images": 18, "audio": 19}
+    with pytest.raises(ValueError, match="exactly one modality placeholder"):
+        mimo_media_placeholder_token_id(SimpleNamespace(inner=inner))
+
+
+def test_mimo_language_batch_reads_a_placeholder_id_without_media_as_text():
+    # The policy sampled the image placeholder, or the prompt quoted it, in a
+    # row that carries no image. vLLM embedded it as text, so the trainer has
+    # to read it as text: as an anchor MimoModel would want an embedding for it
+    # and refuse the batch for having one more image token than image.
+    model = SimpleNamespace(special_token_ids={"images": 9})
+    input_ids = torch.tensor([[1, 9, 3]])
+    batch = _mimo_language_batch(
+        _language_microbatch(input_ids, None, torch.zeros(1, 3, dtype=torch.bool)),
+        model,
+    )
+
+    indices = batch["modality_token_indices"]
+    assert indices["text"].tolist() == [0, 1, 2]
+    assert indices["images"].tolist() == []
+    # Read as text, the placeholder id is a token the model is trained to
+    # predict; as an anchor it would carry no loss at all.
+    assert batch["labels"].tolist() == [[9, 3, -100]]
+    assert batch["loss_mask"].tolist() == [[1, 1, 0]]
+
+
+def test_mimo_language_batch_keeps_a_placeholder_id_with_media_as_an_anchor():
+    model = SimpleNamespace(special_token_ids={"images": 9})
+    input_ids = torch.tensor([[1, 9, 3]])
+    batch = _mimo_language_batch(
+        _language_microbatch(input_ids, None, torch.tensor([[False, True, False]])),
+        model,
+    )
+
+    indices = batch["modality_token_indices"]
+    assert indices["images"].tolist() == [1]
+    assert indices["text"].tolist() == [0, 2]
+    assert batch["labels"].tolist() == [[-100, 3, -100]]
+    assert batch["loss_mask"].tolist() == [[0, 1, 0]]
+
+
+def test_mimo_language_batch_splits_placeholder_ids_row_by_row():
+    # One row holds an image, the next holds the same id and no image. The
+    # validity mask is what tells the two apart; the id alone cannot.
+    model = SimpleNamespace(special_token_ids={"images": 9})
+    input_ids = torch.tensor([[1, 9, 3], [9, 2, 3]])
+    validity = torch.tensor([[False, True, False], [False, False, False]])
+
+    indices = _mimo_language_batch(
+        _language_microbatch(input_ids, None, validity), model
+    )["modality_token_indices"]
+
+    assert indices["images"].tolist() == [1]
+    assert indices["text"].tolist() == [0, 2, 3, 4, 5]
+
+
+def test_a_mixed_batch_keeps_its_validity_mask_through_the_microbatch_iterator():
+    """A media row and a media-free row reach the model in one microbatch.
+
+    The tests above hand ``_mimo_language_batch`` a microbatch already shaped
+    the way the worker shapes it, which leaves the transport between the two
+    untested. This runs it: the mask is attached to the whole batch, the
+    microbatch iterator cuts it alongside ``input_ids``, and the language batch
+    reads its anchors off whatever arrives. A mask dropped or misaligned in
+    there does not raise, it moves the anchors onto the wrong tokens.
+    """
+    from nemo_rl.models.megatron.data import get_microbatch_iterator
+
+    img, txt = 9, 1
+    # Row 0 carries an image; row 1 merely spells its placeholder id. That is
+    # the mixed text-and-media batch, on which GRPO writes the mask over both.
+    input_ids = torch.tensor([[txt, img, txt], [img, txt, txt]])
+    data = BatchedDataDict(
+        {
+            "input_ids": input_ids,
+            "input_lengths": torch.tensor([3, 3]),
+            "token_mask": torch.ones_like(input_ids),
+            "sample_mask": torch.ones(2),
+            "media_token_validity_mask": torch.tensor(
+                [[False, True, False], [False, False, False]]
+            ),
+        }
+    )
+    attach_media_token_validity_mask(data, img)
+    cfg = {
+        "dynamic_batching": {"enabled": False},
+        "sequence_packing": {"enabled": False},
+        "make_sequence_length_divisible_by": 1,
+        "megatron_cfg": {
+            "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "sequence_parallel": False,
+        },
+    }
+    iterator, num_microbatches, *_ = get_microbatch_iterator(
+        data, cfg, mbs=2, straggler_timer=None
+    )
+    assert num_microbatches == 1
+
+    batch = _mimo_language_batch(
+        next(iterator), SimpleNamespace(special_token_ids={"images": img})
+    )
+
+    # Only row 0's placeholder anchors an image. Every other position of the
+    # flattened batch is text, row 1's placeholder id included.
+    indices = batch["modality_token_indices"]
+    assert indices["images"].tolist() == [1]
+    assert indices["text"].tolist() == [0, 2, 3, 4, 5]
+
+
+def test_mimo_language_batch_rejects_a_validity_mask_off_its_rows():
+    model = SimpleNamespace(special_token_ids={"images": 9})
+    with pytest.raises(ValueError, match="media-token validity mask"):
+        _mimo_language_batch(
+            _language_microbatch(
+                torch.tensor([[1, 9, 3]]), None, torch.ones(1, 2, dtype=torch.bool)
+            ),
+            model,
+        )
+
+
+def test_mimo_language_batch_packs_media_anchors_onto_their_packed_positions():
+    # Runtime packing leaves the masks on the rows they came from, so the
+    # anchors are found there and packed afterwards. The padded sequence is
+    # shorter than the row it came from, so an anchor's packed position is not
+    # its position in the unpacked rows: the second row's placeholder sits at
+    # flat index 6 unpacked and at 5 packed.
+    model = SimpleNamespace(special_token_ids={"images": 9})
+    rows = torch.tensor([[1, 9, 3, 0], [4, 5, 9, 7]])
+    padded = torch.tensor([0, 3, 7], dtype=torch.int32)
+    microbatch = SimpleNamespace(
+        input_ids=torch.tensor([[1, 9, 3, 4, 5, 9, 7]]),
+        position_ids=None,
+        packed_seq_params=SimpleNamespace(
+            cu_seqlens_q=padded, cu_seqlens_q_padded=padded, max_seqlen_q=4
+        ),
+        data_dict=BatchedDataDict(
+            {
+                "input_ids": rows,
+                "input_lengths": torch.tensor([3, 4]),
+                "token_mask": torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]]),
+                "sample_mask": torch.ones(2),
+                "media_token_validity_mask": rows == 9,
+            }
+        ),
+    )
+
+    batch = _mimo_language_batch(microbatch, model)
+    assert batch["modality_token_indices"]["images"].tolist() == [1, 5]
+    assert batch["loss_mask"].tolist() == [[0, 1, 0, 1, 0, 1, 0]]
 
 
 def test_mimo_language_batch_packs_masks_left_on_their_rows():

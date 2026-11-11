@@ -74,6 +74,7 @@ from nemo_rl.data.energon.mimo_image_split import (
 )
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
+    image_counts_by_row,
     resolve_image_token_id,
 )
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
@@ -152,6 +153,7 @@ from nemo_rl.models.megatron.train import (
     aggregate_training_statistics,
     megatron_forward_backward,
     megatron_mimo_forward_backward,
+    mimo_media_placeholder_token_id,
     should_reduce_loss_across_context_parallel,
     strip_context_parallel_local_loss_metric,
 )
@@ -2433,6 +2435,9 @@ class MegatronPolicyWorkerImpl(
             micro_batch_size = state["mbs"]
             forward_length = self._mimo_dataless_forward_length(sequence_length)
         else:
+            self._attach_mimo_media_token_validity_mask(
+                data, whole_batch=split_encoder_media
+            )
             if split_encoder_media and self.mimo_encoder_media_split is not None:
                 apply_encoder_media_split(
                     data,
@@ -3448,12 +3453,64 @@ class MegatronPolicyWorkerImpl(
         split = self.mimo_encoder_media_split
         assert split is not None
         if split.image_token_id is None:
-            split = replace(
-                split,
-                image_token_id=resolve_image_token_id(self.processor, self.tokenizer),
+            # A text-only GRPO run loads a tokenizer but no multimodal processor
+            # (its tokenizer directory ships none), so self.processor is None;
+            # the placeholder then comes from the model itself, the id its
+            # language model scans for and the media validity mask uses.
+            image_token_id = (
+                resolve_image_token_id(self.processor, self.tokenizer)
+                if self.processor is not None
+                else mimo_media_placeholder_token_id(self.model)
             )
+            split = replace(split, image_token_id=image_token_id)
             self.mimo_encoder_media_split = split
         return split
+
+    def _attach_mimo_media_token_validity_mask(
+        self, data: BatchedDataDict[Any], *, whole_batch: bool
+    ) -> None:
+        """Mark the placeholder ids of rows that carry no media as text.
+
+        A rollout row without media can still hold the image placeholder id: the
+        policy sampled it, or the prompt quotes it, and vLLM embedded it as text.
+        MimoModel would read it as an image anchor and refuse the batch ("Number
+        of images tokens (1) does not match number of images embeddings (0)").
+        Only a batch that reached this rank whole says which rows carry media.
+        Rollout batches do. An SFT loader's language view drops the media
+        payloads, so there ``MimoModel`` keeps reading every placeholder id as
+        media.
+        """
+        if not whole_batch:
+            return
+        attach_media_token_validity_mask(
+            data, mimo_media_placeholder_token_id(self.model)
+        )
+        if "media_token_validity_mask" not in data:
+            # No mask means one of three things, and only the last is benign:
+            # input_ids are not the [B, S] rows the mask is built on, the media
+            # fields cannot be read row by row (image_counts_by_row gives None),
+            # or every placeholder id in the batch does anchor media. The first
+            # two leave MimoModel deriving the anchors itself, which is the
+            # failure this mask exists to prevent, so name them here instead of
+            # letting them surface as a count mismatch inside the model.
+            input_ids = data.get("input_ids")
+            if not isinstance(input_ids, torch.Tensor) or input_ids.ndim != 2:
+                found = (
+                    tuple(input_ids.shape)
+                    if isinstance(input_ids, torch.Tensor)
+                    else type(input_ids).__name__
+                )
+                warnings.warn(
+                    f"MIMO media-token validity needs [B, S] input_ids, got {found}. "
+                    "Every placeholder id will be read as media."
+                )
+            elif image_counts_by_row(data, input_ids.shape[0]) is None:
+                warnings.warn(
+                    "MIMO media-token validity could not read per-row media "
+                    "counts off this batch, so every placeholder id will be "
+                    "read as media. A media-free row holding one will fail the "
+                    "model's image-token count check."
+                )
 
     def _get_logprobs_mimo(
         self,
@@ -3498,6 +3555,11 @@ class MegatronPolicyWorkerImpl(
             mbs = logprob_batch_size
             forward_length = self._mimo_dataless_forward_length(sequence_length)
         else:
+            # Logprobs run the same forward as training, so a batch that needs
+            # the mask needs it here too.
+            self._attach_mimo_media_token_validity_mask(
+                data, whole_batch=split_encoder_media
+            )
             if split_encoder_media and self.mimo_encoder_media_split is not None:
                 apply_encoder_media_split(
                     data,
@@ -3506,9 +3568,6 @@ class MegatronPolicyWorkerImpl(
                         data, self.cfg, logprob_batch_size
                     ),
                 )
-            # Logprobs run the same forward as training, so a batch that needs
-            # the mask needs it here too.
-            attach_media_token_validity_mask(data, self.media_placeholder_token_id)
             (
                 mb_iterator,
                 actual_num_microbatches,
