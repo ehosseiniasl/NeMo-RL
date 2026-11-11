@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import (
@@ -110,6 +110,8 @@ PostProcessingFunction = Union[
 _MIMO_IGNORE_INDEX = -100
 # The lengths sequence packing is driven by, as auto-detected in data.py.
 _MIMO_SEQ_LENGTH_KEY = "input_lengths"
+# Set by attach_media_token_validity_mask on rows that carry no media.
+_MIMO_MEDIA_VALIDITY_KEY = "media_token_validity_mask"
 
 
 def _prepare_padding_mask_for_model(
@@ -649,9 +651,10 @@ def _mimo_language_batch(
     if token_mask.shape != rows.shape or sample_mask.shape != (rows.shape[0],):
         raise ValueError("MIMO language masks do not match the input batch rows.")
 
+    validity = data.get(_MIMO_MEDIA_VALIDITY_KEY)
+    is_anchor = _mimo_media_anchors(rows, mimo_model.special_token_ids, validity)
     target_mask = token_mask.to(torch.float32) * sample_mask.unsqueeze(-1)
-    for token_id in mimo_model.special_token_ids.values():
-        target_mask.masked_fill_(rows == token_id, 0)
+    target_mask.masked_fill_(is_anchor, 0)
 
     labels = torch.full_like(rows, _MIMO_IGNORE_INDEX)
     # MCore derives next-token labels when labels=None and shifts the mask
@@ -678,6 +681,7 @@ def _mimo_language_batch(
         lengths = [int(length) for length in data[_MIMO_SEQ_LENGTH_KEY]]
         labels = _mimo_pack_rows(labels, starts, lengths, width, _MIMO_IGNORE_INDEX)
         loss_mask = _mimo_pack_rows(loss_mask, starts, lengths, width, 0)
+        is_anchor = _mimo_pack_rows(is_anchor, starts, lengths, width, False)
     if labels.shape != input_ids.shape:
         raise ValueError("MIMO language masks do not match the processed input batch.")
 
@@ -709,6 +713,17 @@ def _mimo_language_batch(
             )
         packing_kwargs["cu_seqlens"] = logical.unsqueeze(0)
 
+    modality = mimo_modality_token_indices(
+        input_ids, data, mimo_model.special_token_ids
+    )
+    if not modality and validity is not None:
+        # No image placement to follow, and some placeholder ids anchor no
+        # image: without explicit indices MimoModel takes every one for media.
+        modality = {
+            "modality_token_indices": _mimo_modality_token_indices(
+                input_ids, is_anchor, mimo_model.special_token_ids
+            )
+        }
     return {
         "input_ids": input_ids,
         "labels": labels if with_labels else None,
@@ -717,8 +732,85 @@ def _mimo_language_batch(
         "attention_mask": None,
         "modality_inputs": {},
         **packing_kwargs,
-        **mimo_modality_token_indices(input_ids, data, mimo_model.special_token_ids),
+        **modality,
     }
+
+
+def mimo_media_placeholder_token_id(model: Any) -> int:
+    """The id ``MimoModel`` reads as its modality's placeholder, on every MIMO role."""
+    # Keep Bridge's experimental MIMO utilities out of ordinary Megatron imports.
+    from megatron.bridge.training.megatron_mimo_parallel_utils import (
+        unwrap_megatron_mimo_model,
+    )
+
+    # A validity mask is one bool per position, so it can only describe a
+    # single placeholder id. A second modality would need the caller to say
+    # which one it means, and the per-modality masks to be carried separately.
+    special_token_ids = unwrap_megatron_mimo_model(model).special_token_ids
+    if len(special_token_ids) != 1:
+        raise ValueError(
+            "MIMO media-token validity needs exactly one modality placeholder, "
+            f"got {dict(special_token_ids)}."
+        )
+    return next(iter(special_token_ids.values()))
+
+
+def _mimo_media_anchors(
+    rows: torch.Tensor,
+    special_token_ids: Mapping[str, int],
+    validity: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Mark the positions of ``rows`` whose embedding comes from a modality.
+
+    A placeholder id stands for media only in a row that carries media. A
+    rollout row without any can still hold it -- the policy sampled it, or the
+    prompt quotes it -- and the engine that generated the row embedded it as
+    text. ``validity`` is False at such positions; without it every placeholder
+    id is an anchor, as ``MimoModel`` would derive itself.
+
+    A GRPO rollout gets ``validity`` from
+    ``add_grpo_token_loss_masks_and_generation_logprobs``, which writes it on
+    every message of a batch in which *some* message owns media, and drops it
+    from a batch where none does. It is message-granular there: every position
+    of a media-owning message is True, every position of the rest False. That
+    is the mixed text-and-media case this guards, and it is why a media row's
+    own stray placeholder id still reads as an anchor. Where that pass left no
+    mask, ``_attach_mimo_media_token_validity_mask`` rebuilds one from the
+    per-row media counts before the batch is cut into microbatches.
+
+    ``validity`` is None on the paths where no caller can establish it: an SFT
+    language view, whose media payloads are already dropped, so no row can be
+    told from another, and a dataless forward, which has no rows at all. Those
+    fall back to reading every placeholder id as media.
+    """
+    is_anchor = torch.zeros_like(rows, dtype=torch.bool)
+    for token_id in special_token_ids.values():
+        is_anchor |= rows == token_id
+    if validity is not None:
+        if validity.shape != rows.shape:
+            raise ValueError(
+                f"The MIMO media-token validity mask is {tuple(validity.shape)} "
+                f"but its rows are {tuple(rows.shape)}."
+            )
+        is_anchor &= validity.bool()
+    return is_anchor
+
+
+def _mimo_modality_token_indices(
+    input_ids: torch.Tensor,
+    is_anchor: torch.Tensor,
+    special_token_ids: Mapping[str, int],
+) -> dict[str, torch.Tensor]:
+    """Flat positions of text and of each modality, as ``MimoModel`` takes them.
+
+    Every position that anchors no modality is text, placeholder ids included.
+    """
+    flat_ids = input_ids.reshape(-1)
+    flat_anchor = is_anchor.reshape(-1)
+    indices = {"text": (~flat_anchor).nonzero().squeeze(1)}
+    for name, token_id in special_token_ids.items():
+        indices[name] = (flat_anchor & (flat_ids == token_id)).nonzero().squeeze(1)
+    return indices
 
 
 def _mimo_encoder_names(mimo_model: Any) -> tuple[str, str]:

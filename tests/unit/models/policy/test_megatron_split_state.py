@@ -735,6 +735,100 @@ class TestTrainMicrobatch:
         assert w.model.config.mtp_grad_scale_func is None
 
 
+# ── MIMO media-token validity ────────────────────────────────────────────
+
+
+class TestMimoMediaTokenValidityMask:
+    """Where the MIMO placeholder id for the validity mask comes from.
+
+    ``self.media_placeholder_token_id`` is read off ``image_token_index``,
+    which ``MimoModel`` does not carry, so it is None on every MIMO run --
+    and ``attach_media_token_validity_mask`` drops the mask when given None.
+    The id has to come from the model instead.
+    """
+
+    def test_takes_the_placeholder_from_the_model_not_the_worker_attribute(self):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        assert w.media_placeholder_token_id is None
+        batch = _fake_batch()
+
+        with (
+            patch(f"{WORKER_MOD}.attach_media_token_validity_mask") as attach,
+            patch(
+                f"{WORKER_MOD}.mimo_media_placeholder_token_id", return_value=18
+            ) as from_model,
+        ):
+            w._attach_mimo_media_token_validity_mask(batch, whole_batch=True)
+
+        from_model.assert_called_once_with(w.model)
+        attach.assert_called_once_with(batch, 18)
+
+    def test_leaves_a_split_batch_to_the_models_own_derivation(self):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        # Only a batch that reached this rank whole says which rows carry
+        # media; an SFT language view has had its media payloads dropped, so
+        # a mask built there would call every row media-free.
+        w = _make_worker(LossType.TOKEN_LEVEL)
+
+        with patch(f"{WORKER_MOD}.attach_media_token_validity_mask") as attach:
+            w._attach_mimo_media_token_validity_mask(_fake_batch(), whole_batch=False)
+
+        attach.assert_not_called()
+
+    def test_text_only_run_resolves_the_split_placeholder_from_the_model(self):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.data.energon.mimo_image_split import EncoderMediaSplit
+
+        # A text-only GRPO run loads a tokenizer but no multimodal processor,
+        # so the split cannot resolve its placeholder the usual way.
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.processor = None
+        w.tokenizer = MagicMock()
+        w.mimo_encoder_media_split = EncoderMediaSplit(
+            shard=MagicMock(), patch_dim=1, temporal_patch_size=1, frame_weight=1
+        )
+
+        with (
+            patch(
+                f"{WORKER_MOD}.mimo_media_placeholder_token_id", return_value=18
+            ) as from_model,
+            patch(f"{WORKER_MOD}.resolve_image_token_id") as from_processor,
+        ):
+            split = w._encoder_media_split_for_use()
+
+        from_model.assert_called_once_with(w.model)
+        from_processor.assert_not_called()
+        assert split.image_token_id == 18
+        # Resolved once and kept: the id belongs to the checkpoint.
+        assert w.mimo_encoder_media_split is split
+
+    def test_a_processor_still_owns_the_split_placeholder(self):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.data.energon.mimo_image_split import EncoderMediaSplit
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.processor = MagicMock()
+        w.tokenizer = MagicMock()
+        w.mimo_encoder_media_split = EncoderMediaSplit(
+            shard=MagicMock(), patch_dim=1, temporal_patch_size=1, frame_weight=1
+        )
+
+        with (
+            patch(f"{WORKER_MOD}.mimo_media_placeholder_token_id") as from_model,
+            patch(
+                f"{WORKER_MOD}.resolve_image_token_id", return_value=7
+            ) as from_processor,
+        ):
+            split = w._encoder_media_split_for_use()
+
+        from_processor.assert_called_once_with(w.processor, w.tokenizer)
+        from_model.assert_not_called()
+        assert split.image_token_id == 7
+
+
 # ── finish_train_step ────────────────────────────────────────────────────
 
 
