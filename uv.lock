@@ -97,9 +97,9 @@ overrides = [
     { name = "emerging-optimizers", git = "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git?rev=v0.4.0" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.133.0,<0.137.0" },
     { name = "flash-attn", specifier = "==2.8.1+g7b0bfcc3d1f6.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
-    { name = "flashinfer-cubin", specifier = "==0.7.0+h.gb.g2088377db725.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
-    { name = "flashinfer-jit-cache", specifier = "==0.7.0+h.gb.g2088377db725.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
-    { name = "flashinfer-python", specifier = "==0.7.0+h.gb.g2088377db725.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
+    { name = "flashinfer-cubin", specifier = "==0.7.0+h.gb.g1d8961eb4e75.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
+    { name = "flashinfer-jit-cache", specifier = "==0.7.0+h.gb.g1d8961eb4e75.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
+    { name = "flashinfer-python", specifier = "==0.7.0+h.gb.g1d8961eb4e75.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
     { name = "gdp-attn-fused", specifier = "==0.5.6", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
     { name = "instanttensor", marker = "platform_machine == 'x86_64'", specifier = ">=0.1.9" },
     { name = "langchain", specifier = ">=0.3.28" },
@@ -1868,15 +1868,15 @@ source = { git = "https://github.com/deepseek-ai/FlashMLA?rev=b7643bd54521f563b8
 
 [[package]]
 name = "flashinfer-cubin"
-version = "0.7.0+h.gb.g2088377db725.cu132"
+version = "0.7.0+h.gb.g1d8961eb4e75.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/26e7fa86309270f670e465b1e42fefc3711a06b9f83a3fe8ebec4f6903158b8d/flashinfer_cubin-0.7.0+h.gb.g2088377db725.cu132-py3-none-any.whl", hash = "sha256:26e7fa86309270f670e465b1e42fefc3711a06b9f83a3fe8ebec4f6903158b8d" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/96234c4a1a58d621819f07732fbd7fefeaf09c0072b4c2f95b20f09008d39ee1/flashinfer_cubin-0.7.0+h.gb.g1d8961eb4e75.cu132-py3-none-any.whl", hash = "sha256:96234c4a1a58d621819f07732fbd7fefeaf09c0072b4c2f95b20f09008d39ee1" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache"
-version = "0.7.0+h.gb.g2088377db725.cu132"
+version = "0.7.0+h.gb.g1d8961eb4e75.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 dependencies = [
     { name = "flashinfer-jit-cache-sm100a" },
@@ -1884,39 +1884,39 @@ dependencies = [
     { name = "flashinfer-jit-cache-sm90a" },
 ]
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/4f442b46bfc8206d0441423935484c26889adf57e3ea4743d68adde32932caff/flashinfer_jit_cache-0.7.0+h.gb.g2088377db725.cu132-py3-none-any.whl", hash = "sha256:4f442b46bfc8206d0441423935484c26889adf57e3ea4743d68adde32932caff" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/41a1915eeb03bec188cc7a26c901703ef5a156573954bd32a9765aa40c681e9f/flashinfer_jit_cache-0.7.0+h.gb.g1d8961eb4e75.cu132-py3-none-any.whl", hash = "sha256:41a1915eeb03bec188cc7a26c901703ef5a156573954bd32a9765aa40c681e9f" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm100a"
-version = "0.7.0+h.gb.g2088377db725.cu132"
+version = "0.7.0+h.gb.g1d8961eb4e75.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/d5be23977be67f3e631a6b3947a3b7eb7903fdd225437ea2205ced7c9b46cc8d/flashinfer_jit_cache_sm100a-0.7.0+h.gb.g2088377db725.cu132-cp39-abi3-linux_aarch64.whl", hash = "sha256:d5be23977be67f3e631a6b3947a3b7eb7903fdd225437ea2205ced7c9b46cc8d" },
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/f6f67c5b24f07fe805d203d268d81a29d96c0fa43d6a10de83e17eadbc6240d6/flashinfer_jit_cache_sm100a-0.7.0+h.gb.g2088377db725.cu132-cp39-abi3-linux_x86_64.whl", hash = "sha256:f6f67c5b24f07fe805d203d268d81a29d96c0fa43d6a10de83e17eadbc6240d6" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/019e7a700d9a5d4ff215c3d6b7947b0ba56c9e4dc96a99f1290b0943af502bc6/flashinfer_jit_cache_sm100a-0.7.0+h.gb.g1d8961eb4e75.cu132-cp39-abi3-linux_aarch64.whl", hash = "sha256:019e7a700d9a5d4ff215c3d6b7947b0ba56c9e4dc96a99f1290b0943af502bc6" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/a65e19ddc685385f2699704d479fe756b68a21798085b1de9c400c87044f6901/flashinfer_jit_cache_sm100a-0.7.0+h.gb.g1d8961eb4e75.cu132-cp39-abi3-linux_x86_64.whl", hash = "sha256:a65e19ddc685385f2699704d479fe756b68a21798085b1de9c400c87044f6901" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm103a"
-version = "0.7.0+h.gb.g2088377db725.cu132"
+version = "0.7.0+h.gb.g1d8961eb4e75.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/e3ff9089d2a7cde54a8f5b7287b5857b6a1d18bc0044db947dec25163cb255f0/flashinfer_jit_cache_sm103a-0.7.0+h.gb.g2088377db725.cu132-cp39-abi3-linux_aarch64.whl", hash = "sha256:e3ff9089d2a7cde54a8f5b7287b5857b6a1d18bc0044db947dec25163cb255f0" },
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/a25a711f7aea1b6c78da30147ddc7039169a0a5f31365e8a0eb0595f626519c2/flashinfer_jit_cache_sm103a-0.7.0+h.gb.g2088377db725.cu132-cp39-abi3-linux_x86_64.whl", hash = "sha256:a25a711f7aea1b6c78da30147ddc7039169a0a5f31365e8a0eb0595f626519c2" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/28b664182b2df528c951855da939a7129e917a0f8dca03b5eae446d48924896e/flashinfer_jit_cache_sm103a-0.7.0+h.gb.g1d8961eb4e75.cu132-cp39-abi3-linux_aarch64.whl", hash = "sha256:28b664182b2df528c951855da939a7129e917a0f8dca03b5eae446d48924896e" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/5480a264a293507f3c21f14ea904a2d43895f41539f370957ebecc35956204df/flashinfer_jit_cache_sm103a-0.7.0+h.gb.g1d8961eb4e75.cu132-cp39-abi3-linux_x86_64.whl", hash = "sha256:5480a264a293507f3c21f14ea904a2d43895f41539f370957ebecc35956204df" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm90a"
-version = "0.7.0+h.gb.g2088377db725.cu132"
+version = "0.7.0+h.gb.g1d8961eb4e75.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/282f851d4c741f2e8383a2242c29c72ac2237fd71a710430c4186b5704b24590/flashinfer_jit_cache_sm90a-0.7.0+h.gb.g2088377db725.cu132-cp39-abi3-linux_aarch64.whl", hash = "sha256:282f851d4c741f2e8383a2242c29c72ac2237fd71a710430c4186b5704b24590" },
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/a5712efeba9060c1eb8d57134f992944bf1453a2b83049cbb7644104cdcdd76d/flashinfer_jit_cache_sm90a-0.7.0+h.gb.g2088377db725.cu132-cp39-abi3-linux_x86_64.whl", hash = "sha256:a5712efeba9060c1eb8d57134f992944bf1453a2b83049cbb7644104cdcdd76d" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/d41b180f488b199a7cff62f36a0681025164be09323f58c08cb15e6e6fac363f/flashinfer_jit_cache_sm90a-0.7.0+h.gb.g1d8961eb4e75.cu132-cp39-abi3-linux_aarch64.whl", hash = "sha256:d41b180f488b199a7cff62f36a0681025164be09323f58c08cb15e6e6fac363f" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/e3b24ce723395ab858d914997c183f07d24eecc1b6a1fde0dc931a29f53ab27e/flashinfer_jit_cache_sm90a-0.7.0+h.gb.g1d8961eb4e75.cu132-cp39-abi3-linux_x86_64.whl", hash = "sha256:e3b24ce723395ab858d914997c183f07d24eecc1b6a1fde0dc931a29f53ab27e" },
 ]
 
 [[package]]
 name = "flashinfer-python"
-version = "0.7.0+h.gb.g2088377db725.cu132"
+version = "0.7.0+h.gb.g1d8961eb4e75.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
@@ -1943,7 +1943,7 @@ dependencies = [
     { name = "tqdm" },
 ]
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/f9ad00d16f4636cefeabdec327963273f7fcba1d05a7724b793ddf53d4ad5d2d/flashinfer_python-0.7.0+h.gb.g2088377db725.cu132-py3-none-any.whl", hash = "sha256:f9ad00d16f4636cefeabdec327963273f7fcba1d05a7724b793ddf53d4ad5d2d" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/abc88f33d53537e5c6568368f19d094b2c8f7044dbc140c9bd2eec2fbe3dffca/flashinfer_python-0.7.0+h.gb.g1d8961eb4e75.cu132-py3-none-any.whl", hash = "sha256:abc88f33d53537e5c6568368f19d094b2c8f7044dbc140c9bd2eec2fbe3dffca" },
 ]
 
 [[package]]
@@ -6862,7 +6862,7 @@ wheels = [
 
 [[package]]
 name = "simplified-sparse-attention"
-version = "0.1.0.dev8"
+version = "0.1.0.dev18"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
@@ -6871,7 +6871,7 @@ dependencies = [
     { name = "torch", version = "2.13.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
 ]
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/33302818d6e6d6668a820a3cf0547df291007d3ebb8a02fc9c0ecc2a521ef0da/simplified_sparse_attention-0.1.0.dev8-py3-none-any.whl", hash = "sha256:33302818d6e6d6668a820a3cf0547df291007d3ebb8a02fc9c0ecc2a521ef0da" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/557d151d09049e74480defe3d11e643796945522fca6182efccde37b8d3fd143/simplified_sparse_attention-0.1.0.dev18-py3-none-any.whl", hash = "sha256:557d151d09049e74480defe3d11e643796945522fca6182efccde37b8d3fd143" },
 ]
 
 [[package]]
@@ -8196,7 +8196,7 @@ wheels = [
 
 [[package]]
 name = "vllm"
-version = "0.29.0+h.gb.g1a31db154e8c.cu132"
+version = "0.29.0+h.gb.g277f7e469699.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -8279,8 +8279,8 @@ dependencies = [
     { name = "xgrammar" },
 ]
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/0ee0cf52c094a20206374fb482a01f80589a278806132e2d06af2c6d3f95492b/vllm-0.29.0+h.gb.g1a31db154e8c.cu132-cp313-cp313-linux_aarch64.whl", hash = "sha256:0ee0cf52c094a20206374fb482a01f80589a278806132e2d06af2c6d3f95492b" },
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/64acd82a7f8782914f0585996908130e345d08c8548c9b92e982607f96535ab9/vllm-0.29.0+h.gb.g1a31db154e8c.cu132-cp313-cp313-linux_x86_64.whl", hash = "sha256:64acd82a7f8782914f0585996908130e345d08c8548c9b92e982607f96535ab9" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/af9632f5c9c46b86d1d42d8142f0c488e9447bc4a2f60e362c7bd54a73625d11/vllm-0.29.0+h.gb.g277f7e469699.cu132-cp313-cp313-linux_aarch64.whl", hash = "sha256:af9632f5c9c46b86d1d42d8142f0c488e9447bc4a2f60e362c7bd54a73625d11" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/9c1d54021461177267ac71d4b1f39e16fb3809237acdcd3b9a49b89df8b141d8/vllm-0.29.0+h.gb.g277f7e469699.cu132-cp313-cp313-linux_x86_64.whl", hash = "sha256:9c1d54021461177267ac71d4b1f39e16fb3809237acdcd3b9a49b89df8b141d8" },
 ]
 
 [[package]]
