@@ -109,7 +109,7 @@ policy:
     freeze_vision_encoder: false
     freeze_vision_projector: false
     attention_backend: auto
-    moe_router_fusion: true
+    moe_router_fusion: false
     moe_grouped_gemm: true
     moe_aux_loss_coeff: 0.0
     distributed_timeout_minutes: 120

@@ -34,8 +34,13 @@ from nemo_rl.utils.r3_trace import (
 
 _ROUTER_REPLAY_VALIDATE_ENV = "NRL_ROUTER_REPLAY_VALIDATE"
 _ROUTER_REPLAY_EXCLUDE_MTP_ENV = "NRL_ROUTER_REPLAY_EXCLUDE_MTP"
+_ROUTER_REPLAY_AGREEMENT_ENV = "NRL_R3_AGREEMENT"
 _MISSING_ROUTE_SENTINEL = ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
 _MISSING_ROUTE_FALLBACK_PATCH_ATTR = "_nrl_missing_route_fallback_patch"
+# Per router: which replayed rows are generated tokens, and the running
+# agreement sums [prompt, generated] x [matched experts, replayed experts].
+_AGREEMENT_ROWS_ATTR = "_nrl_agreement_generated_rows"
+_AGREEMENT_SUMS_ATTR = "_nrl_agreement_sums"
 
 
 def router_replay_enabled(config: PolicyConfig) -> bool:
@@ -68,6 +73,12 @@ def validate_router_replay_config(config: PolicyConfig) -> None:
     if vpp_size not in (None, 1):
         raise ValueError(
             "router_replay.enabled does not support virtual pipeline parallelism yet."
+        )
+    if megatron_cfg.get("moe_router_fusion"):
+        raise ValueError(
+            "router_replay.enabled requires policy.megatron_cfg.moe_router_fusion=false: "
+            "the fused top-k routing kernel never calls Megatron's router replay hook, "
+            "so the replayed experts would be ignored."
         )
     if generation.get("backend") == "megatron":
         _validate_megatron_generation_router_replay_config(config)
@@ -326,6 +337,31 @@ def _router_replay_instances_for_model(model: Any) -> list[tuple[Any, int]]:
     return instances
 
 
+def validate_router_replay_instances(model: Any) -> int:
+    """Require one replayed router per local MoE layer; return their count.
+
+    A router outside the main-decoder MoE pattern (for example an MTP router
+    that ``NRL_ROUTER_REPLAY_EXCLUDE_MTP`` failed to skip) or a MoE layer
+    without a ``RouterReplay`` would replay the wrong route column or none.
+    """
+    model_config = _unwrap_model_config(model)
+    if model_config is None:
+        raise ValueError("Could not locate Megatron model config for router replay.")
+    global_moe_layers = set(_global_moe_layer_numbers(model_config))
+    replayed = sorted(
+        layer_number for _, layer_number in _router_replay_instances_for_model(model)
+    )
+    local_moe_layers = sorted(
+        _local_layer_numbers_for_model(model).intersection(global_moe_layers)
+    )
+    if replayed != local_moe_layers:
+        raise RuntimeError(
+            "router replay needs exactly one RouterReplay per local MoE layer: "
+            f"MoE layers {local_moe_layers}, replayed routers {replayed}."
+        )
+    return len(replayed)
+
+
 def _local_layer_numbers_for_model(model: Any) -> set[int]:
     layer_numbers: set[int] = set()
     exclude_mtp = _router_replay_exclude_mtp_enabled()
@@ -363,6 +399,108 @@ def _router_replay_validation_enabled() -> bool:
         "yes",
         "on",
     }
+
+
+def router_replay_agreement_enabled() -> bool:
+    """Whether to measure how often the router's own top-k matches the replayed one."""
+    return os.getenv(_ROUTER_REPLAY_AGREEMENT_ENV, "0").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _accumulate_agreement(
+    replay_instance: Any,
+    *,
+    target_topk_idx: torch.Tensor,
+    computed_topk_idx: torch.Tensor,
+    fallback_mask: torch.Tensor,
+) -> None:
+    """Add this forward's matched and replayed expert counts, split prompt/generated."""
+    generated_rows = getattr(replay_instance, _AGREEMENT_ROWS_ATTR, None)
+    if generated_rows is None:
+        return
+    if generated_rows.shape[0] != target_topk_idx.shape[0]:
+        raise ValueError(
+            f"router replay agreement rows {generated_rows.shape[0]} do not match "
+            f"the replayed rows {target_topk_idx.shape[0]}"
+        )
+    replayed = (~fallback_mask.squeeze(-1)).to(torch.float64)
+    # Replayed experts the router would have picked too, per row.
+    matched = (
+        (target_topk_idx.unsqueeze(-1) == computed_topk_idx.unsqueeze(-2))
+        .any(dim=-1)
+        .sum(dim=-1)
+        .to(torch.float64)
+    )
+    category = generated_rows.to(device=target_topk_idx.device, dtype=torch.long)
+    sums = torch.stack(
+        (
+            replayed.new_zeros(2).index_add_(0, category, matched * replayed),
+            replayed.new_zeros(2).index_add_(
+                0, category, replayed * target_topk_idx.shape[-1]
+            ),
+        ),
+        dim=-1,
+    )
+    previous = getattr(replay_instance, _AGREEMENT_SUMS_ATTR, None)
+    setattr(
+        replay_instance,
+        _AGREEMENT_SUMS_ATTR,
+        sums if previous is None else previous + sums,
+    )
+
+
+def pop_router_replay_agreement(model: Any) -> dict[int, tuple[float, float]]:
+    """Return and reset each router's agreement as ``{layer: (prompt, generated)}``.
+
+    Agreement is the fraction of replayed experts the router's own top-k also
+    picks; NaN where no row of that kind was replayed.
+    """
+    layers, sums = [], []
+    for replay_instance, layer_number in _router_replay_instances_for_model(model):
+        layer_sums = getattr(replay_instance, _AGREEMENT_SUMS_ATTR, None)
+        setattr(replay_instance, _AGREEMENT_SUMS_ATTR, None)
+        if layer_sums is not None:
+            layers.append(layer_number)
+            sums.append(layer_sums)
+    if not sums:
+        return {}
+    # One host copy for all layers.
+    host_sums = torch.stack(sums).cpu()
+    agreement = host_sums[..., 0] / host_sums[..., 1]
+    return {
+        layer: (float(row[0]), float(row[1])) for layer, row in zip(layers, agreement)
+    }
+
+
+def format_router_replay_agreement(
+    stage: str, agreement: dict[int, tuple[float, float]]
+) -> str:
+    """One log line: mean and worst layer for prompt and generated tokens.
+
+    "generated" is the mask given to ``set_router_replay_forward``: the trained
+    tokens on the MIMO path.
+    """
+    parts = [f"[r3-agreement] stage={stage} layers={len(agreement)}"]
+    for column, name in ((0, "prompt"), (1, "generated")):
+        values = {
+            layer: pair[column]
+            for layer, pair in agreement.items()
+            if pair[column] == pair[column]
+        }
+        if not values:
+            parts.append(f"{name}=n/a")
+            continue
+        worst = min(values, key=values.__getitem__)
+        parts.append(
+            f"{name}_mean={sum(values.values()) / len(values):.4f} "
+            f"{name}_min={values[worst]:.4f}@layer{worst}"
+        )
+    parts.append("(generated = trained tokens)")
+    return " ".join(parts)
 
 
 def _validate_replay_tensor(
@@ -473,25 +611,10 @@ def _install_missing_route_fallback_patch() -> None:
                 default_compute_topk,
             )
 
-        if action == RouterReplayAction.REPLAY_FORWARD:
-            target_topk_idx = getattr(replay_instance, "target_topk_idx", None)
-        else:
-            replay_backward_list = getattr(replay_instance, "replay_backward_list", [])
-            target_topk_idx = replay_backward_list[0] if replay_backward_list else None
-
-        if target_topk_idx is None:
-            return original_get_replay_topk(
-                replay_instance,
-                scores,
-                topk,
-                num_groups,
-                group_topk,
-                default_compute_topk,
-            )
-
-        target_topk_idx = target_topk_idx.to(scores.device)
-        fallback_mask = target_topk_idx.eq(_MISSING_ROUTE_SENTINEL).all(dim=-1)
-        if not bool(fallback_mask.any().item()):
+        # A forward below stores its resolved indices as the backward queue entry,
+        # so backward entries hold no sentinels and replay as they are.
+        target_topk_idx = getattr(replay_instance, "target_topk_idx", None)
+        if action == RouterReplayAction.REPLAY_BACKWARD or target_topk_idx is None:
             return original_get_replay_topk(
                 replay_instance,
                 scores,
@@ -506,23 +629,33 @@ def _install_missing_route_fallback_patch() -> None:
                 "RouterReplay missing-route fallback requires default_compute_topk."
             )
 
+        # Sync-free: every replayed sample ends in a sentinel row (its final token
+        # has no route), so the fallback always runs; select per row on device
+        # instead of asking the host whether any row is missing.
+        target_topk_idx = target_topk_idx.to(scores.device)
         _, default_indices = default_compute_topk(
             scores,
             topk,
             num_groups=num_groups,
             group_topk=group_topk,
         )
-        effective_topk_idx = target_topk_idx.clone()
-        effective_topk_idx[fallback_mask] = default_indices[fallback_mask]
+        fallback_mask = target_topk_idx.eq(_MISSING_ROUTE_SENTINEL).all(
+            dim=-1, keepdim=True
+        )
+        _accumulate_agreement(
+            replay_instance,
+            target_topk_idx=target_topk_idx,
+            computed_topk_idx=default_indices,
+            fallback_mask=fallback_mask,
+        )
+        effective_topk_idx = torch.where(
+            fallback_mask, default_indices, target_topk_idx
+        )
         probs = scores.gather(1, effective_topk_idx)
 
-        if action == RouterReplayAction.REPLAY_FORWARD:
-            replay_backward_list = getattr(replay_instance, "replay_backward_list", [])
-            if replay_backward_list:
-                replay_backward_list[-1] = effective_topk_idx.detach()
-        else:
-            getattr(replay_instance, "replay_backward_list").pop(0)
-
+        replay_backward_list = getattr(replay_instance, "replay_backward_list", [])
+        if replay_backward_list:
+            replay_backward_list[-1] = effective_topk_idx.detach()
         return probs, effective_topk_idx
 
     setattr(wrapped_get_replay_topk, _MISSING_ROUTE_FALLBACK_PATCH_ATTR, True)
@@ -617,17 +750,30 @@ def build_router_replay_assignments(
             "with moe_enable_routing_replay=True."
         )
 
-    replay_assignments = []
-    for replay_instance, layer_number in model_instances:
+    payload_indices = []
+    for _, layer_number in model_instances:
         if layer_number not in moe_layer_to_payload_idx:
             raise ValueError(
                 f"Router layer {layer_number} is not present in MoE layer pattern "
                 f"{global_moe_layers}."
             )
-        payload_idx = moe_layer_to_payload_idx[layer_number]
-        replay_tensor = (
-            local_routed_experts[:, payload_idx, :].to(dtype=torch.long).contiguous()
+        payload_indices.append(moe_layer_to_payload_idx[layer_number])
+    # One cast and one copy for all local layers, laid out layer-major so each
+    # layer's targets are a contiguous view.
+    replay_tensors = (
+        local_routed_experts.index_select(
+            1,
+            torch.tensor(payload_indices, device=local_routed_experts.device),
         )
+        .to(dtype=torch.long)
+        .transpose(0, 1)
+        .contiguous()
+    )
+
+    replay_assignments = []
+    for local_idx, (replay_instance, layer_number) in enumerate(model_instances):
+        payload_idx = payload_indices[local_idx]
+        replay_tensor = replay_tensors[local_idx]
         setattr(replay_instance, "_nrl_layer_number", layer_number)
         _validate_replay_tensor(
             replay_tensor,
@@ -650,13 +796,40 @@ def build_router_replay_assignments(
     return replay_assignments
 
 
-def set_router_replay_forward(model: Any, routed_experts: torch.Tensor) -> None:
+def set_router_replay_forward(
+    model: Any,
+    routed_experts: torch.Tensor,
+    *,
+    generated_tokens: Optional[torch.Tensor] = None,
+) -> None:
+    """Arm every router to replay ``routed_experts`` in the next forward.
+
+    ``generated_tokens`` (same leading layout as ``routed_experts``, True on
+    generated tokens) splits the opt-in agreement measurement
+    (``NRL_R3_AGREEMENT``) into prompt and generated tokens. The MIMO forward
+    passes its loss mask here, so "generated" means trained tokens: every token
+    of a sample with ``sample_mask == 0`` and every special token in a response
+    counts as a prompt row.
+    """
     from megatron.core.transformer.moe.router_replay import RouterReplayAction
 
     _install_missing_route_fallback_patch()
+    generated_rows = None
+    if generated_tokens is not None and router_replay_agreement_enabled():
+        model_config = _unwrap_model_config(model)
+        if model_config is None:
+            raise ValueError(
+                "Could not locate Megatron model config for router replay."
+            )
+        # Lay the token flags out exactly like the routes: [tokens, 1, 1].
+        token_rows = _normalize_routed_experts_for_mcore(
+            generated_tokens[..., None, None]
+        )
+        generated_rows = _split_for_sequence_parallel(model_config, token_rows)[:, 0, 0]
     for replay_instance, replay_tensor in build_router_replay_assignments(
         model, routed_experts
     ):
+        setattr(replay_instance, _AGREEMENT_ROWS_ATTR, generated_rows)
         replay_instance.set_target_indices(replay_tensor)
         trace_router_replay_action(
             action="replay_forward",
@@ -695,6 +868,7 @@ def clear_router_replay(model: Optional[Any] = None) -> None:
     for replay_instance, _ in _router_replay_instances_for_model(model):
         replay_instance.clear_router_replay_action()
         replay_instance.clear_indices()
+        setattr(replay_instance, _AGREEMENT_ROWS_ATTR, None)
 
 
 def clear_global_router_replay_instances() -> None:

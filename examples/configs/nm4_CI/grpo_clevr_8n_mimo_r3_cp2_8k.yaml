@@ -1,0 +1,24 @@
+# NT4 Nano MIMO GRPO on CLEVR with Router Replay (R3) -- 8-node vLLM smoke test.
+#
+# grpo_clevr_8n_mimo_cp2_8k.yaml with rollout routes replayed on the language
+# model's routers. Router replay needs the unfused router: Megatron's fused
+# top-k never calls the replay hook. NRL_ROUTER_REPLAY_VALIDATE rejects malformed
+# routes and NRL_R3_AGREEMENT logs one [r3-agreement] line per step and stage.
+#
+# No pipeline launcher or script-suite entry runs this recipe yet; see
+# RLVR/scripts/nm4_ci/launch_nt4_grpo_clevr_8n_aga_mimo.sh for the launcher the
+# base recipe uses.
+
+defaults: grpo_clevr_8n_mimo_cp2_8k.yaml
+
+policy:
+  router_replay:
+    enabled: true
+  megatron_cfg:
+    moe_router_fusion: false
+    env_vars:
+      NRL_ROUTER_REPLAY_VALIDATE: '1'
+      NRL_R3_AGREEMENT: '1'
+logger:
+  wandb:
+    name: nt4-ci-grpo-clevr-8n-mimo-r3

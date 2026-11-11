@@ -82,6 +82,7 @@ from nemo_rl.distributed.model_utils import (
     from_parallel_logits_to_logprobs,
     from_parallel_logits_to_logprobs_packed_sequences,
 )
+from nemo_rl.models.generation.interfaces import ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
 from nemo_rl.models.megatron.config import MegatronModule
 from nemo_rl.models.megatron.data import ProcessedMicrobatch, _prepacked_boundary
 from nemo_rl.models.megatron.draft.hidden_capture import (
@@ -90,6 +91,7 @@ from nemo_rl.models.megatron.draft.hidden_capture import (
 from nemo_rl.models.megatron.opd_full_capture import get_opd_full_capture_context
 from nemo_rl.models.megatron.router_replay import (
     clear_router_replay,
+    router_replay_agreement_enabled,
     set_router_replay_backward,
     set_router_replay_forward,
 )
@@ -988,6 +990,75 @@ def _mimo_encoder_no_collection(
     return torch.zeros((), device=torch.cuda.current_device()), {}
 
 
+def _mimo_local_routed_experts(
+    microbatch: ProcessedMicrobatch,
+    mimo_model: Any,
+    batch: Mapping[str, Any],
+    *,
+    generated_mask: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Return this language rank's replay routes in its MoE layers' token order.
+
+    ``MimoModel`` partitions its own batch, so the CP shard NeMo-RL cuts for
+    other models does not line up with it. Partitioning a flat token index with
+    the boundaries the model is given reproduces the boundary view, which is the
+    linear-layer layout the MoE layers run in. Rows the partitioner itself pads
+    (the padded-zigzag view) read an appended all-sentinel row, so the router
+    computes its own top-k for them; rows the data path pads keep the routes
+    they were given.
+    ``generated_mask`` (laid out like the input rows) comes back in the same
+    local order, False on padding rows.
+    """
+    routes = microbatch.routed_experts
+    if routes is None:
+        raise RuntimeError(
+            "Router replay is enabled but routed_experts is missing from the microbatch."
+        )
+    input_ids = microbatch.input_ids
+    if routes.dim() != 4 or routes.shape[:2] != input_ids.shape:
+        raise ValueError(
+            "MIMO router replay needs routed_experts laid out like the model's "
+            f"input rows {tuple(input_ids.shape)} as [rows, tokens, layers, topk], "
+            f"got {tuple(routes.shape)}."
+        )
+    adapter = mimo_model.partition_adapter
+    if adapter is None:
+        raise RuntimeError("A MIMO language rank must have a partition adapter.")
+    if adapter.cfg.seq_parallel:
+        raise NotImplementedError(
+            "MIMO router replay does not support sequence parallelism yet."
+        )
+    token_index = torch.arange(input_ids.numel(), device=input_ids.device).view_as(
+        input_ids
+    )
+    local_index = adapter.partition(
+        embeddings=None,
+        input_ids=None,
+        position_ids=None,
+        labels=None,
+        loss_mask=None,
+        mtp_input_mask=None,
+        cu_seqlens=batch.get("cu_seqlens"),
+        cu_seqlens_padded=batch.get("cu_seqlens_padded"),
+        max_seqlen=batch.get("max_seqlen"),
+        global_token_index=token_index,
+    ).get_batch()["global_token_index"]
+    local_index = local_index.to(routes.device)
+    flat_routes = routes.reshape(-1, *routes.shape[2:])
+    padding_row = flat_routes.new_full(
+        (1, *flat_routes.shape[1:]), ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
+    )
+    # [rows, local tokens, layers, topk]; index -1 reads the padding row.
+    local_routes = torch.cat((flat_routes, padding_row))[local_index]
+    if generated_mask is None:
+        return local_routes, None
+    flat_generated = generated_mask.reshape(-1).to(device=routes.device) > 0
+    local_generated = torch.cat((flat_generated, flat_generated.new_zeros(1)))[
+        local_index
+    ]
+    return local_routes, local_generated
+
+
 def mimo_forward_with_post_processing_fn(
     data_iterator: Iterator[Optional[ProcessedMicrobatch]],
     model: Any,
@@ -995,12 +1066,16 @@ def mimo_forward_with_post_processing_fn(
     sampling_params: Optional[TrainingSamplingParams] = None,
     global_valid_seqs: Optional[torch.Tensor] = None,
     global_valid_toks: Optional[torch.Tensor] = None,
+    use_router_replay: bool = False,
+    router_replay_train: bool = False,
 ) -> tuple[Any, Callable]:
     """Run one role-local NeMo-RL microbatch through ``MimoModel``.
 
     With ``post_processing_fn`` unset the model is given labels and the
     collector is Bridge's own next-token loss. Every NeMo-RL post-processor
     consumes logits instead, and only language ranks can service one.
+    ``use_router_replay`` replays the rollout's routes on the language
+    model's routers; ``router_replay_train`` keeps them for the backward pass.
     """
     # Keep Bridge's experimental MIMO utilities out of ordinary Megatron imports.
     from megatron.bridge.training.megatron_mimo_parallel_utils import (
@@ -1010,16 +1085,43 @@ def mimo_forward_with_post_processing_fn(
 
     microbatch = next(data_iterator)
     mimo_model = unwrap_megatron_mimo_model(model)
+    replay_model = None
     if mimo_model.role.has_language_module:
         if microbatch is None:
             raise RuntimeError("Every language rank requires its role batch.")
         batch = _mimo_language_batch(
             microbatch, mimo_model, with_labels=post_processing_fn is None
         )
+        if use_router_replay:
+            replay_model = mimo_model.language_model
+            # The logits path keeps loss_mask input-aligned: the trained tokens.
+            routes, generated = _mimo_local_routed_experts(
+                microbatch,
+                mimo_model,
+                batch,
+                generated_mask=(
+                    batch["loss_mask"]
+                    if router_replay_agreement_enabled()
+                    and post_processing_fn is not None
+                    else None
+                ),
+            )
+            set_router_replay_forward(replay_model, routes, generated_tokens=generated)
     else:
         batch = _mimo_encoder_batch(microbatch, mimo_model)
 
-    output = model(**batch)
+    try:
+        output = model(**batch)
+    except Exception:
+        # Do not leak the armed replay state into the next microbatch.
+        if replay_model is not None:
+            clear_router_replay(replay_model)
+        raise
+    if replay_model is not None:
+        if router_replay_train:
+            set_router_replay_backward(replay_model)
+        else:
+            clear_router_replay(replay_model)
     if isinstance(output, tuple):
         output_tensor, loss_mask = output
     else:
@@ -1097,28 +1199,47 @@ def megatron_mimo_forward_backward(
     sampling_params: Optional[TrainingSamplingParams] = None,
     global_valid_seqs: Optional[torch.Tensor] = None,
     global_valid_toks: Optional[torch.Tensor] = None,
+    use_router_replay: bool = False,
+    router_replay_train: bool = False,
 ) -> Any:
     """Invoke Megatron-LM's selected multi-module forward/backward schedule."""
+    # Keep Bridge's experimental MIMO utilities out of ordinary Megatron imports.
+    from megatron.bridge.training.megatron_mimo_parallel_utils import (
+        unwrap_megatron_mimo_model,
+    )
+
     forward_backward_func = get_forward_backward_func(
         schedule_pg_collection=mimo_runtime.multimodule_pg_collection
     )
-    return forward_backward_func(
-        forward_step_func=partial(
-            mimo_forward_with_post_processing_fn,
-            post_processing_fn=post_processing_fn,
-            sampling_params=sampling_params,
-            global_valid_seqs=global_valid_seqs,
-            global_valid_toks=global_valid_toks,
-        ),
-        data_iterator=data_iterator,
-        model=[model],
-        num_microbatches=num_microbatches,
-        seq_length=seq_length,
-        micro_batch_size=mbs,
-        forward_only=forward_only,
-        p2p_communicator=mimo_runtime.multimodule_communicator,
-        pg_collection=mimo_runtime.multimodule_pg_collection,
+    # Encoder ranks hold no routers, so they have nothing to replay or clear.
+    replay_model = (
+        unwrap_megatron_mimo_model(model).language_model if use_router_replay else None
     )
+    if replay_model is not None:
+        clear_router_replay(replay_model)
+    try:
+        return forward_backward_func(
+            forward_step_func=partial(
+                mimo_forward_with_post_processing_fn,
+                post_processing_fn=post_processing_fn,
+                sampling_params=sampling_params,
+                global_valid_seqs=global_valid_seqs,
+                global_valid_toks=global_valid_toks,
+                use_router_replay=replay_model is not None,
+                router_replay_train=router_replay_train,
+            ),
+            data_iterator=data_iterator,
+            model=[model],
+            num_microbatches=num_microbatches,
+            seq_length=seq_length,
+            micro_batch_size=mbs,
+            forward_only=forward_only,
+            p2p_communicator=mimo_runtime.multimodule_communicator,
+            pg_collection=mimo_runtime.multimodule_pg_collection,
+        )
+    finally:
+        if replay_model is not None:
+            clear_router_replay(replay_model)
 
 
 def megatron_forward_backward(

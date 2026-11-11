@@ -1043,6 +1043,24 @@ class TestApplyMoeConfig:
         _apply_moe_config(model_cfg, config)
         assert model_cfg.moe_router_fusion is False
 
+    def test_router_replay_rejects_fusion_inherited_from_the_checkpoint(self):
+        from nemo_rl.models.megatron.setup import _apply_moe_config
+
+        # The recipe omits moe_router_fusion; the provider rebuilt from the
+        # checkpoint's run_config has it on, so replayed routes would be ignored.
+        model_cfg = SimpleNamespace(moe_router_fusion=True)
+        config = {
+            "megatron_cfg": self._base_moe_megatron_cfg(),
+            "router_replay": {"enabled": True},
+        }
+
+        with pytest.raises(ValueError, match="resolved model config"):
+            _apply_moe_config(model_cfg, config)
+
+        config["megatron_cfg"]["moe_router_fusion"] = False
+        _apply_moe_config(model_cfg, config)
+        assert model_cfg.moe_router_fusion is False
+
     @staticmethod
     def _base_moe_megatron_cfg() -> dict:
         return {

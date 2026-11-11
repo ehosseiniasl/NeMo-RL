@@ -1673,6 +1673,14 @@ def _apply_moe_config(model_cfg: Any, config: PolicyConfig) -> None:
     model_cfg.moe_router_dtype = config["megatron_cfg"]["moe_router_dtype"]
     if "moe_router_fusion" in config["megatron_cfg"]:
         model_cfg.moe_router_fusion = config["megatron_cfg"]["moe_router_fusion"]
+    # validate_router_replay_config only sees the recipe key; a megatron_bridge
+    # checkpoint's run_config can still turn fusion on when the recipe omits it.
+    if router_replay_enabled(config) and getattr(model_cfg, "moe_router_fusion", False):
+        raise ValueError(
+            "router_replay.enabled requires moe_router_fusion=false, but the resolved "
+            "model config has it on (inherited from the checkpoint's run_config). "
+            "Set policy.megatron_cfg.moe_router_fusion: false."
+        )
 
     # The below two configs (and "freeze_moe_router") are used to stabilize moe training
     # by preventing updates to the moe router. We found that this is helpful in reducing

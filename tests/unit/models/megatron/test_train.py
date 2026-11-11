@@ -1393,6 +1393,148 @@ class TestMIMOForwardStep:
                 arguments
             )
 
+    @staticmethod
+    def _replay_fixture(local_index, *, seq_parallel=False):
+        from nemo_rl.models.megatron.data import ProcessedMicrobatch
+
+        calls = {}
+
+        class Adapter:
+            cfg = SimpleNamespace(seq_parallel=seq_parallel)
+
+            def partition(self, **kwargs):
+                calls.update(kwargs)
+                batch = {"global_token_index": local_index}
+                return SimpleNamespace(get_batch=lambda: batch)
+
+        input_ids = torch.tensor([[10, 11, 12, 13]])
+        # One MoE layer, top-2; the last token has no route.
+        routes = torch.tensor([[[[0, 1]], [[2, 3]], [[4, 5]], [[-1, -1]]]])
+        microbatch = ProcessedMicrobatch(
+            data_dict={},
+            input_ids=input_ids,
+            input_ids_cp_sharded=input_ids,
+            attention_mask=None,
+            position_ids=None,
+            packed_seq_params=None,
+            cu_seqlens_padded=None,
+            routed_experts=routes,
+        )
+        mimo_model = SimpleNamespace(partition_adapter=Adapter())
+        return microbatch, mimo_model, calls
+
+    def test_mimo_routes_follow_the_model_partition(self):
+        from nemo_rl.models.megatron.train import _mimo_local_routed_experts
+
+        # This rank owns tokens 2 and 1, plus one row of partition padding.
+        microbatch, mimo_model, calls = self._replay_fixture(torch.tensor([[2, 1, -1]]))
+        boundaries = {
+            "cu_seqlens": torch.tensor([[0, 4]]),
+            "cu_seqlens_padded": torch.tensor([[0, 4]]),
+            "max_seqlen": torch.tensor([4]),
+        }
+
+        local, generated = _mimo_local_routed_experts(
+            microbatch, mimo_model, boundaries
+        )
+
+        assert local.tolist() == [[[[4, 5]], [[2, 3]], [[-1, -1]]]]
+        assert generated is None
+        assert calls["global_token_index"].tolist() == [[0, 1, 2, 3]]
+        for key, value in boundaries.items():
+            assert calls[key] is value
+        assert calls["embeddings"] is None and calls["labels"] is None
+
+        # Generated-token flags follow the same order; padding is not generated.
+        _, generated = _mimo_local_routed_experts(
+            microbatch,
+            mimo_model,
+            boundaries,
+            generated_mask=torch.tensor([[0.0, 1.0, 1.0, 0.0]]),
+        )
+        assert generated.tolist() == [[True, True, False]]
+
+    def test_mimo_routes_reject_mismatched_rows_and_sequence_parallel(self):
+        from nemo_rl.models.megatron.train import _mimo_local_routed_experts
+
+        microbatch, mimo_model, _ = self._replay_fixture(torch.tensor([[0, 1]]))
+        microbatch.routed_experts = microbatch.routed_experts[:, :3]
+        with pytest.raises(ValueError, match="laid out like the model's input rows"):
+            _mimo_local_routed_experts(microbatch, mimo_model, {})
+
+        microbatch, mimo_model, _ = self._replay_fixture(
+            torch.tensor([[0, 1]]), seq_parallel=True
+        )
+        with pytest.raises(NotImplementedError, match="sequence parallelism"):
+            _mimo_local_routed_experts(microbatch, mimo_model, {})
+
+    @pytest.mark.parametrize("router_replay_train", [False, True])
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_mimo_forward_arms_and_releases_router_replay(
+        self, monkeypatch, router_replay_train, fails
+    ):
+        from nemo_rl.models.megatron import train
+
+        microbatch, mimo_model, _ = self._replay_fixture(torch.tensor([[0, 1, 2, 3]]))
+        microbatch.data_dict = {
+            "token_mask": torch.tensor([[0, 0, 1, 1]]),
+            "sample_mask": torch.tensor([1.0]),
+        }
+        language_model = object()
+        mimo_model.role = SimpleNamespace(has_language_module=True)
+        mimo_model.special_token_ids = {}
+        mimo_model.language_model = language_model
+        events = []
+        monkeypatch.setattr(
+            train,
+            "set_router_replay_forward",
+            lambda model, routes, generated_tokens: events.append(
+                ("forward", model, routes.tolist())
+            ),
+        )
+        monkeypatch.setattr(
+            train,
+            "set_router_replay_backward",
+            lambda model: events.append(("backward", model)),
+        )
+        monkeypatch.setattr(
+            train,
+            "clear_router_replay",
+            lambda model: events.append(("clear", model)),
+        )
+
+        def forward(**batch):
+            events.append(("model",))
+            if fails:
+                raise RuntimeError("forward failed")
+            return torch.ones(1, 4), batch["loss_mask"]
+
+        with (
+            patch(
+                "megatron.bridge.training.megatron_mimo_parallel_utils."
+                "unwrap_megatron_mimo_model",
+                return_value=mimo_model,
+            ),
+            pytest.raises(RuntimeError) if fails else nullcontext(),
+        ):
+            train.mimo_forward_with_post_processing_fn(
+                iter([microbatch]),
+                MagicMock(side_effect=forward),
+                use_router_replay=True,
+                router_replay_train=router_replay_train,
+            )
+
+        assert events[0] == (
+            "forward",
+            language_model,
+            [[[[0, 1]], [[2, 3]], [[4, 5]], [[-1, -1]]]],
+        )
+        assert events[1] == ("model",)
+        if fails or not router_replay_train:
+            assert events[2:] == [("clear", language_model)]
+        else:
+            assert events[2:] == [("backward", language_model)]
+
 
 class TestMegatronForwardBackward:
     """Tests for megatron_forward_backward function."""
@@ -1434,6 +1576,8 @@ class TestMegatronForwardBackward:
             "sampling_params": None,
             "global_valid_seqs": None,
             "global_valid_toks": None,
+            "use_router_replay": False,
+            "router_replay_train": False,
         }
         assert call_kwargs == {
             "data_iterator": data_iterator,
@@ -1446,6 +1590,61 @@ class TestMegatronForwardBackward:
             "pg_collection": runtime.multimodule_pg_collection,
         }
         assert result == mock_fb_func.return_value
+
+    @pytest.mark.parametrize("language_rank", [True, False])
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_mimo_router_replay_is_cleared_around_the_schedule(
+        self, monkeypatch, language_rank, fails
+    ):
+        from nemo_rl.models.megatron import train
+
+        language_model = object()
+        events = []
+
+        def schedule(**kwargs):
+            events.append(("schedule", kwargs["forward_step_func"].keywords))
+            if fails:
+                raise RuntimeError("schedule failed")
+            return []
+
+        monkeypatch.setattr(train, "get_forward_backward_func", lambda **_: schedule)
+        monkeypatch.setattr(
+            train, "clear_router_replay", lambda model: events.append(("clear", model))
+        )
+        mimo_model = SimpleNamespace(
+            language_model=language_model if language_rank else None
+        )
+        runtime = SimpleNamespace(
+            multimodule_pg_collection=object(), multimodule_communicator=object()
+        )
+        with (
+            patch(
+                "megatron.bridge.training.megatron_mimo_parallel_utils."
+                "unwrap_megatron_mimo_model",
+                return_value=mimo_model,
+            ),
+            pytest.raises(RuntimeError) if fails else nullcontext(),
+        ):
+            train.megatron_mimo_forward_backward(
+                model=MagicMock(),
+                data_iterator=iter([]),
+                num_microbatches=1,
+                seq_length=8,
+                mbs=1,
+                mimo_runtime=runtime,
+                use_router_replay=True,
+                router_replay_train=True,
+            )
+
+        step_keywords = events[1 if language_rank else 0][1]
+        assert step_keywords["use_router_replay"] is language_rank
+        assert step_keywords["router_replay_train"] is True
+        if language_rank:
+            assert events[0] == ("clear", language_model)
+            assert events[2] == ("clear", language_model)
+            assert len(events) == 3
+        else:
+            assert len(events) == 1
 
     @patch("nemo_rl.models.megatron.train.get_forward_backward_func")
     def test_megatron_forward_backward_calls_forward_backward_func(self, mock_get_fb):

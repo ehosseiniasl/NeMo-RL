@@ -829,6 +829,117 @@ class TestMimoMediaTokenValidityMask:
         assert split.image_token_id == 7
 
 
+# ── MIMO router replay ───────────────────────────────────────────────────
+
+
+class _PastTheSchedule(Exception):
+    """Raised by the fake schedule once its kwargs are captured."""
+
+
+def _routed_batch():
+    batch = _fake_batch()
+    batch["routed_experts"] = torch.zeros(8, 257, 1, 2, dtype=torch.int32)
+    return batch
+
+
+class TestMIMORouterReplay:
+    """The MIMO paths arm router replay only on language ranks and only
+    where the non-MIMO path would: train and prev-logprob, never reference."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_grad_mode(self):
+        # _get_logprobs_mimo enters torch.no_grad() by hand and only exits on
+        # the normal return path. The tests below raise out of the schedule, so
+        # without this the rest of the pytest process would run with grad off.
+        prev = torch.is_grad_enabled()
+        yield
+        torch.set_grad_enabled(prev)
+
+    @staticmethod
+    def _replay_worker(active_module_name):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w._router_replay_enabled = True
+        w.timer = MagicMock()
+        w.media_placeholder_token_id = None
+        w.mimo_runtime = SimpleNamespace(active_module_name=active_module_name)
+        w._reduce_mimo_valid_counts = MagicMock(
+            return_value=(torch.tensor(8.0), torch.tensor(128.0))
+        )
+        return w
+
+    @pytest.mark.parametrize("language_rank", [True, False])
+    def test_mimo_train_replays_routes_on_language_ranks_only(
+        self, mock_module_symbols, language_rank
+    ):
+        from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+
+        w = self._replay_worker(MIMO_LANGUAGE_MODULE_KEY if language_rank else "images")
+        with patch(
+            f"{WORKER_MOD}.megatron_mimo_forward_backward", return_value=[]
+        ) as schedule:
+            w._train_mimo_microbatch_body(
+                {"num_chunks": 0, "mbs": 4, "loss_fn": w._test_loss_fn},
+                _routed_batch(),
+                num_microbatches=2,
+                sequence_length=16,
+            )
+        kwargs = schedule.call_args.kwargs
+        assert kwargs["use_router_replay"] is language_rank
+        assert kwargs["router_replay_train"] is True
+
+    def test_mimo_train_requires_routes_on_language_ranks(self, mock_module_symbols):
+        from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+
+        w = self._replay_worker(MIMO_LANGUAGE_MODULE_KEY)
+        with (
+            patch(f"{WORKER_MOD}.megatron_mimo_forward_backward") as schedule,
+            pytest.raises(RuntimeError, match="requires routed_experts for train"),
+        ):
+            w._train_mimo_microbatch_body(
+                {"num_chunks": 0, "mbs": 4, "loss_fn": w._test_loss_fn},
+                _fake_batch(),
+                num_microbatches=2,
+                sequence_length=16,
+            )
+        schedule.assert_not_called()
+
+    @pytest.mark.parametrize("language_rank", [True, False])
+    @pytest.mark.parametrize("require_router_replay", [True, False])
+    def test_mimo_logprobs_replay_routes_only_when_required(
+        self, mock_module_symbols, language_rank, require_router_replay
+    ):
+        from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+
+        w = self._replay_worker(MIMO_LANGUAGE_MODULE_KEY if language_rank else "images")
+        captured = {}
+
+        def schedule(**kwargs):
+            captured.update(kwargs)
+            raise _PastTheSchedule
+
+        with (
+            patch(f"{WORKER_MOD}.megatron_mimo_forward_backward", side_effect=schedule),
+            patch(f"{WORKER_MOD}.attach_media_token_validity_mask"),
+            pytest.raises(_PastTheSchedule),
+        ):
+            w._get_logprobs_mimo(
+                data=_routed_batch(),
+                micro_batch_size=4,
+                require_router_replay=require_router_replay,
+                num_microbatches=2,
+                sequence_length=16,
+            )
+        # Reference logprobs pass require_router_replay=False and must not replay.
+        assert captured["use_router_replay"] is (
+            language_rank and require_router_replay
+        )
+        assert captured["forward_only"] is True
+        # A forward-only pass keeps no backward queue.
+        assert captured.get("router_replay_train", False) is False
+
+
 # ── finish_train_step ────────────────────────────────────────────────────
 
 
