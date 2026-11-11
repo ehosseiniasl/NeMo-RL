@@ -902,6 +902,35 @@ def test_refresh_hpc_modules_after_layerwise_reload(monkeypatch):
     hpc_module.process_weights_after_loading.assert_called_once_with(model)
 
 
+@pytest.mark.vllm
+def test_routed_experts_capture_layer_ids_follows_the_capture_binding(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    class FakeMoERunner:
+        def __init__(self, layer_id):
+            self.layer_id = layer_id
+
+    class FakeCaptureSource:
+        def __init__(self, layer_id):
+            self.layer_id = layer_id
+            self.capture_fn = None
+
+    # Dense layers 0 and 2 have no router, so their capture columns stay unwritten.
+    modules = [
+        object(),
+        FakeMoERunner(5),
+        FakeCaptureSource(1),
+        FakeMoERunner(3),
+        FakeMoERunner(5),
+    ]
+    model = SimpleNamespace(modules=lambda: modules)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.layer.MoERunner", FakeMoERunner
+    )
+
+    assert vllm_backend.routed_experts_capture_layer_ids(model) == [1, 3, 5]
+
+
 class _DeferredReloadLayer(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()

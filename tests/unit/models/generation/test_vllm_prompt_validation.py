@@ -81,6 +81,7 @@ def test_workers_validate_returned_prompt_before_rebuilding_trace(
     worker.routed_experts_dtype = torch.int32
     # Mirror BaseVllmGenerationWorker._init_config(), which this lightweight
     # __new__-based fixture intentionally bypasses.
+    worker._routed_experts_layer_ids = None
     worker._native_lora_request = None
     worker.cfg = {
         "_pad_token_id": 0,
@@ -229,6 +230,7 @@ def test_workers_handle_mixed_bos_prompts(
     worker.routed_experts_dtype = torch.int32
     # Mirror BaseVllmGenerationWorker._init_config(), which this lightweight
     # __new__-based fixture intentionally bypasses.
+    worker._routed_experts_layer_ids = None
     worker._native_lora_request = None
     worker.cfg = {
         "_pad_token_id": 0,

@@ -230,8 +230,9 @@ def _grouped_hybrid_moe_columns(pattern: str) -> tuple[tuple[int, ...], int]:
 
     Nemotron4 packs a mixer and the MoE that follows it into one HF decoder
     layer, so ``ME`` and ``*E`` are one layer each; a mixer not followed by an
-    ``E`` (``M``, ``*``, ``-``) is a layer of its own. Their vLLM model reports
-    routes per HF decoder layer. Any other block (an ``E`` that does not follow
+    ``E`` (``M``, ``*``, ``-``) is a layer of its own. Their vLLM model captures
+    routes per HF decoder layer, which is what older vLLM workers staged; the
+    worker now stages the MoE columns only. Any other block (an ``E`` that does not follow
     ``M`` or ``*``) is not a layout this mapping knows, so it raises rather than
     guessing a column. Returns ``(column per MoE layer, num_hf_layers)``.
     """
@@ -278,9 +279,9 @@ def router_replay_dimensions(model_config: Any) -> tuple[int, int]:
 def router_replay_layout(model_config: Any) -> RouteLayout:
     """Return the model-owned route layout: MoE layer numbers, total layers, top-k.
 
-    This is what the deferred route executor needs to accept a vLLM fragment
-    with one column per transformer layer next to a MInf fragment with one
-    column per MoE layer; :func:`router_replay_dimensions` is its
+    This is what the deferred route executor needs to accept a fragment with
+    one column per transformer layer (older vLLM workers) next to a fragment
+    with one column per MoE layer (MInf, and vLLM now); :func:`router_replay_dimensions` is its
     ``(num_moe_layers, top_k)`` projection.
     """
     num_moe_layers, top_k = router_replay_dimensions(model_config)

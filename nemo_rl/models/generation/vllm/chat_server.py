@@ -101,6 +101,8 @@ from nemo_rl.models.generation.vllm.utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
+# Chat choices per logged line of missing/surplus route rows.
+_ROUTE_STATS_LOG_EVERY = 1000
 
 
 class NeMoRLOpenAIChatRequestMixin:
@@ -650,6 +652,12 @@ class NeMoRLOpenAIServingChatMixin:
                 logger=LOGGER,
                 routed_experts_dtype=host.routed_experts_dtype,
                 encode_for_wire=not capture_routes,
+                prompt_start=host._routed_experts_prompt_start(request),
+                layer_ids=host._routed_experts_layer_ids,
+                route_stats=host._routed_experts_stats,
+            )
+            host._routed_experts_stats.log_and_reset(
+                LOGGER, every=_ROUTE_STATS_LOG_EVERY
             )
 
         return response
@@ -874,6 +882,10 @@ def register_routes(
             sampling_params = super().to_sampling_params(*args, **kwargs)
             if self.ng_capture is not None:
                 host._prefix_recovery.on_sampling_params(self, sampling_params)
+            if host._return_routed_experts_enabled():
+                sampling_params.routed_experts_prompt_start = (
+                    host._routed_experts_prompt_start(self)
+                )
             if self._template_reasoning_ended is not None:
                 # vLLM's serving reads its own from the spliced prompt; the
                 # worker's engine client hands the engine this one instead.

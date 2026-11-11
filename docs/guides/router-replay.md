@@ -143,8 +143,12 @@ The fallback is intentionally route-local: it does not disable Router Replay for
 The final token of every sequence also uses the sentinel: vLLM never runs a sequence's last sampled token through the model, so it has no route to replay.
 This is expected and is not counted as a missing route.
 
-When fallback is used, the vLLM worker emits a `R3 router replay fallback:` warning to the run log naming the affected sample count and missing token-route count.
-Fallback should normally be absent or rare; frequent warnings mean a meaningful share of token routes used the policy's normal router instead of replay.
+When fallback is used, the vLLM chat worker counts the missing rows and logs one
+`R3 routes over N chat choices: ...` line per 1000 choices (choices with missing
+rows, missing rows, surplus rows), plus one line for the last, partial window when
+the worker shuts down. Fallback should normally be absent or rare; a window with
+many missing rows means a meaningful share of token routes used the policy's
+normal router instead of replay.
 
 The generation backend also computes `r3/routed_experts_fallback_token_route_fraction`, but no training loop currently forwards it to the metric logger, so do not rely on it in dashboards or gates.
 

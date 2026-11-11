@@ -97,6 +97,8 @@ from nemo_rl.models.generation.vllm.request_pipeline import (
 )
 from nemo_rl.models.generation.vllm.utils import (
     format_prompt_for_vllm_generation,
+    merge_routed_experts_layer_ids,
+    require_routed_experts_prompt_start,
     take_reasoning_ended,
     validate_rollout_prompt,
 )
@@ -105,6 +107,8 @@ from nemo_rl.telemetry.setup import shutdown_telemetry
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
+# Chat choices per logged line of missing/surplus route rows.
+_ROUTE_STATS_LOG_EVERY = 1000
 
 
 # The captured model call the current HTTP request serves. Set when capture
@@ -784,6 +788,19 @@ class VllmAsyncGenerationWorkerImpl(
                         "generation.nvfp4_pertoken_rollout selected no "
                         "RoutedExperts targets across the vLLM model"
                     )
+            if self._return_routed_experts_enabled():
+                # Every chat call asks the engine for routes from its own
+                # prompt start; fail here if this vLLM build cannot honour it.
+                require_routed_experts_prompt_start(self.SamplingParams)
+                # Before the HTTP server starts: every served response keeps
+                # only these capture columns.
+                self._routed_experts_layer_ids = merge_routed_experts_layer_ids(
+                    await resolve_collective_rpc_result(
+                        self.llm.collective_rpc(
+                            "report_routed_experts_layer_ids", args=tuple()
+                        )
+                    )
+                )
         self.vllm_device_ids = await self.report_device_id_async()
         if self._mtp_speculative_enabled:
             await self.llm.collective_rpc(
@@ -1385,6 +1402,19 @@ class VllmAsyncGenerationWorkerImpl(
 
         return resolve_admission_prefix(admission, self._chain_prefix)
 
+    def _routed_experts_prompt_start(self, request: Any) -> int:
+        """First prompt position whose routes the engine returns for ``request``.
+
+        A captured call needs routes only for its new tokens plus the boundary row
+        its prefill rewrites; earlier positions were staged with the previous calls
+        of the same rollout. Uncaptured calls get the routes of the whole prompt.
+        """
+        state = self._capture_registry.get(request)
+        if state is None:
+            return 0
+        prev_len = state.call.admission.prev_len
+        return prev_len - boundary_route_rows(prev_len)
+
     @staticmethod
     def _delta_align_routed_experts(
         payload: dict[str, Any],
@@ -1394,7 +1424,7 @@ class VllmAsyncGenerationWorkerImpl(
         generated_len: int,
         restored: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """Slice native routes for the delta plus boundary row and bind metadata.
+        """Validate native delta routes and bind metadata for local capture.
 
         A resumed call's ``restored`` routes replace this call's rows for its
         restored prefix; the boundary row, the row at the cut and the tail keep
@@ -1416,17 +1446,15 @@ class VllmAsyncGenerationWorkerImpl(
         try:
             if not isinstance(routed, torch.Tensor):
                 raise TypeError("captured routed_experts must be a native tensor")
-            expected_full_len = prompt_len + generated_len
-            if routed.dim() != 3 or routed.shape[0] != expected_full_len:
-                raise ValueError(
-                    f"route shape {tuple(routed.shape)} does not match engine sequence "
-                    f"length {expected_full_len}"
-                )
             boundary_rows = boundary_route_rows(prev_len)
-            # Keep this as a view: capture uses a local client, and SimpleStorage
-            # serializes only the slice's bytes. Message routes sent through
-            # Ray/pickle use slice_routed_experts() to copy only their token span.
-            routed = routed[prev_len - boundary_rows :]
+            start = prev_len - boundary_rows
+            expected_len = prompt_len + generated_len - start
+            if routed.dim() != 3 or routed.shape[0] != expected_len:
+                raise ValueError(
+                    f"route shape {tuple(routed.shape)} does not match the engine "
+                    f"sequence from position {start} ({expected_len} rows)"
+                )
+            # The engine already returned the delta plus boundary row.
             if restored is not None:
                 restored = restored.to(dtype=routed.dtype)
                 if tuple(routed.shape[1:]) != tuple(restored.shape[1:]):
@@ -1435,7 +1463,7 @@ class VllmAsyncGenerationWorkerImpl(
                     raise ValueError(
                         "resumed routed experts do not match prefix plus generated tail"
                     )
-                # A copy: the view above is the response's own routes. The
+                # A copy: the tensor above is the response's own routes. The
                 # restored final row is a placeholder; the current one is kept.
                 routed = routed.clone()
                 replace_len = restored.shape[0] - 1
@@ -1483,6 +1511,8 @@ class VllmAsyncGenerationWorkerImpl(
                 # Auxiliary inference calls have no capture admission or token
                 # bundle. Standalone routes violate Gym's metadata contract.
                 for choice in content.get("choices") or []:
+                    # vLLM's own copy of the completion routes; nothing reads it.
+                    choice.pop("routed_experts", None)
                     message = choice.get("message")
                     if isinstance(message, dict) and not all(
                         message.get(field) is not None
@@ -1858,6 +1888,7 @@ class VllmAsyncGenerationWorkerImpl(
             return_routed_experts=self._return_routed_experts_enabled(),
             routed_experts_dtype=self.routed_experts_dtype,
             device=device,
+            layer_ids=self._routed_experts_layer_ids,
         )
         return result, final_output
 
@@ -2332,6 +2363,9 @@ class VllmAsyncGenerationWorkerImpl(
                 self.http_server.should_exit = True
                 await asyncio.to_thread(self.server_thread.join)
                 self.server_thread = None
+                # No more chat calls: log the last, partial window of route
+                # stats (nothing is logged when it holds no choices).
+                self._routed_experts_stats.log_and_reset(LOGGER, every=1)
 
             if self._sparse_refit_receiver is not None:
                 await asyncio.to_thread(self._sparse_refit_receiver.shutdown)
