@@ -1706,21 +1706,6 @@ def install_output_loop_yield(llm: Any, *, reader_budget_s: float) -> None:
 
     socket.recv_multipart = recv_multipart
 
-def _register_nemotron4_vlm(patch_logger) -> None:
-    """Register NT4 as multimodal when NeMo RL is importable.
-
-    serve_vllm_on_ray.py runs this module by path in containers without NeMo
-    RL, where the registration does not apply.
-    """
-    try:
-        from nemo_rl.models.generation.vllm.nemotron4_vlm import (
-            register_nemotron4_vlm,
-        )
-    except ImportError:
-        return
-    register_nemotron4_vlm(patch_logger)
-
-
 def ensure_vllm_source_compat() -> None:
     """Apply interpreter-independent vLLM source-compat patches.
 
@@ -1740,7 +1725,6 @@ def ensure_vllm_source_compat() -> None:
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
     _patch_vllm_cutedsl_available_requires_quack(patch_logger)
     _patch_vllm_fa4_available_requires_quack(patch_logger)
-    _register_nemotron4_vlm(patch_logger)
 
 
 def _apply_vllm_patches(
@@ -1801,7 +1785,6 @@ def _apply_vllm_patches(
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
     _patch_vllm_cutedsl_available_requires_quack(patch_logger)
     _patch_vllm_fa4_available_requires_quack(patch_logger)
-    _register_nemotron4_vlm(patch_logger)
     _patch_vllm_moe_routed_experts_capture(
         patch_logger, required=require_moe_routed_experts_capture
     )
