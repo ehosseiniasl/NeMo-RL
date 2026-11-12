@@ -1318,6 +1318,16 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         distributed reduction, returning results merged across ranks. Therefore, we shard the
         input by DP and call in parallel, then take the result from the first worker.
         """
+        if self.mimo_config is not None:
+            # The calibration hooks and the plain-Policy sharding axes assume a
+            # non-MIMO Megatron model; vLLM keeps its default k/v scales (1.0).
+            return {
+                "format": "fp8",
+                "percentile": percentile,
+                "margin": margin,
+                "layers": {},
+            }
+
         dp_size = self.data_parallel_size
         if self.use_dynamic_batches:
             self.dynamic_batching_args["max_tokens_per_microbatch"] = self.cfg[
