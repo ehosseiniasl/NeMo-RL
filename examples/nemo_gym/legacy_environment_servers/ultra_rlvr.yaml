@@ -1,4 +1,4 @@
-# Explicit legacy Environment Servers shared by the Ultra RLVR recipes and prefetch config.
+# Explicit Environment Servers matching the pinned Gym configs, shared by the Ultra RLVR recipes and prefetch config.
 env:
   nemo_gym:
     math_with_judge_environment_server:
