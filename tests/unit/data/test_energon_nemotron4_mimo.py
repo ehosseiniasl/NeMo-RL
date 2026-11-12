@@ -31,6 +31,7 @@ from megatron.energon.errors import FatalSampleError
 
 from nemo_rl.data.energon.config import EnergonLoaderConfig, EnergonTaskEncoderConfig
 from nemo_rl.data.energon.mimo_image_split import (
+    _FRAME_WEIGHT,
     FAILED_IMAGE_DOCUMENTS_KEY,
     SLOWEST_ENCODER_RANK_COST_KEY,
     EncoderShard,
@@ -64,7 +65,11 @@ pytestmark = [pytest.mark.mcore, pytest.mark.usefixtures("energon_worker_context
 
 
 def _encoder(
-    role: str | None, dtype: torch.dtype | None = None
+    role: str | None,
+    dtype: torch.dtype | None = None,
+    *,
+    video_min_num_frames: int = 2,
+    video_max_num_frames: int = 2,
 ) -> Nemotron4MultiModalTaskEncoder:
     processor = SimpleNamespace(
         image_token_id=18,
@@ -87,8 +92,8 @@ def _encoder(
         tokenizer=processor.tokenizer,
         patch_dim=2,
         temporal_patch_size=2,
-        video_min_num_frames=2,
-        video_max_num_frames=2,
+        video_min_num_frames=video_min_num_frames,
+        video_max_num_frames=video_max_num_frames,
         mimo_role=role,
         pixel_transport_dtype=dtype,
     )
@@ -344,7 +349,9 @@ def test_packed_rows_use_source_lengths_in_every_role(role: str | None) -> None:
 _IMAGE_TOKEN = 9
 
 
-def _split_encoder(shard: EncoderShard | None) -> Nemotron4MultiModalTaskEncoder:
+def _split_encoder(
+    shard: EncoderShard | None, temporal_patch_size: int = 2
+) -> Nemotron4MultiModalTaskEncoder:
     tokenizer = SimpleNamespace(
         pad_token_id=0,
         unk_token_id=None,
@@ -368,7 +375,7 @@ def _split_encoder(shard: EncoderShard | None) -> Nemotron4MultiModalTaskEncoder
         include_source_ids=True,
         tokenizer=tokenizer,
         patch_dim=2,
-        temporal_patch_size=2,
+        temporal_patch_size=temporal_patch_size,
         video_min_num_frames=2,
         video_max_num_frames=2,
         mimo_role="encoder",
@@ -464,19 +471,22 @@ def _png(width: int, height: int, color: tuple[int, int, int]) -> bytes:
     return data.getvalue()
 
 
-def _video(frames: int) -> MediaRef:
+def _video(frames: int, offset: int = 0) -> MediaRef:
     """A decoded 4 x 4 video at 2 frames per second; frames differ."""
-    pixels = torch.arange(frames * 48, dtype=torch.uint8).reshape(frames, 3, 4, 4)
-    return MediaRef("video", pixels * 5, (("video_fps", 2.0),))
+    pixels = torch.arange(frames * 48).reshape(frames, 3, 4, 4) * 5 + offset
+    return MediaRef("video", (pixels % 256).to(torch.uint8), (("video_fps", 2.0),))
 
 
-def _video_plan(frames: int, media_index: int = 0) -> NemotronVisualPlan:
+def _video_plan(
+    frames: int, media_index: int = 0, temporal_patch_size: int = 2, side: int = 2
+) -> NemotronVisualPlan:
+    """A video plan: one patch size per frame, one output width per tubelet."""
     return NemotronVisualPlan(
         message_index=0,
         media_index=media_index,
         modality="video",
-        patch_sizes=((2, 2),) * frames,
-        embedding_widths=(1,) * frames,
+        patch_sizes=((side, side),) * frames,
+        embedding_widths=(side * side // 4,) * (frames // temporal_patch_size),
         frame_timestamps=tuple(frame / 2 for frame in range(frames)),
     )
 
@@ -531,19 +541,47 @@ def _pixels_per_image(batch: BatchedDataDict) -> list[torch.Tensor]:
     return list(pixels.split(patches, dim=1))
 
 
+def _units(
+    batch: BatchedDataDict, temporal_patch_size: int
+) -> list[list[torch.Tensor]]:
+    """The batch's encoder units in batch order: an image or a video tubelet.
+
+    ``num_frames`` has one entry per occurrence: 1 for an image, a multiple of T
+    for a video.
+    """
+    frames = iter(_pixels_per_image(batch))
+    value = batch.get("num_frames")
+    tensor = None if value is None else value.as_tensor()
+    counts = [] if tensor is None else tensor.tolist()
+    units = []
+    for count in counts:
+        unit_frames = 1 if count == 1 else temporal_patch_size
+        assert count % unit_frames == 0
+        units.extend(
+            [next(frames) for _ in range(unit_frames)]
+            for _ in range(count // unit_frames)
+        )
+    assert next(frames, None) is None
+    return units
+
+
+@pytest.mark.parametrize("temporal", [1, 2])
 @pytest.mark.parametrize("count", [2, 3])
-def test_own_image_decode_joins_back_to_the_full_decode(count: int) -> None:
+def test_own_image_decode_joins_back_to_the_full_decode(
+    count: int, temporal: int
+) -> None:
     """The own images of all encoder ranks join back to the full decode.
 
-    Image costs 166, 169 x 4 (video frames), 181: largest first beats the
-    contiguous cut, so the encoder ranks hold images that are not contiguous.
+    With T=1, image costs 166, 169 x 4 (video frames), 181: largest first beats
+    the contiguous cut, so the encoder ranks hold images that are not
+    contiguous. With T=2, the video is 2 tubelets of cost 334.
     The image_token_placement puts the encoder rows back in media order.
     """
     documents = [
         _own_image_document(
             "a",
             [MediaRef("image", _png(2, 2, (200, 10, 30))), _video(4)],
-            [_image_plan(1, 1, 0), _video_plan(4, 1)],
+            [_image_plan(1, 1, 0), _video_plan(4, 1, temporal)],
         ),
         _own_image_document(
             "b", [MediaRef("image", _png(8, 8, (0, 90, 250)))], [_image_plan(4, 4, 0)]
@@ -552,7 +590,7 @@ def test_own_image_decode_joins_back_to_the_full_decode(count: int) -> None:
     microbatch = pack_selected_samples(
         documents, pack_capacity=64, sequence_length_pad_multiple=4
     )
-    unsplit = _split_encoder(None)
+    unsplit = _split_encoder(None, temporal)
     full = unsplit.batch(
         [
             pack_selected_samples(
@@ -568,12 +606,15 @@ def test_own_image_decode_joins_back_to_the_full_decode(count: int) -> None:
     parts = [
         encoder.encode_batch(encoder.batch([deepcopy(microbatch)]))
         for encoder in (
-            _split_encoder(EncoderShard(index, count, decode_only_own_images=True))
+            _split_encoder(
+                EncoderShard(index, count, decode_only_own_images=True), temporal
+            )
             for index in range(count)
         )
     ]
     placement = parts[0][IMAGE_TOKEN_PLACEMENT_KEY].as_tensor()
-    assert placement[:, 0].tolist() != sorted(placement[:, 0].tolist())
+    if temporal == 1:
+        assert placement[:, 0].tolist() != sorted(placement[:, 0].tolist())
     rank_costs = []
     for part in parts:
         for key in ("input_ids", "token_mask"):
@@ -583,17 +624,22 @@ def test_own_image_decode_joins_back_to_the_full_decode(count: int) -> None:
         assert torch.equal(part[IMAGE_TOKEN_PLACEMENT_KEY].as_tensor(), placement)
         images = _pixels_per_image(part)
         assert int(part["num_frames"].as_tensor().sum()) == len(images)
-        rank_costs.append(sum(image_encoder_cost(image.shape[1]) for image in images))
+        rank_costs.append(
+            sum(
+                image_encoder_cost(unit[0].shape[1], len(unit))
+                for unit in _units(part, temporal)
+            )
+        )
     assert parts[0][SLOWEST_ENCODER_RANK_COST_KEY].tolist() == [max(rank_costs)]
     # The LLM gets the images in encoder rank order; the first image token slots
     # sort them back into media order.
-    images_in_rank_order = [
-        image for part in parts for image in _pixels_per_image(part)
-    ]
-    media_order = [images_in_rank_order[i] for i in placement[:, 0].argsort().tolist()]
-    assert len(media_order) == len(_pixels_per_image(full)) == 6
-    for got, want in zip(media_order, _pixels_per_image(full), strict=True):
-        assert torch.equal(got, want)
+    units_in_rank_order = [unit for part in parts for unit in _units(part, temporal)]
+    media_order = [units_in_rank_order[i] for i in placement[:, 0].argsort().tolist()]
+    assert len(media_order) == len(_units(full, temporal)) == 2 + 4 // temporal
+    for got, want in zip(media_order, _units(full, temporal), strict=True):
+        assert len(got) == len(want)
+        for got_frame, want_frame in zip(got, want, strict=True):
+            assert torch.equal(got_frame, want_frame)
     counts = [part[MIMO_MEDIA_OUTPUT_COUNTS_KEY].as_tensor() for part in parts]
     assert torch.cat(counts).tolist() == placement[:, 1].tolist()
     assert placement[:, 1].sum() == (full["input_ids"] == _IMAGE_TOKEN).sum()
@@ -641,9 +687,234 @@ def test_a_failed_own_decode_gives_black_frames_and_one_warning(caplog) -> None:
     for key, value in expected.items():
         assert torch.equal(_only_segment(black[key]), _only_segment(value)), key
     video, _ = adapter._process_owned_frames(
-        MediaRef("video", b"not a video"), _video_plan(4), sample, [1, 2]
+        MediaRef("video", b"not a video"), _video_plan(4), sample, [2, 3]
     )
     black_frame = _only_segment(black["pixel_values"])[:, :, :4, :4]
     assert torch.equal(
         _only_segment(video["pixel_values"]), black_frame.expand(2, -1, -1, -1)
     )
+    # One tubelet: 2 frames, one output width.
+    assert video["num_frames"].as_tensor().tolist() == [2]
+    assert video[MIMO_MEDIA_OUTPUT_COUNTS_KEY].as_tensor().tolist() == [1]
+
+
+def _output_counts(batch: BatchedDataDict) -> list[int]:
+    value = batch.get(MIMO_MEDIA_OUTPUT_COUNTS_KEY)
+    tensor = None if value is None else value.as_tensor()
+    return [] if tensor is None else tensor.tolist()
+
+
+@pytest.mark.parametrize("count", [8, 12])
+def test_own_tubelet_decode_assigns_whole_tubelets(count: int) -> None:
+    """With 8 or 12 encoder ranks, each rank owns whole tubelets.
+
+    The micro-batch mixes images and videos of 4, 8 and 12 frames (14 units).
+    Each rank decodes sorted frames whose tubelets are adjacent; the ranks
+    together own every frame once, and the placement covers every image token.
+    """
+    temporal = 2
+    documents = [
+        _own_image_document(
+            "a",
+            [MediaRef("image", _png(4, 4, (200, 10, 30))), _video(8)],
+            [_image_plan(2, 2, 0), _video_plan(8, 1, temporal, side=4)],
+        ),
+        _own_image_document(
+            "b",
+            [_video(12, offset=1), MediaRef("image", _png(8, 8, (0, 90, 250)))],
+            [_video_plan(12, 0, temporal), _image_plan(4, 4, 1)],
+        ),
+        _own_image_document("c", [_video(4, offset=2)], [_video_plan(4, 0, side=6)]),
+    ]
+    num_plans = sum(len(document.visual_plans) for document in documents)
+    microbatch = pack_selected_samples(
+        documents, pack_capacity=128, sequence_length_pad_multiple=4
+    )
+    unsplit = _split_encoder(None, temporal)
+    full = unsplit.batch(
+        [
+            pack_selected_samples(
+                [
+                    unsplit._multimodal_adapter.postencode(document)
+                    for document in documents
+                ],
+                pack_capacity=128,
+                sequence_length_pad_multiple=4,
+            )
+        ]
+    )
+    full_units = _units(full, temporal)
+    assert len(full_units) == 14
+    parts, owned = [], []
+    for index in range(count):
+        encoder = _split_encoder(
+            EncoderShard(index, count, decode_only_own_images=True), temporal
+        )
+        adapter = encoder._multimodal_adapter
+        calls: list[tuple[NemotronVisualPlan, list[int]]] = []
+
+        def spy(
+            ref,
+            plan,
+            sample,
+            frames,
+            original=adapter._process_owned_frames,
+            calls=calls,
+        ):
+            calls.append((plan, list(frames)))
+            return original(ref, plan, sample, frames)
+
+        with patch.object(adapter, "_process_owned_frames", side_effect=spy):
+            parts.append(encoder.encode_batch(encoder.batch([deepcopy(microbatch)])))
+        assert len(calls) == num_plans
+        owned.append(calls)
+
+    # Whole tubelets: sorted frames, each tubelet's frames adjacent and in order.
+    for calls in owned:
+        for plan, frames in calls:
+            assert frames == sorted(set(frames))
+            if plan.modality == "video":
+                assert frames[::2] == [frame - 1 for frame in frames[1::2]]
+                assert all(frame % temporal == 0 for frame in frames[::2])
+    # Every frame of every plan has exactly one owner.
+    for plan_index in range(num_plans):
+        plan = owned[0][plan_index][0]
+        frames = [frame for calls in owned for frame in calls[plan_index][1]]
+        assert sorted(frames) == list(range(len(plan.patch_sizes)))
+
+    placement = parts[0][IMAGE_TOKEN_PLACEMENT_KEY].as_tensor()
+    assert placement.shape == (14, 2)
+    order = placement[:, 0].argsort()
+    starts, rows = placement[order, 0], placement[order, 1]
+    assert starts[0] == 0
+    assert torch.equal(starts[1:], (starts + rows)[:-1])
+    assert int(rows.sum()) == int((full["input_ids"] == _IMAGE_TOKEN).sum())
+    assert rows.tolist() == _output_counts(full)
+    for part in parts:
+        assert torch.equal(part[IMAGE_TOKEN_PLACEMENT_KEY].as_tensor(), placement)
+        assert part[FAILED_IMAGE_DOCUMENTS_KEY] == [[]]
+        for key in ("input_ids", "token_mask"):
+            assert torch.equal(part[key], full[key]), key
+        # Per rank: num_frames per occurrence (1 or a multiple of T) and one
+        # output count per unit, so the rows sum to the rank's media range.
+        value = part.get("num_frames")
+        frame_counts = [] if value is None else value.as_tensor().tolist()
+        assert all(n == 1 or n % temporal == 0 for n in frame_counts)
+        assert sum(frame_counts) == len(_pixels_per_image(part))
+        units = _units(part, temporal)
+        assert len(_output_counts(part)) == len(units)
+    counts_in_rank_order = [n for part in parts for n in _output_counts(part)]
+    assert counts_in_rank_order == placement[:, 1].tolist()
+    # The units of all ranks, put in media order by the placement, are the
+    # units of the full decode.
+    units_in_rank_order = [unit for part in parts for unit in _units(part, temporal)]
+    media_order = [units_in_rank_order[i] for i in order.tolist()]
+    for got, want in zip(media_order, full_units, strict=True):
+        assert len(got) == len(want)
+        for got_frame, want_frame in zip(got, want, strict=True):
+            assert torch.equal(got_frame, want_frame)
+
+
+def test_owned_frames_must_be_whole_sorted_tubelets() -> None:
+    adapter = _split_encoder(None)._multimodal_adapter
+    sample = SimpleNamespace(__key__="v")
+    for frames in ([1, 2], [0], [2, 3, 0, 1]):
+        with pytest.raises(ValueError, match="whole units"):
+            adapter._process_owned_frames(_video(4), _video_plan(4), sample, frames)
+    # A plan with one output width per frame does not fit T=2.
+    with pytest.raises(ValueError, match="output widths"):
+        adapter._process_owned_frames(
+            _video(4), _video_plan(4, temporal_patch_size=1), sample, [0, 1]
+        )
+
+
+def test_tubelet_cost_counts_every_frame_decode() -> None:
+    assert image_encoder_cost(16) == image_encoder_cost(16, 1) == 16 + _FRAME_WEIGHT
+    assert image_encoder_cost(16, 2) == image_encoder_cost(16) + _FRAME_WEIGHT
+
+
+# Shared with the vLLM nemotron4_t2 loader and the HF sampler tests (T=2,
+# video_min_num_frames=8, 2 fps): (source frames, source fps, max_frames, frames).
+FRAME_CAP_CASES = [
+    (7, 30.0, 4, 4),  # the reported case: was 6
+    (7, 30.0, 5, 4),  # odd cap: was 6
+    (7, 30.0, 6, 6),
+    (7, 30.0, 7, 6),
+    (7, 30.0, 64, 6),  # default cap: unchanged
+    (6, 30.0, 4, 4),  # was 6
+    (5, 30.0, 4, 4),
+    (4, 30.0, 4, 4),
+    (3, 30.0, 4, 2),
+    (2, 30.0, 2, 2),
+    (1, 30.0, 2, 2),  # one frame: one tubelet, the index repeats
+    (1, 30.0, 64, 2),
+    (7, 30.0, 2, 2),  # was 6
+    (7, 30.0, 3, 2),  # was 6
+    (9, 30.0, 4, 4),  # S >= min_frames: the cap already applied
+    (90, 30.0, 5, 4),
+    (90, 30.0, 64, 8),
+    (135, 30.0, 64, 10),  # rounded up
+    (17, 2.0, 64, 16),  # fps-limited, odd, rounded down
+    (15, 2.0, 7, 6),  # fps-limited, odd cap
+    (6, 2.0, 4, 4),  # was 6
+    (300, 29.97, 64, 20),
+    (1800, 30.0, 64, 64),
+    (9000, 30.0, 64, 64),
+    (9000, 30.0, 63, 62),
+    (9000, 30.0, 128, 128),
+]
+
+
+@pytest.mark.parametrize(
+    ("num_source_frames", "fps", "max_frames", "expected"), FRAME_CAP_CASES
+)
+def test_frame_cap_cases(
+    num_source_frames: int, fps: float, max_frames: int, expected: int
+) -> None:
+    """Training gives the shared frame counts for every cap its constructor accepts.
+
+    The constructor requires video_max_num_frames >= video_min_num_frames (8) and
+    a multiple of T (2); the other caps raise there, before any sampling.
+    """
+    if max_frames < 8 or max_frames % 2:
+        with pytest.raises(ValueError, match="video_max_num_frames"):
+            _encoder("encoder", video_min_num_frames=8, video_max_num_frames=max_frames)
+        return
+    adapter = _encoder(
+        "encoder", video_min_num_frames=8, video_max_num_frames=max_frames
+    )._multimodal_adapter
+    metadata = (
+        ("video_fps", fps),
+        ("video_duration", num_source_frames / fps),
+        ("video_num_frames", num_source_frames),
+    )
+    ref = MediaRef("video", torch.zeros(1, 3, 4, 4, dtype=torch.uint8), metadata)
+    selection = adapter._select_video_frames(ref)
+    assert len(selection.timestamps) == expected
+    assert expected % 2 == 0 and 2 <= expected <= max_frames // 2 * 2
+
+
+def test_a_short_video_source_gives_temporal_patch_size_frames() -> None:
+    """A source with fewer than T frames gives T frames: the last one repeats."""
+    adapter = _encoder("encoder")._multimodal_adapter
+    metadata = (("video_fps", 2.0), ("video_duration", 2.0), ("video_num_frames", 1))
+    pixels = torch.arange(48).reshape(1, 3, 4, 4).to(torch.uint8)
+    ref = MediaRef("video", pixels, metadata)
+    selection = adapter._select_video_frames(ref)
+    assert len(selection.timestamps) == adapter.temporal_patch_size == 2
+    plan = NemotronVisualPlan(
+        message_index=0,
+        media_index=0,
+        modality="video",
+        patch_sizes=((2, 2),) * 2,
+        embedding_widths=(1,),
+        frame_timestamps=selection.timestamps,
+    )
+    values, width = adapter._process_media(ref, plan, object())
+    assert width == 1
+    (frames,) = values["pixel_values"].tensors
+    assert frames is not None
+    assert frames.shape[0] == 2
+    assert torch.equal(frames[0], frames[1])
+    assert values["num_frames"].as_tensor().tolist() == [2]
+    assert values[MIMO_MEDIA_OUTPUT_COUNTS_KEY].as_tensor().tolist() == [1]

@@ -582,3 +582,29 @@ def test_mtp_hsm_in_both_locations_is_rejected():
                 }
             }
         )
+
+
+# ============================================================================
+# reject_outdated_video_temporal_compression
+# ============================================================================
+
+
+def test_top_level_video_temporal_compression_is_rejected():
+    with pytest.raises(
+        ValueError, match=r"policy\.megatron_cfg\.mimo\.video_temporal_compression"
+    ):
+        check_outdated_config(
+            {"policy": {"video_temporal_compression": {"temporal_patch_size": 2}}}
+        )
+
+
+def test_mimo_video_temporal_compression_passes():
+    check_outdated_config(
+        {
+            "policy": {
+                "megatron_cfg": {
+                    "mimo": {"video_temporal_compression": {"temporal_patch_size": 2}}
+                }
+            }
+        }
+    )

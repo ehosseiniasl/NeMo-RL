@@ -11,6 +11,9 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from nemo_rl.distributed.named_sharding import NamedSharding
+from nemo_rl.models.megatron.nm4_video_temporal_compression import (
+    VideoTemporalCompressionConfig,
+)
 
 if TYPE_CHECKING:
     from megatron.bridge.models.megatron_mimo import (
@@ -35,6 +38,11 @@ class MIMOSFTConfig(BaseModel):
     # Frames per video tubelet, the smallest piece that split keeps whole. Match
     # the task encoder's temporal_patch_size; it only affects video.
     encoder_media_split_temporal_patch_size: int = Field(default=2, gt=0)
+    # NM4 video tubelet size of the vision encoder and lazy init of its video patch
+    # embedder. The only switch that turns T>1 on: without it the model keeps the T of
+    # its source checkpoint (T=1 for every checkpoint trained without it). Use this
+    # block, not hf_config_overrides, which cannot add undeclared config keys.
+    video_temporal_compression: Optional[VideoTemporalCompressionConfig] = None
 
 
 def resolve_mimo_sft_config(policy_config: Mapping[str, Any]) -> MIMOSFTConfig | None:

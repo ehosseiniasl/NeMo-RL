@@ -245,12 +245,20 @@ def test_teacher_worker_group_rejects_manual_gc_on_a_teacher(monkeypatch):
         )
 
 
-def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatch):
-    """Left in, the teacher would load the student's weights and distill itself.
-
-    Resume keeps student weights out of the shared config by passing them as a
-    ``weights_path`` argument; this key arrives through the config instead.
-    """
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        # Left in, the teacher would load the student's weights and distill itself.
+        # Resume keeps student weights out of the shared config by passing them as a
+        # ``weights_path`` argument; this key arrives through the config instead.
+        ("pretrained_checkpoint",),
+        # The NM4 video tubelet size of the student is an architecture setting; the
+        # teacher takes its own from its checkpoint.
+        ("megatron_cfg", "mimo", "video_temporal_compression"),
+    ],
+    ids=lambda path: path[-1],
+)
+def test_teacher_worker_group_drops_student_only_keys(monkeypatch, dropped):
     import nemo_rl.distributed.worker_groups as worker_groups
     from nemo_rl.models.policy.teacher_worker_group import (
         TeacherConfig,
@@ -274,12 +282,17 @@ def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatc
     cluster.world_size.return_value = 1
     policy_config = {
         "model_name": "/ckpt/student",
-        "pretrained_checkpoint": {"format": "megatron_bridge", "path": "/ckpt/sft"},
-        "megatron_cfg": {"enabled": True},
+        "megatron_cfg": {"enabled": True, "mimo": {"parallelism": {}}},
         "automodel_cfg": {"enabled": False},
         "sequence_packing": {"enabled": False},
         "dynamic_batching": {"enabled": False},
     }
+    value = {"student": "only"}
+    *parents, key = dropped
+    student_block = policy_config
+    for name in parents:
+        student_block = student_block[name]
+    student_block[key] = value
     teacher_config = TeacherConfig(
         alias="teacher",
         model_name="/ckpt/teacher",
@@ -302,10 +315,12 @@ def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatc
         teacher_index=0,
     )
 
-    assert "pretrained_checkpoint" not in captured["cfg"]
-    assert "pretrained_checkpoint" not in teacher.cfg
+    for cfg in (captured["cfg"], teacher.cfg):
+        for name in parents:
+            cfg = cfg[name]
+        assert key not in cfg
     # The student's own config is left alone.
-    assert policy_config["pretrained_checkpoint"]["path"] == "/ckpt/sft"
+    assert student_block[key] == value
 
 
 def _disable_opd_full(teacher) -> None:

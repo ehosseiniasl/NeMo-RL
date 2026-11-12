@@ -557,10 +557,11 @@ def test_mimo_dp4_dp2_loader_owners_and_lanes(rank: int, single_owner: bool) -> 
         worker._configure_sft_dataloader.assert_not_called()
 
 
-def test_own_image_decode_rejects_video_tubelets() -> None:
+def test_own_image_decode_accepts_video_tubelets() -> None:
     from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
 
     worker = object.__new__(SFTMegatronPolicyWorker.__ray_metadata__.modified_class)
+    worker._sft_encoder_dp_client = None
     worker.mimo_runtime = MagicMock(active_module_name="images")
     # 2 encoder dp ranks and 1 LLM replica: 2 encoder ranks per LLM replica.
     worker.mimo_runtime.local_pg_collection.dp.size.return_value = 2
@@ -569,18 +570,23 @@ def test_own_image_decode_rejects_video_tubelets() -> None:
     grid.shape, grid.dim_names = [1], ["dp"]
     worker._is_replica_leader = MagicMock(return_value=True)
     worker._create_balance_group = MagicMock(return_value=None)
+    worker._check_encoder_placement = MagicMock()
+    worker._configure_sft_dataloader = MagicMock()
     options = {"temporal_patch_size": 2}
     task_encoder = {"name": "nemotron4_multimodal", "options": options}
     energon = {"model_family": "nemotron", "task_encoder": task_encoder}
-    with pytest.raises(NotImplementedError, match="temporal_patch_size: 1"):
-        worker.setup_sft_dataloader(
-            single_owner=True,
-            data_config={"energon": energon},
-            batch_size=1,
-            max_sequence_length=8,
-            placement_fingerprint="test",
-            only_unmask_final=False,
-        )
+    assert worker.setup_sft_dataloader(
+        single_owner=True,
+        data_config={"energon": energon},
+        batch_size=1,
+        max_sequence_length=8,
+        placement_fingerprint="test",
+        only_unmask_final=False,
+    )
+    # Own-image decode assigns whole video tubelets to the encoder ranks.
+    assert worker._configure_sft_dataloader.call_args.kwargs[
+        "encoder_shard"
+    ] == EncoderShard(index=0, count=2, decode_only_own_images=True)
 
 
 @pytest.mark.parametrize("release", ["commit_sft_batch", "abort_sft_batch"])

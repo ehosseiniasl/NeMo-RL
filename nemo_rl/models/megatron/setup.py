@@ -98,11 +98,11 @@ from nemo_rl.models.megatron.draft.optimizer import (
     build_draft_optimizer_override_provider,
 )
 from nemo_rl.utils.path_utils import (
-    listdir,
     maybe_enable_msc,
     open_path,
     path_exists,
     path_isdir,
+    resolve_iter_dir_from_root,
 )
 
 # NM4 exports carry no modeling code and no auto_map, so AutoConfig cannot read
@@ -579,6 +579,16 @@ from nemo_rl.models.megatron.mimo import (
     resolve_mimo_sft_config,
     validate_mimo_parallelism,
 )
+from nemo_rl.models.megatron.nm4_video_temporal_compression import (
+    add_video_temporal_compression_overrides,
+    apply_video_temporal_compression_to_hf_config,
+    apply_video_temporal_compression_to_import_bridge,
+    apply_video_temporal_compression_to_refit_bridge,
+    check_mimo_checkpoint_video_temporal_patch_size,
+    check_no_video_temporal_compression_model_overrides,
+    check_provider_video_temporal_patch_size,
+    resolve_video_temporal_compression,
+)
 from nemo_rl.models.megatron.router_replay import (
     clear_global_router_replay_instances,
     router_replay_enabled,
@@ -923,43 +933,6 @@ def _get_hf_config_overrides_hash(overrides: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
 
-def _resolve_iter_dir_from_root(
-    path: str,
-    not_found_msg: str,
-    config_key: str = "pretrained_checkpoint.path",
-) -> str:
-    """Resolve the latest iteration directory under ``path``.
-
-    Checks ``latest_checkpointed_iteration.txt`` first; falls back to scanning
-    for ``iter_*`` subdirectories and taking the last one (lexicographic order).
-    """
-    tracker = os.path.join(path, "latest_checkpointed_iteration.txt")
-    if path_exists(tracker):
-        with open_path(tracker) as f:
-            iteration_str = f.read().strip()
-        if iteration_str == "release":
-            return os.path.join(path, "release")
-        try:
-            return os.path.join(path, f"iter_{int(iteration_str):07d}")
-        except ValueError:
-            raise ValueError(
-                f"{config_key}={path!r}: "
-                f"latest_checkpointed_iteration.txt contains unexpected value "
-                f"{iteration_str!r}; expected an integer or 'release'."
-            )
-    try:
-        iter_subdirs = sorted(
-            d
-            for d in listdir(path)
-            if d.startswith("iter_") and path_isdir(os.path.join(path, d))
-        )
-    except (FileNotFoundError, NotADirectoryError):
-        iter_subdirs = []
-    if not iter_subdirs:
-        raise FileNotFoundError(not_found_msg)
-    return os.path.join(path, iter_subdirs[-1])
-
-
 def _resolve_peft_restore_dir(restore_from: str) -> str:
     """Resolve a ``megatron_cfg.peft.restore_from`` path to an iteration directory.
 
@@ -976,7 +949,7 @@ def _resolve_peft_restore_dir(restore_from: str) -> str:
         )
     if path_exists(os.path.join(restore_from, "run_config.yaml")):
         return restore_from
-    resolved = _resolve_iter_dir_from_root(
+    resolved = resolve_iter_dir_from_root(
         restore_from,
         f"megatron_cfg.peft.restore_from={restore_from!r} does not contain "
         "run_config.yaml, latest_checkpointed_iteration.txt, or any iter_* "
@@ -1169,7 +1142,7 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
             if path_exists(os.path.join(path, "run_config.yaml")):
                 return hf_model_name, path, True
 
-            resolved = _resolve_iter_dir_from_root(
+            resolved = resolve_iter_dir_from_root(
                 path,
                 f"pretrained_checkpoint.path={path!r} does not contain "
                 f"run_config.yaml, latest_checkpointed_iteration.txt, or any "
@@ -1205,7 +1178,7 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
             if path_exists(os.path.join(path, "metadata.json")):
                 resolved = path
             else:
-                resolved = _resolve_iter_dir_from_root(
+                resolved = resolve_iter_dir_from_root(
                     path,
                     f"pretrained_checkpoint.path={path!r} does not contain "
                     f"metadata.json, latest_checkpointed_iteration.txt, or any "
@@ -1285,6 +1258,7 @@ def setup_model_config(
     pretrained_ckpt = config.get("pretrained_checkpoint")
     fmt = pretrained_ckpt["format"] if pretrained_ckpt is not None else None
     validate_router_replay_config(config)
+    video_tc = resolve_video_temporal_compression(config)
 
     derive_provider_from_hf = (
         fmt == "megatron_lm"
@@ -1299,6 +1273,9 @@ def setup_model_config(
         hf_cfg = AutoConfig.from_pretrained(
             hf_model_name, trust_remote_code=True, **hf_config_overrides
         )
+        # The provider takes T from this in-memory config (hf_config_overrides
+        # cannot add the undeclared video fields).
+        apply_video_temporal_compression_to_hf_config(hf_cfg, video_tc)
         bridge_obj = AutoBridge.from_hf_config(hf_cfg)
         model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
     else:
@@ -1356,6 +1333,16 @@ def setup_model_config(
     # NeMo-RL's first-class Megatron settings. Conflicts are rejected so the
     # provider and the user-facing config cannot disagree about the same field.
     model_overrides = config["megatron_cfg"].get("model_overrides")
+    check_no_video_temporal_compression_model_overrides(model_overrides)
+    if video_tc is not None:
+        # A provider from run_config.yaml keeps that checkpoint's T unless the
+        # block overrides it; an HF-derived provider already has the block's T.
+        model_overrides = add_video_temporal_compression_overrides(
+            model_cfg,
+            model_overrides,
+            video_tc,
+            set_patch_size=not derive_provider_from_hf,
+        )
     if model_overrides:
         _validate_model_override_conflicts(config["megatron_cfg"], model_overrides)
         if not is_dataclass(model_cfg):
@@ -1364,6 +1351,8 @@ def setup_model_config(
                 f"model config, got {type(model_cfg).__name__}."
             )
         model_cfg = _merge_model_overrides(model_cfg, model_overrides)
+    if video_tc is not None:
+        check_provider_video_temporal_patch_size(model_cfg, video_tc)
 
     # Apply parallelism settings
     _apply_parallelism_config(model_cfg, config)
@@ -3550,8 +3539,12 @@ def setup_mimo_model_and_optimizer(
     layout = policy_cfg["megatron_cfg"].get("use_layer_wise_param_layout")
     kwargs = {} if layout is None else {"use_layer_wise_param_layout": layout}
     direct_hf = mimo_loads_hf_directly(policy_cfg)
+    video_tc = resolve_video_temporal_compression(policy_cfg)
     resume_exists = megatron_cfg.checkpoint.load is not None and checkpoint_exists(
         megatron_cfg.checkpoint.load
+    )
+    check_mimo_checkpoint_video_temporal_patch_size(
+        policy_cfg, megatron_cfg, direct_hf=direct_hf, resume_exists=resume_exists
     )
     if direct_hf and not resume_exists:
 
@@ -3565,6 +3558,8 @@ def setup_mimo_model_and_optimizer(
                 torch_dtype=megatron_cfg.model.standard_provider.params_dtype,
                 **(policy_cfg.get("hf_config_overrides") or {}),
             )
+            if video_tc is not None:
+                apply_video_temporal_compression_to_import_bridge(bridge, video_tc)
             bridge.load_hf_weights(model, infra=infra)
 
         kwargs["model_init_fn"] = initialize_hf
@@ -4037,6 +4032,11 @@ def finalize_megatron_setup(
         dp_size = worker_sharding_annotations.get_axis_size("data_parallel")
     megatron_bridge = AutoBridge.from_hf_pretrained(
         hf_model_name, trust_remote_code=True
+    )
+    # The provider's T: from the block, or from a T>1 source checkpoint without it.
+    apply_video_temporal_compression_to_refit_bridge(
+        megatron_bridge,
+        int(getattr(language_provider, "video_temporal_patch_size", 1) or 1),
     )
 
     should_disable_forward_pre_hook = install_model_config_hooks and (

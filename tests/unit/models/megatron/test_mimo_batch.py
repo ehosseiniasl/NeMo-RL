@@ -472,7 +472,6 @@ def test_mimo_mtp_gradients_match_with_explicit_and_derived_labels(
             loss_mask=batch["loss_mask"],
             output_layer=output_layer,
             output_weight=None,
-            runtime_gather_output=None,
             is_training=False,
             compute_language_model_loss=cross_entropy,
             config=config,
