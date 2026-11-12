@@ -11,5 +11,5 @@
 [submodule "3rdparty/Gym-workspace/Gym"]
 	path = 3rdparty/Gym-workspace/Gym
 	url = ssh://git@gitlab-master.nvidia.com:12051/dl/nemo/gym.git
-	branch = nt4-posttraining
+	branch = nv-internal-main
 	shallow = true
