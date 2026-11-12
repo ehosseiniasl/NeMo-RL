@@ -29,7 +29,7 @@ from megatron.core import parallel_state
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 
 from nemo_rl.algorithms.sft import prepare_sft_batch
-from nemo_rl.data.energon.config import EnergonLoaderConfig, EnergonTaskEncoderOptions
+from nemo_rl.data.energon.config import EnergonLoaderConfig
 from nemo_rl.data.energon.mimo_batch import MIMORole, mimo_data_plane_batch
 from nemo_rl.data.energon.mimo_image_split import EncoderShard, encoder_shard_for_rank
 from nemo_rl.data.energon.mimo_microbatch_balance import (
@@ -158,24 +158,12 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
                     language_dp_size=logical_world_size,
                 )
                 # With a single owner, each encoder rank instead decodes only its own
-                # images (Nemotron4 only; a video tubelet must stay on one rank).
+                # images (Nemotron4 only). It assigns whole video tubelets.
                 if single_owner and encoder_shard.count > 1:
                     task_encoder = EnergonLoaderConfig.model_validate(
                         data_config["energon"]
                     ).task_encoder
                     if task_encoder.name == "nemotron4_multimodal":
-                        if (
-                            EnergonTaskEncoderOptions.model_validate(
-                                task_encoder.options
-                            ).temporal_patch_size
-                            != 1
-                        ):
-                            raise NotImplementedError(
-                                "Own-image decode with temporal_patch_size > 1 "
-                                "(video tubelets) is not yet supported. Set the task "
-                                "encoder option temporal_patch_size: 1, or use one "
-                                "encoder rank per LLM replica."
-                            )
                         encoder_shard = replace(
                             encoder_shard, decode_only_own_images=True
                         )

@@ -206,6 +206,15 @@ class TeacherWorkerGroup:
         # weights out of the config for the same reason (`weights_path=None`
         # below); this key has to be dropped explicitly.
         cfg.pop("pretrained_checkpoint", None)
+        # The NM4 video tubelet size of the student is an architecture setting;
+        # the teacher takes its own from its checkpoint.
+        mimo = cfg["megatron_cfg"].get("mimo")
+        if isinstance(mimo, dict):
+            mimo.pop("video_temporal_compression", None)
+        elif mimo is not None:
+            cfg["megatron_cfg"]["mimo"] = mimo.model_copy(
+                update={"video_temporal_compression": None}
+            )
         # The teacher uses the plain Megatron worker, so a student-side quant_cfg
         # would be silently ignored. Drop it explicitly and warn instead.
         if cfg.get("quant_cfg") is not None:

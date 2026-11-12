@@ -987,9 +987,10 @@ def test_prepare_mxfp8_refit_replaces_only_quantized_parameters_idempotently(
 
     assert weight_task.destination is quantized_destination
     assert norm_task.destination is core.decoder.norm
-    expected_backend = (
-        "flashinfer" if grouped_gemm_backend == "flashinfer" else "triton"
-    )
+    # The MXFP8 storage layout per grouped-GEMM backend is Megatron-Core's rule
+    # (resolve_mxfp8_backend); since Megatron-LM f2c5304dd3 every backend uses the
+    # canonical Triton/cuBLAS layout and FlashInfer repacks its experts itself.
+    expected_backend = worker_module.resolve_mxfp8_backend(grouped_gemm_backend)
     quantize.assert_called_once_with(core.decoder, backend=expected_backend)
 
     # Rebuilds happen after lazy engine initialization. They must reuse the

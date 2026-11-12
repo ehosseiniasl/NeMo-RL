@@ -1594,8 +1594,15 @@ def test_mimo_recipes_meet_driver_and_worker_padding_guards(
     config = MasterConfig.model_validate(resolved)
     rejected = "moe_hybridep_pad_uneven_dispatch_inputs=true"
 
-    # The driver validates the whole config before its first checkpoint read.
+    # The driver validates the whole config before its first checkpoint read. The
+    # recipes name cluster paths; the NM4 video T check reads the HF config of
+    # policy.model_name, which declares no T (T=1).
     with (
+        patch(
+            "nemo_rl.models.megatron.nm4_video_temporal_compression."
+            "_hf_config_video_temporal_patch_size",
+            return_value=1,
+        ),
         patch(
             "nemo_rl.algorithms.sft_v2.CheckpointManager",
             side_effect=RuntimeError("validated"),

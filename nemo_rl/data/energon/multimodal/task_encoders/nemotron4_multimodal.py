@@ -67,6 +67,7 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
     _tokenize_nemotron_sample,
     _truncate_message_log,
     _video_prompt,
+    _visual_unit_frames,
 )
 from nemo_rl.data.energon.multimodal.types import (
     CanonicalSFTSample,
@@ -833,8 +834,9 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
     ) -> EncodedSFTSample:
         """Load the selected Omni media and apply the plans from pre-encoding.
 
-        ``owned_frames``: per visual plan, the frames that this encoder rank
-        encodes (``None``: all). A failed decode sets loss_multiplier 0.
+        ``owned_frames``: per visual plan, the sorted frames of the images and
+        whole video tubelets that this encoder rank encodes (``None``: all). A
+        failed decode sets loss_multiplier 0.
         """
         pending_sample = sample.pending_sample
         if pending_sample is None:
@@ -1174,9 +1176,11 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
         """Decode this encoder rank's images of each micro-batch, then batch them.
 
         The image assignment depends only on the visual plans, so the encoder
-        ranks of an LLM replica need no communication.
+        ranks of an LLM replica need no communication. The unit of assignment is
+        an image or a whole video tubelet, which has one output width.
         """
         shard = self._mimo_encoder_shard
+        temporal_patch_size = self._multimodal_adapter.temporal_patch_size
         decoded_microbatches, placements, slowest_encoder_rank_costs = [], [], []
         failed_image_documents = []
         for microbatch in microbatches:
@@ -1185,11 +1189,14 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
                 for document in microbatch.samples
                 for plan in document.visual_plans
             ]
+            unit_frames = [
+                _visual_unit_frames(plan, temporal_patch_size) for plan in plans
+            ]
             image_rows = [rows for plan in plans for rows in plan.embedding_widths]
             image_costs = [
-                image_encoder_cost(width * height)
-                for plan in plans
-                for width, height in plan.patch_sizes
+                image_encoder_cost(width * height, frames_per_unit)
+                for plan, frames_per_unit in zip(plans, unit_frames, strict=True)
+                for width, height in plan.patch_sizes[::frames_per_unit]
             ]
             images_per_rank = assign_images_to_encoder_ranks(image_costs, shard.count)
             placements.append(image_token_placement(image_rows, images_per_rank))
@@ -1202,18 +1209,24 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
             owned_images = set(images_per_rank[shard.index])
             first_image_of_plan = 0
             decoded_documents = []
+            plan_unit_frames = iter(unit_frames)
             for document in microbatch.samples:
                 owned_frames = []
                 for plan in document.visual_plans:
-                    frames = range(len(plan.patch_sizes))
+                    frames_per_unit = next(plan_unit_frames)
+                    units = range(len(plan.embedding_widths))
+                    # Sorted, so the frames of a tubelet stay adjacent and in order.
                     owned_frames.append(
                         [
                             frame
-                            for frame in frames
-                            if first_image_of_plan + frame in owned_images
+                            for unit in units
+                            if first_image_of_plan + unit in owned_images
+                            for frame in range(
+                                unit * frames_per_unit, (unit + 1) * frames_per_unit
+                            )
                         ]
                     )
-                    first_image_of_plan += len(frames)
+                    first_image_of_plan += len(units)
                 try:
                     decoded_documents.append(
                         self._multimodal_adapter.postencode(document, owned_frames)

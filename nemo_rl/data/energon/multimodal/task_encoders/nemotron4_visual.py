@@ -190,6 +190,24 @@ class NemotronVisualPlan:
         return len(self.frame_timestamps) if self.modality == "video" else 1
 
 
+def _visual_unit_frames(plan: NemotronVisualPlan, temporal_patch_size: int) -> int:
+    """Return the frames of one encoder unit of ``plan``: an image or a tubelet.
+
+    This follows ``mimo_image_split.media_units``: a one-frame occurrence is one
+    unit, and a video is one unit per ``temporal_patch_size`` frames. Each unit
+    has one entry in ``embedding_widths``; ``patch_sizes`` stays per frame.
+    """
+    frames = len(plan.patch_sizes)
+    unit_frames = 1 if frames == 1 else temporal_patch_size
+    if frames % unit_frames or len(plan.embedding_widths) != frames // unit_frames:
+        raise ValueError(
+            f"Nemotron {plan.modality} plan has {frames} frames and "
+            f"{len(plan.embedding_widths)} output widths, which does not match "
+            f"temporal_patch_size={temporal_patch_size}."
+        )
+    return unit_frames
+
+
 @edataclass
 class NemotronEncodedSFTSample(EncodedSFTSample):
     """Encoded sample that retains the visual plan used for length selection."""
@@ -704,13 +722,9 @@ class _NemotronVisualProcessorAdapter:
         self._image_token_id = _processor_image_token_id(processor)
         self._image_break_token_id: int | None = None
         if prompt_format == "processor_chat_template":
-            if (
-                processor.patch_size != patch_dim
-                or processor.spatial_merge_size != 2
-                or temporal_patch_size != 1
-            ):
+            if processor.patch_size != patch_dim or processor.spatial_merge_size != 2:
                 raise ValueError(
-                    "HF NM4 visual path requires matching patches, spatial merge 2, temporal patch 1."
+                    "HF NM4 visual path requires matching patches and spatial merge 2."
                 )
             size = processor.image_processor.size
             self._hf_longest_edge = (
@@ -871,7 +885,10 @@ class _NemotronVisualProcessorAdapter:
         aug_scale_frames_up = random.choice(scale_values)
 
         if num_source_frames < self.video_min_num_frames:
-            sample_num_frames = num_source_frames
+            # The cap counts padded frames: the same rule as the vLLM nemotron4_t2
+            # loader and the HF sampler. A no-op while __init__ requires
+            # video_max_num_frames >= video_min_num_frames.
+            sample_num_frames = min(num_source_frames, self.video_max_num_frames)
             aug_scale_frames_up = 1.0
             effective_max_num_frames = self.video_max_num_frames
         else:
@@ -908,6 +925,13 @@ class _NemotronVisualProcessorAdapter:
             raise ValueError(
                 f"Sampled video frame count {sample_num_frames} is not divisible "
                 f"by temporal_patch_size={self.temporal_patch_size}."
+            )
+        if not (
+            self.temporal_patch_size <= sample_num_frames <= effective_max_num_frames
+        ):
+            raise ValueError(
+                f"Sampled video frame count {sample_num_frames} is outside "
+                f"[{self.temporal_patch_size}, {effective_max_num_frames}]."
             )
 
         segment_size = float(duration - 1) / sample_num_frames
@@ -960,6 +984,9 @@ class _NemotronVisualProcessorAdapter:
         """Plan HF geometry from media metadata, without decoding media.
 
         Ignores the token budget and ``data_augment`` to match the HF processor.
+        A video keeps one patch size per frame, but has one output width per
+        tubelet of ``temporal_patch_size`` frames: a tubelet projects to one
+        frame's grid, and the prompt has one ``<img>`` block per tubelet.
         """
         merge = self.processor.spatial_merge_size
         patch = self.processor.patch_size
@@ -987,6 +1014,15 @@ class _NemotronVisualProcessorAdapter:
                 else:
                     raise ValueError(f"Unsupported visual modality {ref.modality!r}.")
                 count = len(timestamps)
+            # All frames of a video share one size, so each tubelet has one
+            # frame's width. Frame selection makes a video count a multiple of T.
+            unit_frames = self.temporal_patch_size if ref.modality == "video" else 1
+            if count % unit_frames:
+                raise ValueError(
+                    f"Video of {count} frames is not divisible by "
+                    f"temporal_patch_size={self.temporal_patch_size}."
+                )
+            units = count // unit_frames
             if self._hf_resize_uses_image:
                 # The Pixtral helper only reads the shape; broadcasting avoids
                 # decoding media or allocating an image during cost planning.
@@ -1021,9 +1057,9 @@ class _NemotronVisualProcessorAdapter:
                     embedding_widths=(
                         (height // (patch * merge)) * (width // (patch * merge)),
                     )
-                    * count,
+                    * units,
                     frame_timestamps=timestamps,
-                    row_widths=(width // (patch * merge),) * count,
+                    row_widths=(width // (patch * merge),) * units,
                 )
             )
         return tuple(plans)
@@ -1735,12 +1771,35 @@ class _NemotronVisualProcessorAdapter:
     ) -> tuple[dict[str, PackedTensor], bool]:
         """Decode the whole media item and keep ``owned_frames``.
 
+        ``owned_frames`` are the sorted frames of whole units (an image or a
+        video tubelet, see :func:`_visual_unit_frames`), so the frames of each
+        tubelet stay adjacent and in order. The output counts are per owned
+        unit, and ``num_frames`` is the owned frame count, a multiple of T for a
+        video.
+
         A whole decode keeps each owned frame equal to a full decode. A failed
         decode gives black placeholder frames, which keep the shapes valid, and
         returns False, so that the caller masks the loss of the document.
         """
         if not owned_frames:
             return {}, True
+        unit_frames = _visual_unit_frames(plan, self.temporal_patch_size)
+        unit_starts = owned_frames[::unit_frames]
+        if (
+            any(start % unit_frames for start in unit_starts)
+            or unit_starts != sorted(set(unit_starts))
+            or owned_frames
+            != [
+                frame
+                for start in unit_starts
+                for frame in range(start, start + unit_frames)
+            ]
+        ):
+            raise ValueError(
+                f"Owned frames {owned_frames} are not sorted whole units of "
+                f"{unit_frames} frames."
+            )
+        owned_units = [start // unit_frames for start in unit_starts]
         frame_sizes = torch.tensor(
             [
                 (height * self.patch_dim, width * self.patch_dim)
@@ -1783,7 +1842,7 @@ class _NemotronVisualProcessorAdapter:
                 torch.tensor([len(owned_frames)], dtype=torch.long), dim_to_pack=0
             ),
             MIMO_MEDIA_OUTPUT_COUNTS_KEY: PackedTensor(
-                torch.tensor(plan.embedding_widths, dtype=torch.int32)[owned_frames],
+                torch.tensor(plan.embedding_widths, dtype=torch.int32)[owned_units],
                 dim_to_pack=0,
             ),
         }, decoded

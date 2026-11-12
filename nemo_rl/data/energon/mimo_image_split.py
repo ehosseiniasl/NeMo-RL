@@ -21,7 +21,7 @@ joins the encoder outputs in media order. The ranges are cut by encoder cost and
 need no communication: every rank computes the same cut from the same pack.
 
 With ``EncoderShard.decode_only_own_images``, each image (still image or video
-frame) of a micro-batch goes to one encoder rank by cost, and only that rank
+tubelet) of a micro-batch goes to one encoder rank by cost, and only that rank
 decodes it. ``image_token_placement`` tells the LLM where each encoder row goes.
 """
 
@@ -212,9 +212,17 @@ def split_media_units(costs: Sequence[int], num_shards: int) -> list[tuple[int, 
     return ranges + [(len(costs), len(costs))] * (num_shards - len(ranges))
 
 
-def image_encoder_cost(num_patches: int) -> int:
-    """Return the encoder cost of an image or video frame of ``num_patches`` patches."""
-    return num_patches + _FRAME_WEIGHT + num_patches * num_patches // _ATTENTION_PATCHES
+def image_encoder_cost(num_patches: int, num_frames: int = 1) -> int:
+    """Return the encoder cost of an image or video tubelet.
+
+    ``num_patches`` is the patch count of one frame. A tubelet of ``num_frames``
+    frames runs the ViT on one frame's patches, but decodes every frame.
+    """
+    return (
+        num_patches
+        + _FRAME_WEIGHT * num_frames
+        + num_patches * num_patches // _ATTENTION_PATCHES
+    )
 
 
 def assign_images_to_encoder_ranks(

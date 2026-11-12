@@ -1,0 +1,55 @@
+# Smoke test for NM4 video temporal compression: the vision encoder embeds each tubelet of T=2 consecutive
+# video frames as one set of tokens, through a video patch embedder separate from the image one.
+# Same 19-node layout, data and starting weights as the parent. The parent starts directly from the SSA stage-2
+# HF export (both pretrained_checkpoint fields are null). That export declares T=1 and has no video patch embedder.
+# With init_missing_video_embedder, the HF import derives it from the image patch embedder (W / 2, repeated
+# twice along the input channels) and logs a warning. launch.sh keeps the null checkpoint block by default.
+# To start from a T=1 Megatron checkpoint instead, set MIMO_PRETRAINED_CHECKPOINT=<checkpoint> for launch.sh, or
+# 'checkpointing.pretrained_checkpoint={path:<checkpoint>,format:megatron_bridge}'. The load then derives the
+# embedder, with finetune semantics: step, LR schedule, optimizer state and data state start fresh.
+# Keep policy.megatron_cfg.mimo.video_temporal_compression on every run of this checkpoint dir: the source configs declare T=1,
+# and this block is what builds the T=2 encoder. Do not use hf_config_overrides or model_overrides for T.
+# This config sets its own checkpoint_dir, not the parent's: a T=1 checkpoint in that dir would be a resume, and
+# a resume cannot change T. If you override checkpointing.checkpoint_dir, use a new dir too.
+# Resume check: relaunch with the same checkpoint dir and a larger sft.max_num_steps (for example 40); the
+# saved video patch embedder then loads as is.
+defaults: vlm_sft-mimo-nm4-19n4g-512k.yaml
+
+sft:
+  max_num_steps: 30
+
+checkpointing:
+  checkpoint_dir: /data/nemorl-runs/vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke
+  # Saves at steps 10, 20 and 30, for the kill-and-resume check.
+  save_period: 10
+
+policy:
+  megatron_cfg:
+    mimo:
+      # The only key that turns T>1 on for the T=1 source; without it the run builds the T=1 encoder.
+      video_temporal_compression:
+        # T is set once, in the data option below; SFT v2 checks that the two agree.
+        temporal_patch_size: ${data.energon.task_encoder.options.temporal_patch_size}
+        # Build the missing video patch embedder from the image one (only for a source that declares T=1).
+        init_missing_video_embedder: true
+    scheduler:
+      # Fix the scheduler horizon so sft.max_num_steps can change between runs. LR and weight decay are
+      # constant after warmup, so this changes no values.
+      max_steps: 1000000
+    model_overrides:
+      # The parent keeps this field false, which the SFT v2 HybridEP check accepts because ETP x EP (32)
+      # divides TP x CP (64). The T=2 GPU smoke runs used true; keep it. Each EP32 group holds equal CP
+      # slices of the same pack, so the padding adds no row and changes no values.
+      moe_hybridep_pad_uneven_dispatch_inputs: true
+
+logger:
+  log_dir: logs/vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke
+  wandb:
+    name: vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke
+
+data:
+  energon:
+    task_encoder:
+      options:
+        # Frames per video tubelet. The sampler asks for a multiple of T frames per video; images stay single frames.
+        temporal_patch_size: 2

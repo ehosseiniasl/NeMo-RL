@@ -6,6 +6,7 @@
 | [19 nodes](vlm_sft-mimo-nm4-19n4g-512k.yaml) | `3,16` | 12 + 64 | 64 / 1 / 32 | 4 / 1 / 4 | 524,288 | 500 |
 | [36 nodes](vlm_sft-mimo-nm4-36n4g-512k.yaml) | `4,8,8,8,8` | 16 + 128 | 64 / 2 / 32 | 8 / 1 / 4 | 524,288 | 500 |
 | [512 language GPUs](vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml) | `16` + `8` x 16 | 64 + 512 | 64 / 8 / 32 | 32 / 1 / 4 | 524,288 | 12000 |
+| [Video T=2 smoke](vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke.yaml) | `3,16` | 12 + 64 | 64 / 1 / 32 | 4 / 1 / 4 | 524,288 | 30 |
 
 ## HF EP32 recipes
 
@@ -136,6 +137,30 @@ The resumed invocation also used
 The 10-step save and resume-to-200 GPU run validated the combined !424/!425/!426
 patches; it is not an isolated validation of !424 or of subsequent review edits.
 
+## Video temporal compression smoke
+
+[`vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke.yaml`](vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke.yaml) is the 19-node
+recipe with video temporal compression: the vision encoder embeds each tubelet of T=2 video frames as one set of
+tokens. `policy.megatron_cfg.mimo.video_temporal_compression` builds the T=2 encoder, and its `temporal_patch_size` follows
+`data.energon.task_encoder.options.temporal_patch_size`. Like the parent, it starts directly from the SSA stage-2 HF
+export. That export declares T=1 and has no video patch embedder; with `init_missing_video_embedder`, the HF import
+derives it from the image patch embedder. It runs 30 steps, saves every 10 steps to its own
+`checkpointing.checkpoint_dir`. Only this block turns T>1 on for a T=1 source checkpoint; no other key changes T:
+
+```bash
+bash "$CONFIGS/launch.sh" "$CONFIGS/vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke.yaml" 3,16
+```
+
+To start from a T=1 Megatron checkpoint instead, set `MIMO_PRETRAINED_CHECKPOINT=<checkpoint>` (or add
+`'checkpointing.pretrained_checkpoint={path:<checkpoint>,format:megatron_bridge}'`). The load then derives the video
+patch embedder, and the run starts with finetune semantics (step, LR schedule, optimizer and data state start fresh).
+To check resume, relaunch with the same checkpoint dir and a larger `sft.max_num_steps`. A resume cannot change T.
+
+Behaviour change for T=1 configs: with `data.energon.task_encoder.name: nemotron4_multimodal`, SFT v2 now checks that
+`options.temporal_patch_size` equals the model's T. The option defaults to 2, so a T=1 model that leaves it unset
+now fails at setup with a message that says what to set. Before this check such a config was silently mismatched.
+The in-repo NM4 configs already set `temporal_patch_size: 1` (`nm4_generalist_*.yaml`, `guyue*.yaml`).
+
 ## Notes
 
 - `CONTAINER` defaults to `high_stripe/rl-nt4.73975125.sqsh`, the 128-stripe copy of CI build 73975125
@@ -147,7 +172,8 @@ patches; it is not an isolated validation of !424 or of subsequent review edits.
   `/lustre/fsw` and `/scratch/fsw` (checkpoint, model, tokenizer and data paths in the recipes).
 - W&B is on (base recipe). Without W&B credentials, add `logger.wandb_enabled=false`.
 - The 19-node, 36-node and 144-node recipes save to `/data/nemorl-runs/...` every 200, 10 and 500 steps, respectively. Mount that path, or add
-  `checkpointing.checkpoint_dir=<path>` or `checkpointing.enabled=false`. The smoke does not save.
+  `checkpointing.checkpoint_dir=<path>` or `checkpointing.enabled=false`. The 5-node smoke does not save; the video
+  smoke saves every 10 steps.
 - Logs: `<repository>/<job id>-logs/`. TensorBoard: `logs/<recipe name>/exp_*/tensorboard/`.
 - The shared views retain per-expert chunks from pretraining, avoiding the old `rf2` view's full-tensor
   reads for each expert. Their source views passed 5-node loading/training smoke tests (jobs 1274195

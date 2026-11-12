@@ -61,6 +61,9 @@ from nemo_rl.models.megatron.mimo import (
     hybridep_group_fits_mimo_replica,
     resolve_mimo_sft_config,
 )
+from nemo_rl.models.megatron.nm4_video_temporal_compression import (
+    check_sft_v2_video_temporal_patch_size,
+)
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -1003,6 +1006,9 @@ def setup_sft_v2(
         raise ValueError("SFTv2 requires data.backend=energon.")
     if not master_config.policy["megatron_cfg"]["enabled"]:
         raise ValueError("SFTv2 supports only the Megatron policy backend.")
+    check_sft_v2_video_temporal_patch_size(
+        master_config.policy, master_config.data["energon"].task_encoder
+    )
     if master_config.sft.defer_async_checkpoint_finalize:
         megatron_checkpoint_cfg = master_config.policy["megatron_cfg"].get("checkpoint")
         if not (

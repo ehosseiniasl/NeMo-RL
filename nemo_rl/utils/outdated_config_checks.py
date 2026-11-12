@@ -341,6 +341,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
 
     reject_outdated_mimo_async_finish(config)
     reject_outdated_megatron_mtp_hsm(config)
+    reject_outdated_video_temporal_compression(config)
 
 
 def reject_outdated_mimo_async_finish(config: dict[str, Any]) -> None:
@@ -373,3 +374,19 @@ def reject_outdated_megatron_mtp_hsm(config: dict[str, Any]) -> None:
                 f"Move it to {path}.megatron_cfg.model_overrides.mtp_hsm "
                 "and remove the original key."
             )
+
+
+def reject_outdated_video_temporal_compression(config: dict[str, Any]) -> None:
+    """Fail when the NM4 video tubelet block is still at policy.video_temporal_compression.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    policy = config.get("policy")
+    if isinstance(policy, dict) and "video_temporal_compression" in policy:
+        raise ValueError(
+            "policy.video_temporal_compression has moved to "
+            "policy.megatron_cfg.mimo.video_temporal_compression: only the Megatron "
+            "MIMO policy with the NM4 vision encoder reads it. Move the block; its "
+            "contents are unchanged."
+        )
