@@ -312,7 +312,7 @@ def _model_needs_router_padding_mask(
         if allow_unmasked_chunkwise_cp:
             log.warning(
                 "HybridBlock chunkwise context parallelism does not support padding "
-                "masks. Proceeding with padding_mask=None for prepacked HybridEP "
+                "masks. Proceeding with padding_mask=None for packed HybridEP "
                 "training, keeping expert bias enabled. Padding tokens will contribute "
                 "to expert-load counts and may affect bias updates."
             )
@@ -3344,6 +3344,7 @@ class MegatronPolicyWorkerImpl(
             delegate_mtp_loss_mask_to_model=self.delegate_mtp_loss_mask_to_model,
             model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
             mtp_enabled=self.mtp_enabled,
+            allow_unmasked_chunkwise_cp=self.allow_unmasked_chunkwise_cp,
         )
 
         use_fused_linear_logprobs = self.cfg["megatron_cfg"].get(
@@ -3936,6 +3937,7 @@ class MegatronPolicyWorkerImpl(
             delegate_mtp_loss_mask_to_model=self.delegate_mtp_loss_mask_to_model,
             model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
             mtp_enabled=self.mtp_enabled,
+            allow_unmasked_chunkwise_cp=self.allow_unmasked_chunkwise_cp,
         )
 
         list_of_outputs = megatron_forward_backward(
@@ -4154,6 +4156,7 @@ class MegatronPolicyWorkerImpl(
             delegate_mtp_loss_mask_to_model=self.delegate_mtp_loss_mask_to_model,
             model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
             mtp_enabled=self.mtp_enabled,
+            allow_unmasked_chunkwise_cp=self.allow_unmasked_chunkwise_cp,
         )
 
         list_of_outputs = megatron_forward_backward(

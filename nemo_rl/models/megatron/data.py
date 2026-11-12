@@ -380,7 +380,7 @@ def get_microbatch_iterator(
         mtp_enabled: Whether the model uses multi-token prediction layers.
         create_router_padding_mask: Exclude padding from expert-bias statistics
             on supported MoE models, for packed and nonpacked inputs alike.
-        allow_unmasked_chunkwise_cp: Suppress router masks for prepacked HybridEP
+        allow_unmasked_chunkwise_cp: Suppress router masks for packed HybridEP
             inputs after setup warned about unsupported HybridBlock chunkwise CP.
 
     Returns:
@@ -495,11 +495,23 @@ def get_microbatch_iterator(
         data_iterator_len = data.size // mbs
 
     if allow_unmasked_chunkwise_cp:
-        if not prepacked or not uses_hybridep_flex_dispatcher(cfg["megatron_cfg"]):
+        if not uses_hybridep_flex_dispatcher(cfg["megatron_cfg"]):
+            raise ValueError("Unmasked chunkwise CP requires HybridEP inputs.")
+        if cfg["megatron_cfg"].get("moe_hybridep_prepad_packed_inputs"):
             raise ValueError(
-                "Unmasked chunkwise CP requires prepacked HybridEP inputs."
+                "Unmasked chunkwise CP does not support "
+                "moe_hybridep_prepad_packed_inputs; set it to false."
             )
-        # Override both legacy prepacked expert-bias and dispatcher mask creation.
+        # Without masks, NeMo-RL prepadding cannot run. MCore must align
+        # token counts across the HybridEP group instead.
+        model_overrides = cfg["megatron_cfg"].get("model_overrides") or {}
+        if not model_overrides.get("moe_hybridep_pad_uneven_dispatch_inputs"):
+            raise ValueError(
+                "Unmasked chunkwise CP requires policy.megatron_cfg.model_overrides."
+                "moe_hybridep_pad_uneven_dispatch_inputs=true."
+            )
+        # Packed inputs, prepacked or packed above, reach the model without the
+        # expert-bias and dispatcher padding masks, as on the MIMO path.
         # Remove this fallback when MCore HybridBlock supports chunkwise CP masks.
         create_packed_seq_padding_mask = False
         create_router_padding_mask = False
