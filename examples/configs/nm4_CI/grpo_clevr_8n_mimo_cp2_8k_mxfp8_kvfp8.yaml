@@ -1,0 +1,48 @@
+# NT4 Nano MIMO GRPO on CLEVR -- 8-node smoke, MXFP8 + FP8 KV cache.
+#
+# grpo_clevr_8n_mimo_cp2_8k.yaml with only the FP8 changes on top: TE MXFP8
+# experts and FP8 params on the trainer, MXFP8 vLLM rollout with native NCCL
+# refit (the default), per-tensor FP8 KV cache. MIMO skips the trainer-side
+# k/v scale export and QKV calibration, so vLLM keeps its default k/v scales
+# of 1.0.
+
+defaults: grpo_clevr_8n_mimo_cp2_8k.yaml
+
+policy:
+  megatron_cfg:
+    fp8_cfg:
+      enabled: true
+      fp8_recipe: mxfp8
+      fp8_param: true
+    te_precision_config_file: examples/configs/sft_v2_tests/nm4_mxfp8_experts_precision.yaml
+    model_overrides:
+      fp8: e4m3
+      fp8_recipe: mxfp8
+      moe_router_padding_for_quantization: true
+  generation:
+    vllm_cfg:
+      precision: fp8
+      is_mx: true
+      # Reserve headroom for quantization and refit receive buffers.
+      gpu_memory_utilization: 0.60
+      kv_cache_dtype: fp8
+      # Include routed/shared experts and latent MoE projections in every layer.
+      # These exclusions cover the dense backbone, vision, router, and LM head.
+      quantization_ignore_patterns:
+        - "*vision_tower*"
+        - "*multi_modal_projector*"
+        - "*lm_head*"
+        - "*embed_tokens*"
+        - "*.mixer.*"
+        - "*.self_attn.*"
+        - "*.mlp.*"
+        - "*.moe.gate"
+        - "*.mtp.*"
+    vllm_kwargs:
+      # IMPORTANT: required with kv_cache_dtype: fp8. Turns off FlashInfer's
+      # query (Q) quantization so only the KV cache is FP8.
+      attention_config:
+        disable_flashinfer_q_quantization: true
+logger:
+  wandb:
+    name: nt4-ci-grpo-clevr-8n-mimo-mxfp8-kvfp8

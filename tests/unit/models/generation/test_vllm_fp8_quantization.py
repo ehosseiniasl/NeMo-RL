@@ -4280,3 +4280,26 @@ def test_fp8_parameter_names_propagate_unrelated_errors(
     with pytest.raises(type(error)) as exc_info:
         fp8_module._get_fp8_parameter_names(config)
     assert exc_info.value is error
+
+
+@pytest.mark.parametrize("parent", ["mlp", "moe.shared_experts"])
+def test_nt4_vlm_resolves_ungated_up_projection(
+    fp8_module: types.ModuleType, parent: str
+) -> None:
+    from nemo_rl.models.generation.vllm.nemotron4_vlm import _get_model_cls
+
+    cls = _get_model_cls()
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.language_model = torch.nn.Module()
+    model.language_model.model = torch.nn.Module()
+    layer = torch.nn.Module()
+    model.language_model.model.layers = torch.nn.ModuleList([layer])
+    owner = layer
+    for part in parent.split("."):
+        child = torch.nn.Module()
+        owner.add_module(part, child)
+        owner = child
+    owner.up_proj = torch.nn.Linear(32, 32, bias=False)
+    name = f"model.language_model.layers.0.{parent}.up_proj.weight"
+    assert fp8_module.get_module_from_param_name(model, name) is owner.up_proj

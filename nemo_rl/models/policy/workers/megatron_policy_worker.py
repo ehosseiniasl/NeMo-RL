@@ -4876,6 +4876,12 @@ class MegatronPolicyWorkerImpl(
         if not use_fp8_kv_cache:
             return
 
+        # MegatronMIMOBridge has no transformer_config, and NT4 mixes attention
+        # with linear-attention/MoE layers, so the per-layer scale names below do
+        # not apply. vLLM keeps its own k_scale/v_scale (1.0).
+        if self.mimo_parallelism_config is not None:
+            return
+
         # Append KV (and potentially Q) scale entries to match metadata.
         num_layers = self.megatron_bridge.transformer_config.num_layers
         keys: list[str] = []
