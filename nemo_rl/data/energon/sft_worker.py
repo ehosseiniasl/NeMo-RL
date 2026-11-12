@@ -116,7 +116,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         data_config: Mapping[str, Any],
         batch_size: int,
         max_sequence_length: int,
-        sequence_length_pad_multiple: int,
+        sequence_length_pad_multiple: int = 1,
         placement_fingerprint: str,
         only_unmask_final: bool,
         single_owner: bool,
@@ -178,6 +178,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             data_config=data_config,
             batch_size=batch_size,
             max_sequence_length=max_sequence_length,
+            sequence_length_pad_multiple=sequence_length_pad_multiple,
             placement_fingerprint=placement_fingerprint,
             only_unmask_final=only_unmask_final,
             logical_rank=logical_rank,
@@ -194,6 +195,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         data_config: Mapping[str, Any],
         batch_size: int,
         max_sequence_length: int,
+        sequence_length_pad_multiple: int = 1,
         placement_fingerprint: str,
         only_unmask_final: bool,
         logical_rank: int,
@@ -226,9 +228,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
                     ]
                 )
                 cp_size = language_grid.shape[language_grid.dim_names.index("cp")]
-            pad_multiple = (
-                sequence_length_pad_multiple
-            )
+            pad_multiple = sequence_length_pad_multiple
             if cp_size > 1 and pad_multiple % (2 * cp_size):
                 raise ValueError(
                     "Energon packing sequence_length_pad_multiple "
@@ -387,7 +387,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         data_config: Mapping[str, Any],
         batch_size: int,
         max_sequence_length: int,
-        sequence_length_pad_multiple: int,
+        sequence_length_pad_multiple: int = 1,
         placement_fingerprint: str,
         only_unmask_final: bool,
     ) -> bool:
@@ -764,8 +764,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             self._sft_next_batch_index += 1
         return envelope
 
-    @ray.method(concurrency_group="loader")
     @accepts_trace_context
+    @ray.method(concurrency_group="loader")
     def commit_sft_batch(self) -> None:
         """Release the active process-local batch after a successful step."""
         if self._sft_loader is None:
@@ -786,8 +786,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         self._sft_active_envelope = self._sft_next_envelope
         self._sft_next_envelope = None
 
-    @ray.method(concurrency_group="loader")
     @accepts_trace_context
+    @ray.method(concurrency_group="loader")
     def abort_sft_batch(self) -> None:
         """Release the active and next batches after a failed policy step."""
         while self._sft_active_envelope is not None:
@@ -809,8 +809,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         if self._sft_active_validation_envelope is not None:
             self.commit_sft_validation_batch()
 
-    @ray.method(concurrency_group="loader")
     @accepts_trace_context
+    @ray.method(concurrency_group="loader")
     def sft_dataloader_state_dict(self) -> dict[str, Any] | None:
         """Capture this logical loader state after its batch is committed."""
         if self._sft_loader is None:
@@ -819,8 +819,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             raise RuntimeError("Cannot checkpoint an uncommitted SFT batch.")
         return self._sft_loader.state_dict()
 
-    @ray.method(concurrency_group="loader")
     @accepts_trace_context
+    @ray.method(concurrency_group="loader")
     def close_sft_dataloader(self) -> None:
         """Clear local batch state and release the loader reference."""
         self.abort_sft_batch()

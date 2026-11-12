@@ -338,24 +338,18 @@ class _CapturingEncoder:
 
 
 def _loader_config(name: str, options: dict) -> EnergonLoaderConfig:
-    return EnergonLoaderConfig.model_validate(
-        {
-            "model_family": "nemotron",
-            "task_encoder": {
-                "name": name,
-                "options": options,
-                # As in the NM4 recipes; the loader requires a packing block.
-                "packing": {
-                    "name": "balanced_greedy_knapsack",
-                    "buffer_size": 8,
-                    "options": {
-                        "max_sequence_length": 524288,
-                        "sequence_length_pad_multiple": 128,
-                    },
-                },
+    return EnergonLoaderConfig(
+        model_family="nemotron",
+        task_encoder={
+            "name": name,
+            "options": options,
+            "packing": {
+                "name": "balanced_greedy_knapsack",
+                "buffer_size": 8,
+                "options": {},
             },
-            "cookers": [],
-        }
+        },
+        cookers=[],
     )
 
 
@@ -378,7 +372,7 @@ def _loader_encoder_kwargs(
         max_sequence_length=524288,
         tokenizer=None,
         only_unmask_final=False,
-        sequence_length_pad_multiple=1,
+        sequence_length_pad_multiple=128,
     )
     return _CapturingEncoder.kwargs
 
@@ -645,7 +639,7 @@ def test_loader_identity_covers_python_file_subclasses(tmp_path) -> None:
     )
     config.task_encoder.name = None
     config.task_encoder.python_file = str(encoder_file)
-    config.task_encoder.object = "MyEncoder"
+    config.task_encoder.object_name = "MyEncoder"
     loader = sft_dataloader._identity_loader_config(config)
     assert loader["task_encoder"]["options"]["visual_geometry"] == "dynamic"
 
@@ -655,5 +649,5 @@ def test_loader_builds_an_encoder_without_packing(
 ) -> None:
     # Recipes such as the generic_sft examples set packing: null.
     kwargs = _loader_encoder_kwargs(monkeypatch, "generic_sft", {}, packing=False)
-    assert kwargs["sequence_length_pad_multiple"] == 1
+    assert kwargs["sequence_length_pad_multiple"] == 128
     assert kwargs["packer"] is None

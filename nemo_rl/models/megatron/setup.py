@@ -91,9 +91,8 @@ from nemo_rl.models.generation.vllm.config import (
 from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     resolve_boundary_ignore_patterns,
 )
-from nemo_rl.models.megatron import ckpt_parallel_read
-
 from nemo_rl.models.huggingface.nemotron4 import register_nemotron4_config  # noqa: E402
+from nemo_rl.models.megatron import ckpt_parallel_read
 from nemo_rl.models.megatron.draft.optimizer import (
     build_draft_optimizer_override_provider,
 )

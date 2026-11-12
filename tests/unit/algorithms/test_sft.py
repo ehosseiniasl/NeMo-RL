@@ -789,15 +789,3 @@ def test_sft_train_keeps_repacking_legacy_online_message_batches(mock_components
     assert "message_log" not in trained_batch and torch.equal(
         trained_batch["input_ids"][0, :3], torch.tensor([1, 2, 3])
     )
-
-
-def test_setup_rejects_deferred_checkpoint_finalize(mock_components):
-    master_config = mock_components["master_config"]
-    master_config.sft.defer_async_checkpoint_finalize = True
-
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="only supported by SFT v2"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)

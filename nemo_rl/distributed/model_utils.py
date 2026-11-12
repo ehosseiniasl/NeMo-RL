@@ -1273,7 +1273,6 @@ def from_parallel_logits_to_logprobs_packed_sequences(
     target_is_pre_rolled: bool = False,
     return_packed_layout: bool = False,
     reuse_logits_storage: bool = False,
-
     cp_layout: str = "zigzag",
 ) -> torch.Tensor:
     """Get log probabilities from TP sharded vocab logits for packed sequences.

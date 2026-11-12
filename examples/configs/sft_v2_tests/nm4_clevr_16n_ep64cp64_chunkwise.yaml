@@ -6,6 +6,7 @@ sft:
   val_at_end: false
 
 policy:
+  make_sequence_length_divisible_by: 128
   train_global_batch_size: 4
   megatron_cfg:
     tensor_model_parallel_size: 1
@@ -29,9 +30,8 @@ data:
   energon:
     task_encoder:
       packing:
-        options:
+        options: {}
           # Both zigzag attention CP and contiguous GDP CP divide cleanly.
-          sequence_length_pad_multiple: 128
 
 logger:
   wandb_enabled: false

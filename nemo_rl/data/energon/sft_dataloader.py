@@ -125,9 +125,7 @@ def _identity_loader_config(loader_config: EnergonLoaderConfig) -> dict[str, Any
     their parent's loader_identity_config.
     """
     encoder_cls = TASK_ENCODER_REGISTRY.resolve_configured(
-        name=loader_config.task_encoder.name,
-        python_file=loader_config.task_encoder.python_file,
-        object_name=loader_config.task_encoder.object,
+        loader_config.task_encoder,
     )
     return encoder_cls.loader_identity_config(loader_config.model_dump(mode="json"))
 
@@ -327,7 +325,7 @@ def _loader_identity(
     topology: dict[str, Any],
     packing_algorithm: str | None,
     max_sequences_per_bin: int | None,
-    sequence_length_pad_multiple: int,
+    sequence_length_pad_multiple: int = 1,
     only_unmask_final: bool,
 ) -> dict[str, Any]:
     """Describe what a restored loader must still agree with."""
@@ -393,7 +391,6 @@ def _task_encoder(
     sequence_length_pad_multiple: int,
     tokenizer: Any,
     only_unmask_final: bool,
-    sequence_length_pad_multiple: int,
     mimo_role: Literal["language", "encoder"] | None = None,
     pixel_transport_dtype: torch.dtype | None = None,
     mimo_encoder_shard: EncoderShard | None = None,
@@ -490,7 +487,7 @@ def build_energon_sft_loader(
     processor: Any,
     batch_size: int,
     max_sequence_length: int,
-    sequence_length_pad_multiple: int,
+    sequence_length_pad_multiple: int = 1,
     split_role: Literal["train", "validation"],
     logical_rank: int,
     logical_world_size: int,
@@ -537,7 +534,6 @@ def build_energon_sft_loader(
         sequence_length_pad_multiple=sequence_length_pad_multiple,
         tokenizer=processor.tokenizer,
         only_unmask_final=only_unmask_final,
-        sequence_length_pad_multiple=sequence_length_pad_multiple,
         mimo_role=mimo_role,
         pixel_transport_dtype=pixel_transport_dtype,
         mimo_encoder_shard=mimo_encoder_shard,

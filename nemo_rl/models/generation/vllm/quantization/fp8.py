@@ -825,7 +825,6 @@ def get_quantized_weight_iterator(
                 yield weight_name + "_scale", v
                 continue
 
-
         if not refit_with_reload_api and _is_nt4_fused_expert_slab(k):
             # Native NCCL refit loads the slab and scales in place, then the
             # model-wide post-load pass refreshes the experts' runtime scales.

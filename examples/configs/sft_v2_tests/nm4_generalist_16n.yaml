@@ -7,12 +7,14 @@ sft:
   max_consecutive_step_failures: 3
 
 policy:
+  make_sequence_length_divisible_by: 64
   megatron_cfg:
     # SFT-v2 normally derives this before worker construction. Keep the
     # standalone checkpoint-load check on the same value.
     train_iters: ${sft.max_num_steps}
 
 data:
+  max_input_seq_length: ${policy.max_total_sequence_length}
   energon:
     nvdataset_cache_dir: /home/svc-dss/cache/nemotron
     watchdog_timeout_seconds: 1200
@@ -34,8 +36,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 5000   # DO NOT CHANGE THIS agents
         options:
-          max_sequence_length: ${policy.max_total_sequence_length}
-          sequence_length_pad_multiple: 64
           balanced_knapsack_delta: 5
     cookers:
     - name: nemotron_conversation

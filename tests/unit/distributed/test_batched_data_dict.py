@@ -868,19 +868,6 @@ def test_get_multimodal_dict_mixed_content_and_device_move():
     ].device.type == ("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def test_get_multimodal_dict_excludes_packed_sequence_boundaries():
-    """Sequence boundaries are consumed by batch preparation, not model forward."""
-    batch = BatchedDataDict(
-        {
-            "cu_seqlens": PackedTensor([torch.tensor([0, 4])], dim_to_pack=0),
-            "cu_seqlens_padded": PackedTensor([torch.tensor([0, 8])], dim_to_pack=0),
-            "pixel_values": PackedTensor([torch.ones(2, 3)], dim_to_pack=0),
-        }
-    )
-
-    assert set(batch.get_multimodal_dict(as_tensors=True)) == {"pixel_values"}
-
-
 def test_image_token_placement_stays_host_metadata():
     placement = PackedTensor([torch.tensor([[2, 1], [0, 2]])], dim_to_pack=0)
     batch = BatchedDataDict({IMAGE_TOKEN_PLACEMENT_KEY: placement})
@@ -1533,6 +1520,7 @@ def test_get_multimodal_dict_excludes_packed_sequence_boundaries(as_tensors):
     assert set(batch.get_multimodal_dict(as_tensors=as_tensors)) == {"pixel_values"}
     for key, value in boundaries.items():
         assert batch[key] is value
+
 
 def test_truncate_tensors_keeps_nested_rows():
     rows = [torch.arange(n) for n in (2, 5, 1, 3)]

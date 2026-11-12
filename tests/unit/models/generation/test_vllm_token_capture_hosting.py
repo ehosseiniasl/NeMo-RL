@@ -3435,7 +3435,8 @@ def test_request_capture_token_in_prev_len_chains_without_codec(monkeypatch, dty
     )
     content = _served_content([22], [-0.5])
     routes = torch.arange(12, dtype=dtype).reshape(6, 1, 2)
-    content["choices"][0]["message"]["routed_experts"] = routes
+    # The engine returns only the new span plus the predecessor boundary row.
+    content["choices"][0]["message"]["routed_experts"] = routes[2:]
     content = VllmAsyncGenerationWorkerImpl._finish_request_capture(
         worker, request, content
     )
@@ -4301,7 +4302,7 @@ def test_route_delta_preserves_actual_predecessor_tail(prev_len):
         "choices": [
             {
                 "message": {
-                    "routed_experts": routes,
+                    "routed_experts": routes[max(0, prev_len - 1) :],
                 }
             }
         ]

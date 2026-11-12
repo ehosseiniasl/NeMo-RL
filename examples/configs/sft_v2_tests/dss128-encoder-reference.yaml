@@ -240,8 +240,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 5000
         options:
-          max_sequence_length: 524288
-          sequence_length_pad_multiple: 256
           balanced_knapsack_delta: 5
       options:
         prompt_format: nemotron6-moe

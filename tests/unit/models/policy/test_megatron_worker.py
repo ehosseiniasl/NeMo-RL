@@ -2947,12 +2947,14 @@ def test_megatron_train_runs_manual_gc_after_each_optimizer_step(worker_kind):
 
 
 @pytest.mark.parametrize("body_fails", [False, True])
+@pytest.mark.parametrize("mimo_enabled", [False, True])
 def test_megatron_finish_train_step_runs_manual_gc_only_after_success(
-    monkeypatch, body_fails
+    monkeypatch, body_fails, mimo_enabled
 ):
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = object() if mimo_enabled else None
     events = []
     state = {"step": "open"}
     worker._assert_step_open = lambda: state
@@ -2971,9 +2973,11 @@ def test_megatron_finish_train_step_runs_manual_gc_only_after_success(
     if body_fails:
         with pytest.raises(RuntimeError, match="finish failed"):
             worker_module.MegatronPolicyWorkerImpl.finish_train_step(worker)
-        # The error path restores MTP scaling and the saved mcore hooks, and does
-        # not collect.
-        assert events == [("mtp_scale", None), ("restore_hooks", state)]
+        # Non-MIMO failures restore MCore hooks; neither path collects.
+        expected = (
+            [] if mimo_enabled else [("mtp_scale", None), ("restore_hooks", state)]
+        )
+        assert events == expected
     else:
         result = worker_module.MegatronPolicyWorkerImpl.finish_train_step(worker)
         assert result == {"loss": 1.0}
@@ -3685,6 +3689,9 @@ def test_worker_initialization_preserves_only_restored_rng(
             "setup_distributed",
             "handle_model_import",
             "validate_megatron_config",
+            "resolve_mimo_sft_config",
+            "_install_forward_nan_probe",
+            "_check_cp_replica_consistency",
             "_model_self_packs_for_cp",
             "_model_has_chunkwise_cp",
             "_model_needs_router_padding_mask",
@@ -3698,13 +3705,13 @@ def test_worker_initialization_preserves_only_restored_rng(
     runtime.megatron_cfg.checkpoint = SimpleNamespace(
         load_rng=load_rng, finetune=finetune
     )
-    components = MagicMock(param_sync_func=None)
+    components = MagicMock(param_sync_func=None, mimo_runtime=None)
 
     def reference(*_args: object, **_kwargs: object) -> dict:
         torch.rand(3)
         return {}
 
-    def finalize(*_args: object) -> tuple:
+    def finalize(*_args: object, **_kwargs: object) -> tuple:
         torch.rand(5)
         return None, None, False, 1
 

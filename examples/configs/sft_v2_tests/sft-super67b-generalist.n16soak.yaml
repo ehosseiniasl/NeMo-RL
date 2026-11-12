@@ -9,7 +9,7 @@ policy:
   train_global_batch_size: 8
   train_micro_batch_size: 1
   max_total_sequence_length: 524288
-  make_sequence_length_divisible_by: 8
+  make_sequence_length_divisible_by: 64
   megatron_cfg:
     empty_unused_memory_level: 0
     tensor_model_parallel_size: 8
@@ -77,8 +77,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 5000
         options:
-          max_sequence_length: ${policy.max_total_sequence_length}
-          sequence_length_pad_multiple: 64
           balanced_knapsack_delta: 5
     cookers:
     - name: nemotron_conversation

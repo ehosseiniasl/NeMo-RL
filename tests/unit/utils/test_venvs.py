@@ -191,3 +191,26 @@ def test_failed_venv_build_is_retried_and_releases_placement_group(
         == python_path
     )
     assert make_pg.call_count == build.call_count == remove_pg.call_count == 2
+
+
+@pytest.mark.parametrize("extra", ["--extra mcore", "--extra=mcore"])
+def test_mcore_venv_normalizes_overlapping_cutlass_wheels(tmp_path, monkeypatch, extra):
+    monkeypatch.setenv("NEMO_RL_VENV_DIR", str(tmp_path))
+    create_local_venv.cache_clear()
+    try:
+        with patch.object(venv_module.subprocess, "run") as run:
+            result = create_local_venv(f"uv run {extra}", "mcore-test")
+            assert result == str(tmp_path / "mcore-test/bin/python")
+            command = run.call_args.args[0]
+            assert command[-5:-1] == [
+                "--reinstall-package",
+                "nvidia-cutlass-dsl-internal",
+                "python",
+                "-c",
+            ]
+            assert "import cutlass.cute" in command[-1]
+            assert "import flash_attn.cute" in command[-1]
+            assert "import transformer_engine.pytorch" in command[-1]
+            assert run.call_args.kwargs["check"] is True
+    finally:
+        create_local_venv.cache_clear()

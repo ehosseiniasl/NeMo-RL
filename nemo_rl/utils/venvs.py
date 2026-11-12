@@ -138,6 +138,25 @@ def create_local_venv(
     )
     subprocess.run(exec_cmd, env=env, check=True)
 
+    if "--extra=mcore" in parts or any(
+        flag == "--extra" and extra == "mcore" for flag, extra in zip(parts, parts[1:])
+    ):
+        # Public and internal CUTLASS wheels overlap. As in the Docker build,
+        # reinstall the internal wheel last before a fresh MCore actor imports it.
+        subprocess.run(
+            [
+                *parts,
+                "--reinstall-package",
+                "nvidia-cutlass-dsl-internal",
+                "python",
+                "-c",
+                "import cutlass.cute; import cutlass.tensor_utils; "
+                "import flash_attn.cute; import transformer_engine.pytorch",
+            ],
+            env=env,
+            check=True,
+        )
+
     # Return the path to the python executable in the virtual environment
     python_path = os.path.join(venv_path, "bin", "python")
     return python_path

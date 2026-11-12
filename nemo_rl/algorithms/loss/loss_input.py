@@ -629,7 +629,6 @@ def prepare_packed_loss_input(
     sampling_params: Optional[TrainingSamplingParams] = None,
     chunk_size: Optional[int] = None,
     reuse_logits_storage: bool = False,
-
     cp_layout: str = "zigzag",
 ) -> tuple[dict[str, Any], BatchedDataDict[Any]]:
     """Prepare loss input from packed logits in a single fused pass.

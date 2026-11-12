@@ -36,7 +36,6 @@ def test_mimo_begin_stages_shared_params_before_step_initialization(
         ddp=SimpleNamespace(overlap_param_gather=overlap_param_gather),
     )
     worker._train_step_state = None
-    worker._maybe_start_manual_gc = Mock()
     masters = torch.tensor([1.0, 2.0, 3.0, 4.0])
     shared_buffer = masters.clone()
     events: list[str] = []

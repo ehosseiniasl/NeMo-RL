@@ -170,8 +170,6 @@ def test_v2_loader_applies_cache_pool_and_gc_controls(own_images: bool) -> None:
                             "name": "balanced_greedy_knapsack",
                             "buffer_size": 5000,
                             "options": {
-                                "max_sequence_length": 128,
-                                "sequence_length_pad_multiple": 8,
                                 "balanced_knapsack_delta": 5,
                             },
                         }
@@ -184,6 +182,7 @@ def test_v2_loader_applies_cache_pool_and_gc_controls(own_images: bool) -> None:
             processor=MagicMock(tokenizer=MagicMock()),
             batch_size=2,
             max_sequence_length=128,
+            sequence_length_pad_multiple=8,
             split_role="train",
             logical_rank=0,
             logical_world_size=1,

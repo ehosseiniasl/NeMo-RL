@@ -410,7 +410,9 @@ class SFTSingleControllerActor:
                 futures = self._trainer.worker_group.run_all_workers_single_data(
                     "setup_sft_dataloader",
                     run_rank_0_only_axes=(
-                        list(REPLICATED_AXES) if self._trainer.mimo_config is None else None
+                        list(REPLICATED_AXES)
+                        if self._trainer.mimo_config is None
+                        else None
                     ),
                     **common_kwargs,
                     **trace_context_kwargs(),
@@ -430,7 +432,9 @@ class SFTSingleControllerActor:
                 futures = self._trainer.worker_group.run_all_workers_multiple_data(
                     "setup_sft_dataloader",
                     run_rank_0_only_axes=(
-                        list(REPLICATED_AXES) if self._trainer.mimo_config is None else None
+                        list(REPLICATED_AXES)
+                        if self._trainer.mimo_config is None
+                        else None
                     ),
                     restored_state=(
                         self._loader_states
@@ -932,26 +936,6 @@ class SFTSingleControllerActor:
         self._checkpointer.begin_finalization(self._pending_checkpoint_path)
         self._pending_checkpoint_path = None
 
-    def _finish_pending_save(self, *, blocking: bool) -> None:
-        """Finalize and publish an async save deferred by defer_async_checkpoint_finalize.
-
-        Runs between steps, and once more at teardown so a run that raises after a
-        save still publishes it. A non-blocking poll finalizes the save on every
-        policy worker only once all ranks' background writes are done, so the write
-        overlaps training rather than holding back the next step. Finalization runs
-        collectives on the training communicator, so it stays on the workers' step
-        boundaries rather than in a background thread. tmp_step_N becomes step_N only
-        after it.
-        """
-        if self._pending_checkpoint_path is None:
-            return
-        if blocking:
-            self._trainer.finalize_async_save()
-        elif not self._trainer.poll_async_save():
-            return
-        self._checkpointer.begin_finalization(self._pending_checkpoint_path)
-        self._pending_checkpoint_path = None
-
     def _close_loaders(self) -> None:
         self._loader_call("close_sft_dataloader")
 
@@ -1076,18 +1060,7 @@ def setup_sft_v2(
                     "evenly dividing tensor_model_parallel_size * context_parallel_size."
                 )
 
-        pack_options = energon_packing.options
-        if (
-            pack_options.max_sequence_length is not None
-            and pack_options.max_sequence_length != max_sequence_length
-        ):
-            raise ValueError(
-                "Energon pack capacity must match data.max_input_seq_length."
-            )
-        pad_multiple = (
-            pack_options.sequence_length_pad_multiple
-            or master_config.policy["make_sequence_length_divisible_by"]
-        )
+        pad_multiple = master_config.policy["make_sequence_length_divisible_by"]
         if pad_multiple <= 0:
             raise ValueError(
                 "Energon packing requires make_sequence_length_divisible_by to be positive."

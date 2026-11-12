@@ -467,10 +467,14 @@ def get_microbatch_iterator(
         # never receives a caller-built mask, so HybridEP alone requests none
         # there; an expert-bias request still does and is rejected downstream.
         create_packed_seq_padding_mask = (
-            uses_hybridep and not delegate_pack_to_model and not is_mimo
-        ) or create_router_padding_mask or cfg["sequence_packing"].get("mask_padding_from_moe", False)
-        prepad_packed_seq_for_hybridep = uses_hybridep and not is_mimo and cfg["megatron_cfg"].get(
-            "moe_hybridep_prepad_packed_inputs"
+            (uses_hybridep and not delegate_pack_to_model and not is_mimo)
+            or create_router_padding_mask
+            or cfg["sequence_packing"].get("mask_padding_from_moe", False)
+        )
+        prepad_packed_seq_for_hybridep = (
+            uses_hybridep
+            and not is_mimo
+            and cfg["megatron_cfg"].get("moe_hybridep_prepad_packed_inputs")
         )
         raw_iterator = data.make_microbatch_iterator_for_packable_sequences()
         data_iterator_len, pack_seq_dim_size = (

@@ -1,6 +1,7 @@
 defaults: nm4_clevr_4n.yaml
 
 policy:
+  make_sequence_length_divisible_by: 64
   model_name: /data/models/Qwen2.5-VL-7B-Instruct
   tokenizer:
     name: ${policy.model_name}
@@ -53,8 +54,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 64
         options:
-          max_sequence_length: ${policy.max_total_sequence_length}
-          sequence_length_pad_multiple: 64
           balanced_knapsack_delta: 5
     cookers:
       - name: generic_conversation

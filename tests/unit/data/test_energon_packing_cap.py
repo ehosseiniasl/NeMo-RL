@@ -22,13 +22,13 @@ from nemo_rl.data.energon.config import EnergonLoaderConfig
 
 @pytest.mark.mcore
 @pytest.mark.parametrize(
-    "packing_options,expected",
-    [(None, 8), ({}, 8), ({"sequence_length_pad_multiple": 4}, 4)],
+    "packing_options,pad_multiple",
+    [(None, 4), (None, 8), ({}, 4), ({}, 8)],
 )
-def test_task_encoder_preserves_loader_padding_unless_packing_overrides_it(
+def test_task_encoder_preserves_loader_padding_with_or_without_packing(
     monkeypatch: pytest.MonkeyPatch,
     packing_options: dict[str, int] | None,
-    expected: int,
+    pad_multiple: int,
 ) -> None:
     from nemo_rl.data.energon import sft_dataloader as module
 
@@ -56,9 +56,9 @@ def test_task_encoder_preserves_loader_padding_unless_packing_overrides_it(
         max_sequence_length=128,
         tokenizer=object(),
         only_unmask_final=False,
-        sequence_length_pad_multiple=8,
+        sequence_length_pad_multiple=pad_multiple,
     )
-    assert encoder.sequence_length_pad_multiple == expected
+    assert encoder.sequence_length_pad_multiple == pad_multiple
 
 
 @pytest.mark.mcore
@@ -260,6 +260,7 @@ def test_loader_constructs_real_packer_from_nested_options(
     assert kwargs["packing_buffer_size"] == 13
     encoder = kwargs["task_encoder"]
     assert encoder.sequence_length_pad_multiple == 8
+    assert encoder.packer.bin_capacity == capacity
     assert encoder.packer.balanced_knapsack_delta == 2
     assert encoder.packer.max_sequences_per_bin == 1
     assert encoder.packer.pack([8, 8]) == [[0], [1]]

@@ -32,9 +32,8 @@ from nemo_rl.models.generation.openai_server_utils import PrefixSplice
 from nemo_rl.models.generation.vllm import utils as vllm_utils
 from nemo_rl.models.generation.vllm.utils import (
     R3_MISSING_ROUTE_SENTINEL,
-    _as_routed_experts_tensor,
-
     RoutedExpertsStats,
+    _as_routed_experts_tensor,
     aggregate_spec_decode_counters,
     attach_routed_experts_to_chat_response_choices,
     attach_sampler_topk_logprobs_to_chat_response_choices,
@@ -722,7 +721,10 @@ def test_attach_routed_experts_aggregates_missing_routes_instead_of_warning():
     assert (stats.choices, stats.missing_rows) == (0, 0)
 
 
-def test_attach_routed_experts_passes_prompt_start_and_layer_ids_through():
+@pytest.mark.parametrize("encode_for_wire", [False, True])
+def test_attach_routed_experts_passes_prompt_start_and_layer_ids_through(
+    encode_for_wire,
+):
     # Prompt of 3 tokens, 2 generated, routes returned from position 2 on; two
     # capture columns of which only column 1 belongs to an MoE layer.
     final_res = SimpleNamespace(
@@ -748,8 +750,12 @@ def test_attach_routed_experts_passes_prompt_start_and_layer_ids_through():
         device=torch.device("cpu"),
         prompt_start=2,
         layer_ids=[1],
+        encode_for_wire=encode_for_wire,
     )
 
+    assert isinstance(
+        choice.message.routed_experts, str if encode_for_wire else torch.Tensor
+    )
     # Positions 2..4 only, MoE column only, final token is the sentinel.
     assert _decoded_routes(choice.message.routed_experts) == [
         [[10]],

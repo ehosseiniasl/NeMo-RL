@@ -445,7 +445,7 @@ fi
 if [[ -z "${SKIP_SGLANG_BUILD:-}" ]]; then
     UV_LINK_MODE=hardlink uv sync --project /opt/nemo-rl --frozen --extra sglang --no-install-project
 fi
-UV_LINK_MODE=hardlink uv sync --project /opt/nemo-rl --frozen --extra mcore --no-install-project
+UV_CONCURRENT_INSTALLS=1 UV_LINK_MODE=hardlink uv sync --project /opt/nemo-rl --frozen --extra mcore --no-install-project
 UV_LINK_MODE=hardlink uv sync --project /opt/nemo-rl --frozen --extra automodel --no-install-project
 UV_LINK_MODE=hardlink uv sync --project /opt/nemo-rl --frozen --extra modelopt --no-install-project
 UV_LINK_MODE=hardlink uv sync --project /opt/nemo-rl --frozen --all-groups --no-install-project

@@ -74,7 +74,7 @@ policy:
     microbatch_order: packer
     sequence_length_round: 64
     fuse_loss: true
-  make_sequence_length_divisible_by: "${policy.megatron_cfg.tensor_model_parallel_size}"
+  make_sequence_length_divisible_by: 128
   max_grad_norm: 1.0
   optimizer:
   megatron_cfg:
@@ -278,8 +278,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 5000
         options:
-          max_sequence_length: "${policy.max_total_sequence_length}"
-          sequence_length_pad_multiple: 128
           balanced_knapsack_delta: 5
       options:
         patch_dim: 14

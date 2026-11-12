@@ -138,10 +138,13 @@ def _valid_setup_config(
         "val_at_start": False,
         "val_at_end": False,
         "defer_async_checkpoint_finalize": False,
+        "max_num_steps": 10,
+        "max_num_epochs": 1,
     }
     sft.update(sft_overrides or {})
     data = {
         "backend": "energon",
+        "train": {"path": "/train", "split": "train", "virtual_epoch_length": 10},
         "validation": None,
         "max_input_seq_length": 128,
         "energon": EnergonLoaderConfig(model_family="qwen"),
@@ -178,7 +181,6 @@ def _valid_setup_config(
             master_port_range_low=1,
             master_port_range_high=2,
         ),
-        data_plane=SimpleNamespace(),
     )
 
 
@@ -972,29 +974,9 @@ def test_setup_rejects_invalid_energon_packing_config(
         },
     )
     config.policy["make_sequence_length_divisible_by"] = pad_multiple
-    config.data[
-        "energon"
-    ].task_encoder.packing.options.sequence_length_pad_multiple = pad_multiple
 
     with pytest.raises(ValueError, match=re.escape(message)):
         setup_sft_v2(config, MagicMock())
-
-
-@pytest.mark.parametrize(
-    "field", ["max_sequence_length", "sequence_length_pad_multiple"]
-)
-def test_packing_options_accept_legacy_geometry_fields(field: str) -> None:
-    config = EnergonLoaderConfig(
-        model_family="qwen",
-        task_encoder={
-            "packing": {
-                "name": "greedy_knapsack",
-                "buffer_size": 64,
-                "options": {field: 8},
-            }
-        },
-    )
-    assert config.task_encoder.packing.options.model_dump()[field] == 8
 
 
 @pytest.mark.parametrize("restored", [False, True])
@@ -1432,7 +1414,6 @@ def test_setup_requires_uneven_dispatch_padding_for_packed_hybridep(
         },
     )
     config.policy["make_sequence_length_divisible_by"] = 4
-    config.data["energon"].task_encoder.packing.options.sequence_length_pad_multiple = 4
     # A padded HybridEP request reaches the existing alignment check after this gate.
     message = (
         "max_input_seq_length to be divisible"
@@ -1441,6 +1422,7 @@ def test_setup_requires_uneven_dispatch_padding_for_packed_hybridep(
     )
     with pytest.raises(ValueError, match=re.escape(message)):
         setup_sft_v2(config, MagicMock())
+
 
 def test_setup_keeps_policy_pretrained_checkpoint_when_checkpointing_is_null():
     from nemo_rl.algorithms.sft_v2 import setup_sft_v2
@@ -1485,7 +1467,9 @@ def test_setup_charges_the_placement_wait_to_cluster_init() -> None:
         ),
         patch.object(sft_v2, "RayVirtualCluster", return_value=cluster),
         patch.object(
-            sft_v2, "TQPolicy", side_effect=advance("policy", 3.0, MagicMock())
+            sft_v2,
+            "TQPolicy",
+            side_effect=advance("policy", 3.0, MagicMock(mimo_config=None)),
         ),
         patch.object(sft_v2, "resolve_topology_mapper") as resolve_mapper,
         patch.object(sft_v2, "NLLLossFn"),
@@ -1506,6 +1490,7 @@ def test_setup_charges_the_placement_wait_to_cluster_init() -> None:
         "policy_init must cover the policy build alone, not the placement wait"
     )
     assert timing.total_setup_time_s == 10.0
+
 
 @pytest.mark.parametrize(
     ("expert_parallel_size", "message"),
@@ -1558,7 +1543,6 @@ def test_mimo_hybridep_needs_dispatch_padding_only_across_replicas(
     config.data["energon"].topology_mapper = "default"
     config.policy["train_micro_batch_size"] = 1
     config.policy["make_sequence_length_divisible_by"] = 4
-    config.data["energon"].task_encoder.packing.options.sequence_length_pad_multiple = 4
     with pytest.raises(ValueError, match=re.escape(message)):
         setup_sft_v2(config, MagicMock())
 
@@ -1701,7 +1685,11 @@ def test_independent_loader_resume_restores_both_owners_per_lane() -> None:
     controller._trainer.mimo_config = SimpleNamespace(single_owner_loader=False)
     controller._train_cluster = MagicMock()
     controller._train_cluster.world_size.return_value = 4
-    controller._master_config.data = {"max_input_seq_length": 8, "validation": None}
+    controller._master_config.data = {
+        "max_input_seq_length": 8,
+        "validation": None,
+        "energon": EnergonLoaderConfig(model_family="qwen"),
+    }
     controller._master_config.policy = {
         "train_global_batch_size": 2,
         "make_sequence_length_divisible_by": 1,

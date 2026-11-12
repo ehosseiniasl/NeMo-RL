@@ -1515,7 +1515,6 @@ class LossPostProcessor:
                     reuse_logits_storage=bool(
                         self.cfg["megatron_cfg"].get("reuse_logits_storage")
                     ),
-
                     cp_layout=cp_layout,
                 )
             else:
@@ -1678,7 +1677,6 @@ class LogprobsPostProcessor:
         cu_seqlens_padded: Optional[torch.Tensor | CpuIntTuple],
         original_seq_length: int,
         cu_seqlens: Optional[torch.Tensor | CpuIntTuple] = None,
-
         cp_layout: str = "zigzag",
     ) -> Callable[[torch.Tensor], Tuple[torch.Tensor, Dict[str, torch.Tensor]]]:
         """Create a post-processing function that computes token log probabilities.

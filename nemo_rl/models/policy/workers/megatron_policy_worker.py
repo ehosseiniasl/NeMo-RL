@@ -36,8 +36,6 @@ from megatron.bridge.training.checkpointing import (
     save_checkpoint,
 )
 from megatron.bridge.training.setup import _preserve_rng_state
-
-from megatron.bridge.training.train import maybe_run_manual_gc
 from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.bridge.training.utils.train_utils import (
     logical_and_across_model_parallel_group,
@@ -98,7 +96,6 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
 from nemo_rl.models.megatron.common import (
     _unwrapped_chunks,
     clear_transient_megatron_caches,
-
     count_moe_layers,
     get_aux_loss_track_names,
     get_moe_metrics,
@@ -118,7 +115,6 @@ from nemo_rl.models.megatron.draft.step_state import (
 )
 from nemo_rl.models.megatron.hybridep import uses_hybridep_flex_dispatcher
 from nemo_rl.models.megatron.manual_gc import ManualGCMixin
-
 from nemo_rl.models.megatron.mimo import resolve_mimo_sft_config
 from nemo_rl.models.megatron.pipeline_parallel import (
     broadcast_loss_metrics_from_last_stage,
@@ -868,9 +864,6 @@ class MegatronPolicyWorkerImpl(
     _async_checkpoint_cuda_cache_active: bool = False
     # Completed save_checkpoint calls in this process (empty_cache_before_save).
     _num_checkpoint_saves: int = 0
-    # Training updates completed since manual GC started; None while
-    # automatic GC is active.
-    _manual_gc_steps: Optional[int] = None
 
     def __repr__(self):
         """Customizes the actor's prefix in the Ray logs.
@@ -1302,9 +1295,11 @@ class MegatronPolicyWorkerImpl(
                         MIMO_LANGUAGE_MODULE_KEY
                     ).tensor_model_parallel_size
                 )
-                active_data_parallel_size = self.mimo_parallelism_config.get_parallelism(
-                    self.mimo_runtime.active_module_name
-                ).data_parallel_size
+                active_data_parallel_size = (
+                    self.mimo_parallelism_config.get_parallelism(
+                        self.mimo_runtime.active_module_name
+                    ).data_parallel_size
+                )
                 if active_data_parallel_size is None:
                     raise RuntimeError(
                         f"MIMO module {self.mimo_runtime.active_module_name!r} has no finalized DP size."
@@ -1690,7 +1685,6 @@ class MegatronPolicyWorkerImpl(
             ctx = nullcontext()
             # Ensure model is in training mode
             self.model.train()
-            self._maybe_start_manual_gc()
             saved_extra_state = None
             reenable_forward_pre_hook_after_eval = False
 
@@ -1957,7 +1951,6 @@ class MegatronPolicyWorkerImpl(
             # passing increment=gbs cancels that scaling and one tick == one
             # train() call regardless of batch size.
             self.scheduler.step(increment=gbs)
-            self._maybe_run_manual_gc()
 
         # Aggregate metrics across all microbatches
         reduce_loss_across_cp = should_reduce_loss_across_context_parallel(data)
@@ -2266,7 +2259,6 @@ class MegatronPolicyWorkerImpl(
                 "a train step is already open; "
                 "call finish_train_step or abort_train_step before begin"
             )
-        self._maybe_start_manual_gc()
         # Match sync train() inference-state reset (line 332-340).
         if hasattr(self.model, "inference_params"):
             self.model.inference_params = None
@@ -2810,54 +2802,28 @@ class MegatronPolicyWorkerImpl(
         if state.get("offloaded", False):
             raise RuntimeError("prepare_for_training must restore the offloaded step")
         if self.mimo_runtime is not None:
-            return self._finish_train_step_body(state)
-        try:
             result = self._finish_train_step_body(state)
-        except Exception:
-            # Mid-finish failure: state machine is in a partial state and the
-            # mcore hooks may still be nulled (or restored, depending on how far
-            # the body got). Restore unconditionally so future steps run with
-            # the right config. Leave ``_train_step_state`` for the caller's
-            # abort_train_step to clear.
+        else:
             try:
-                self._set_mtp_grad_scale_func(None)
+                result = self._finish_train_step_body(state)
             except Exception:
-                log.exception(
-                    "failed to clear MTP gradient scaling after finish_train_step error"
-                )
-            try:
-                self._restore_saved_mcore_hooks(state)
-            except Exception:
-                log.exception(
-                    "failed to restore mcore hooks after finish_train_step error"
-                )
-            raise
+                # Restore partially modified MCore hooks for the next step; the
+                # caller clears the open state through abort_train_step.
+                try:
+                    self._set_mtp_grad_scale_func(None)
+                except Exception:
+                    log.exception(
+                        "failed to clear MTP gradient scaling after finish_train_step error"
+                    )
+                try:
+                    self._restore_saved_mcore_hooks(state)
+                except Exception:
+                    log.exception(
+                        "failed to restore mcore hooks after finish_train_step error"
+                    )
+                raise
         self._maybe_run_manual_gc()
         return result
-
-    def _maybe_start_manual_gc(self) -> None:
-        """Disable automatic GC at the first update, like Bridge's ``train.manual_gc``.
-
-        Automatic GC pauses one rank at a time while the others wait for it at
-        the next collective; manual GC collects at the same update on every rank.
-        """
-        if self._manual_gc_steps is not None or not self.megatron_cfg.train.manual_gc:
-            return
-        # Forked children such as data loader workers never run the schedule.
-        os.register_at_fork(after_in_child=gc.enable)
-        gc.disable()
-        gc.collect()
-        self._manual_gc_steps = 0
-
-    def _maybe_run_manual_gc(self) -> None:
-        """Count one completed update and collect every ``manual_gc_interval``."""
-        if self._manual_gc_steps is None:
-            return
-        self._manual_gc_steps += 1
-        train_cfg = self.megatron_cfg.train
-        maybe_run_manual_gc(
-            train_cfg.manual_gc, train_cfg.manual_gc_interval, self._manual_gc_steps
-        )
 
     def _assemble_step_metrics(
         self,
@@ -2868,7 +2834,6 @@ class MegatronPolicyWorkerImpl(
         state: dict[str, Any],
     ) -> dict[str, Any]:
         """Apply common finish-step cleanup and build the worker result."""
-        self._maybe_run_manual_gc()
         if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 2:
             torch.cuda.empty_cache()
         if grad_norm is not None:
@@ -3314,7 +3279,6 @@ class MegatronPolicyWorkerImpl(
         micro_batch_size: Optional[int] = None,
         require_router_replay: bool = True,
         keep_on_gpu: bool = False,
-
         num_microbatches: Optional[int] = None,
         sequence_length: Optional[int] = None,
         split_encoder_media: bool = False,

@@ -126,3 +126,21 @@ def test_wire_carries_non_finite_logprobs_as_strict_json() -> None:
     wire = json.loads(json.dumps(rollout_result_to_wire(result), allow_nan=False))
     logprobs = rollout_result_from_wire(wire).logprobs
     assert logprobs[:2] == [-0.5, float("-inf")] and math.isnan(logprobs[2])
+
+
+def test_router_replay_keeps_only_engine_moe_columns() -> None:
+    final_output = _final_output([7, 8, 9], generated_routes=5)
+    result = rollout_result(
+        final_output,
+        input_length=3,
+        return_routed_experts=True,
+        routed_experts_dtype=torch.int16,
+        device=torch.device("cpu"),
+        layer_ids=[1],
+    )
+    assert result.routed_experts.shape == (6, 1, TOPK)
+    torch.testing.assert_close(
+        result.routed_experts[:5],
+        torch.as_tensor(final_output.outputs[0].routed_experts[:, 1:2]),
+    )
+    assert (result.routed_experts[-1] == R3_MISSING_ROUTE_SENTINEL).all()

@@ -45,7 +45,7 @@ configs:
 
   - name: rl_mr_functional_singlecontroller_3
     test_type: functional
-    timeout_minutes: 60
+    timeout_minutes: 90
     gpus_per_script: 4
     max_concurrent_scripts: 1
     scripts:

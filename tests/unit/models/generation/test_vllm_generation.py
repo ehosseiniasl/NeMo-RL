@@ -64,7 +64,6 @@ from nemo_rl.models.generation.vllm.config import (
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import GENERATION_CUT_ROUTE
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
-
 from nemo_rl.models.generation.vllm.utils import RoutedExpertsStats
 from nemo_rl.models.generation.vllm.vllm_worker import (
     BaseVllmGenerationWorker,
@@ -573,6 +572,7 @@ def _rollout_worker(llm: _ScriptedAsyncLLM, **cfg) -> VllmAsyncGenerationWorkerI
     # Records the sampling kwargs instead of building vLLM's SamplingParams.
     worker.SamplingParams = dict
     worker.routed_experts_dtype = torch.int16
+    worker._routed_experts_layer_ids = None
     worker.llm = llm
     return worker
 
@@ -1592,7 +1592,9 @@ def test_vllm_chat_endpoint_serves_a_streamed_call_and_fails_its_capture(
 def _captured_request_state(prev_len: int):
     """The slice of CapturedRequest that _routed_experts_prompt_start reads."""
     return types.SimpleNamespace(
-        call=types.SimpleNamespace(admission=types.SimpleNamespace(prev_len=prev_len))
+        call=types.SimpleNamespace(
+            model_call_id="call", admission=types.SimpleNamespace(prev_len=prev_len)
+        )
     )
 
 
@@ -1610,9 +1612,11 @@ def test_routed_experts_prompt_start_for_a_captured_request(
     prev_len, expected_prompt_start
 ):
     request = _fake_chat_request()
-    worker = types.SimpleNamespace(
-        _capture_calls={id(request): _captured_request_state(prev_len)}
-    )
+    from nemo_rl.models.generation.prefix_recovery import CaptureRegistry
+
+    registry = CaptureRegistry()
+    registry.add(request, _captured_request_state(prev_len))
+    worker = types.SimpleNamespace(_capture_registry=registry)
 
     assert (
         VllmAsyncGenerationWorkerImpl._routed_experts_prompt_start(worker, request)
@@ -1625,9 +1629,11 @@ def test_routed_experts_prompt_start_is_zero_for_an_uncaptured_request():
     # routes of the whole prompt, as before this field was set.
     request = _fake_chat_request()
     other_request = _fake_chat_request()
-    worker = types.SimpleNamespace(
-        _capture_calls={id(other_request): _captured_request_state(4)}
-    )
+    from nemo_rl.models.generation.prefix_recovery import CaptureRegistry
+
+    registry = CaptureRegistry()
+    registry.add(other_request, _captured_request_state(4))
+    worker = types.SimpleNamespace(_capture_registry=registry)
 
     assert (
         VllmAsyncGenerationWorkerImpl._routed_experts_prompt_start(worker, request) == 0
@@ -1774,7 +1780,10 @@ def test_clamp_max_tokens_sets_the_limit_the_request_uses(
 @pytest.mark.parametrize(
     ("stream", "expected_kind"), [(False, "final_only"), (True, "delta")]
 )
-def test_captured_requests_keep_vllm_output_kind(monkeypatch, stream, expected_kind):
+@pytest.mark.parametrize("routed", [False, True])
+def test_captured_requests_keep_vllm_output_kind(
+    monkeypatch, stream, expected_kind, routed
+):
     """Cuts read progress from vLLM's request state, not from its outputs."""
     worker, _, chat_handler = _setup_fake_vllm_chat_handler(monkeypatch)
     worker._prefix_recovery = MagicMock()
@@ -1796,7 +1805,14 @@ def test_captured_requests_keep_vllm_output_kind(monkeypatch, stream, expected_k
         ng_capture={"rollout_id": "r0", "model_call_id": "c1", "mode": "text"},
     )
 
-    assert request.to_sampling_params().output_kind == expected_kind
+    worker.llm_async_engine_args.enable_return_routed_experts = routed
+    params = request.to_sampling_params()
+    assert params.output_kind == expected_kind
+    worker._prefix_recovery.on_sampling_params.assert_called_once_with(request, params)
+    if routed:
+        assert params.routed_experts_prompt_start == 0
+    else:
+        assert not hasattr(params, "routed_experts_prompt_start")
 
 
 def _generation_cut_route(

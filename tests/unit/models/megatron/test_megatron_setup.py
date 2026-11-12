@@ -7809,6 +7809,7 @@ def test_create_megatron_config_uses_configured_tokenizer():
         tokenizer_model="configured-tokenizer",
     )
 
+
 @pytest.mark.mcore
 def test_apply_mtp_config_nonzero_layers_keeps_mtp_sources():
     from types import SimpleNamespace

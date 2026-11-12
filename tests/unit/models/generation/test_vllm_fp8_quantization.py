@@ -4110,7 +4110,6 @@ def test_prequantized_mxfp8_scale_uses_native_linear_loader_name(
     assert loaded == [(f"model.layers.0.mlp.up_proj.{expected_scale_name}", scale)]
 
 
-
 def test_get_module_keeps_unfused_module_named_like_a_packed_shard(fp8_module):
     """A model-level packed mapping must not redirect a submodule that keeps the shard's name.
 

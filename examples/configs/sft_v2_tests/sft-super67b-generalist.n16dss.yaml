@@ -4,6 +4,7 @@ sft:
   max_num_steps: 1000000
   max_consecutive_step_failures: 3
 policy:
+  make_sequence_length_divisible_by: 64
   model_name: /data/models/NVIDIA-Nemotron-3.5-Super-midtrain-67B-vision-pretrained
   train_global_batch_size: 2
   train_micro_batch_size: 1
@@ -80,8 +81,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 5000   # DO NOT CHANGE THIS agents
         options:
-          max_sequence_length: ${policy.max_total_sequence_length}
-          sequence_length_pad_multiple: 64
           balanced_knapsack_delta: 5
     cookers:
     - name: nemotron_conversation

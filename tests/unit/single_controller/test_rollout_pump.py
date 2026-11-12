@@ -62,7 +62,6 @@ from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome
 from nemo_rl.experience.rollout_reassembler import FinalizedGroup
-
 from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 from nemo_rl.experience.rollout_recovery import (
     RolloutRecoveryLedger,
@@ -2344,6 +2343,11 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         def __init__(self) -> None:
             super().__init__()
             self.aborted_group_ids: list[str] = []
+            self.removed_group_ids: list[str] = []
+
+        async def remove_group(self, group_id: str) -> int:
+            self.removed_group_ids.append(group_id)
+            return 1
 
         def abort(self, group_id: str) -> None:
             self.aborted_group_ids.append(group_id)
@@ -2437,6 +2441,7 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
             token_capture=SimpleNamespace(
                 min_valid_fraction_per_group=0.5,
                 staging_partition="staging",
+                forest_training=False,
             ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
@@ -2479,6 +2484,18 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
                 manager.recovery_ledger.discard_group(cut, request.group_id)
             if outcome == "dropped":
                 return None
+            if outcome == "below_threshold":
+                # The finalizer rejects the group and cleans its known keys
+                # before returning; with no spare prompt the pump drops it.
+                return BelowValidFractionGroup(
+                    replacement=None,
+                    lineage_group_id=None,
+                    target_step=0,
+                    reward_observations=[],
+                    zero_variance=False,
+                    valid_count=0,
+                    total_count=1,
+                )
             return FinalizedGroup(
                 meta=None,
                 group_min_wv=0,
@@ -2501,25 +2518,11 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         # Only a quality rejection spends the dropped-prompt budget; a
         # structural finalizer drop is not this prompt's failure.
         assert manager.finalizer_dropped_prompts == int(outcome == "below_threshold")
-        if outcome == "below_threshold":
-            ctrl._call_dp.assert_has_awaits(
-                [
-                    call(
-                        "clear_samples",
-                        sample_ids=["canonical-0"],
-                        partition_id="canonical",
-                    ),
-                    call(
-                        "clear_samples",
-                        sample_ids=["staging-0"],
-                        partition_id="staging",
-                    ),
-                ]
-            )
-            assert len(ctrl._buffer.aborted_group_ids) == 1
-        else:
-            ctrl._call_dp.assert_not_awaited()
-            assert ctrl._buffer.aborted_group_ids == []
+        # The pump itself clears nothing: the finalizer cleans a rejected
+        # group's known keys before it returns.
+        ctrl._call_dp.assert_not_awaited()
+        assert ctrl._buffer.aborted_group_ids == []
+        assert ctrl._buffer.removed_group_ids == []
         assert ctrl._rollout_exhausted.is_set()
 
     asyncio.run(_main())

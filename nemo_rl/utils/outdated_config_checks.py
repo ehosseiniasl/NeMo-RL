@@ -317,6 +317,38 @@ def reject_outdated_rollout_recovery_granularity(config: dict[str, Any]) -> None
     raise ValueError(message)
 
 
+def reject_outdated_energon_packing_geometry(config: dict[str, Any]) -> None:
+    """Reject packing geometry that belongs in the canonical data/policy config."""
+    data = config.get("data")
+    if not isinstance(data, dict):
+        return
+    energon = data.get("energon")
+    if not isinstance(energon, dict):
+        return
+    encoder = energon.get("task_encoder")
+    if not isinstance(encoder, dict):
+        return
+    packing = encoder.get("packing")
+    if not isinstance(packing, dict):
+        return
+    options = packing.get("options")
+    if not isinstance(options, dict):
+        return
+    for old_key, replacement in (
+        ("max_sequence_length", "data.max_input_seq_length"),
+        (
+            "sequence_length_pad_multiple",
+            "policy.make_sequence_length_divisible_by",
+        ),
+    ):
+        if old_key in options:
+            raise ValueError(
+                f"data.energon.task_encoder.packing.options.{old_key} has been "
+                f"removed. Move its effective value to {replacement} and delete "
+                "the old key; packing and loader geometry use the canonical setting."
+            )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
@@ -336,6 +368,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_mcore_generation_keys(config)
     reject_outdated_dynamo_router_reset_states(config)
     reject_outdated_dynamo_backend(config)
+    reject_outdated_energon_packing_geometry(config)
     reject_outdated_context_compaction(config)
     reject_outdated_rollout_recovery_granularity(config)
 

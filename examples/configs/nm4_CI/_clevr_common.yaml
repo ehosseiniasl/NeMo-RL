@@ -1,5 +1,6 @@
 defaults: _generalist_common.yaml
 policy:
+  make_sequence_length_divisible_by: 64
   train_global_batch_size: 4
   max_total_sequence_length: 2048
   megatron_cfg:
@@ -34,8 +35,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 64
         options:
-          max_sequence_length: ${policy.max_total_sequence_length}
-          sequence_length_pad_multiple: 64
           balanced_knapsack_delta: 5
     cookers:
     - name: generic_conversation

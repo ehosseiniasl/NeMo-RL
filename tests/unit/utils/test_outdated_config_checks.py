@@ -20,6 +20,53 @@ import pytest
 from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
+@pytest.mark.parametrize(
+    ("old_key", "replacement"),
+    [
+        ("max_sequence_length", "data.max_input_seq_length"),
+        (
+            "sequence_length_pad_multiple",
+            "policy.make_sequence_length_divisible_by",
+        ),
+    ],
+)
+@pytest.mark.parametrize("value", [None, 128])
+def test_energon_packing_geometry_requires_migration(
+    old_key: str, replacement: str, value: int | None
+) -> None:
+    config = {
+        "data": {
+            "train": {},
+            "max_input_seq_length": 128,
+            "energon": {"task_encoder": {"packing": {"options": {old_key: value}}}},
+        },
+        "policy": {"make_sequence_length_divisible_by": 8},
+    }
+    with pytest.raises(ValueError, match="Move its effective value to") as exc:
+        check_outdated_config(config)
+    assert f"packing.options.{old_key}" in str(exc.value)
+    assert replacement in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "energon",
+    [
+        None,
+        {},
+        {"task_encoder": "generic_sft"},
+        {"task_encoder": {"packing": None}},
+        {"task_encoder": {"packing": {"options": {"max_sequences_per_bin": 4}}}},
+    ],
+)
+def test_canonical_energon_geometry_needs_no_migration(energon: Any) -> None:
+    check_outdated_config(
+        {
+            "data": {"train": {}, "max_input_seq_length": 128, "energon": energon},
+            "policy": {"make_sequence_length_divisible_by": 8},
+        }
+    )
+
+
 @pytest.mark.parametrize("value", [True, False, None])
 @pytest.mark.parametrize("new_key", [{}, {"forest_training": True}])
 def test_context_compaction_key_requires_explicit_migration(value, new_key):

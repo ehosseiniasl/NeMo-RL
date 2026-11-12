@@ -2734,7 +2734,8 @@ def _manual_gc_worker(interval):
     from nemo_rl.algorithms.loss.interfaces import LossType
 
     w = _make_worker(LossType.TOKEN_LEVEL)
-    w.megatron_cfg.train = SimpleNamespace(manual_gc=True, manual_gc_interval=interval)
+    w.cfg["megatron_cfg"].update(manual_gc=True, manual_gc_interval=interval)
+    w._maybe_enable_manual_gc()
     return w
 
 
@@ -2758,13 +2759,13 @@ class TestManualGC:
         mock_gc.disable.assert_not_called()
         mock_gc.collect.assert_not_called()
         mock_gc.register_at_fork.assert_not_called()
-        assert w._manual_gc_steps is None
+        assert w._manual_gc_interval is None
+        assert w._manual_gc_steps == 0
 
     def test_disables_gc_once_and_collects_every_interval(
         self, mock_module_symbols, mock_gc
     ):
-        """The first update disables automatic GC and collects; afterwards
-        every rank collects after the same completed updates."""
+        """Setup collects once; ranks then collect at the same update interval."""
         w = _manual_gc_worker(interval=2)
         assert _run_split_updates(w, mock_gc, 5) == [1, 2, 2, 3, 3]
         mock_gc.disable.assert_called_once_with()
@@ -2842,7 +2843,7 @@ class TestManualGC:
             patch("torch.cuda.synchronize"),
         ):
             w.train(data, w._test_loss_fn, eval_mode=True)
-            assert mock_gc.collect.call_count == 0
+            assert mock_gc.collect.call_count == 1
             w.train(data, w._test_loss_fn)
             assert mock_gc.collect.call_count == 2
             w.train(data, w._test_loss_fn, eval_mode=True)

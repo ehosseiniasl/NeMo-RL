@@ -316,8 +316,6 @@ data:
         name: balanced_greedy_knapsack
         buffer_size: 5000
         options:
-          max_sequence_length: ${policy.max_total_sequence_length}
-          sequence_length_pad_multiple: 128
           balanced_knapsack_delta: 5
     cookers:
     - name: nemotron4_conversation

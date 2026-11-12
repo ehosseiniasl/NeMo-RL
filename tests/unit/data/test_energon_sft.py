@@ -13,8 +13,8 @@
 # limitations under the License.
 
 import io
-import os
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,7 +32,6 @@ pytestmark = pytest.mark.mcore
 
 from nemo_rl.algorithms.sft import prepare_sft_batch  # noqa: E402
 from nemo_rl.data.collate_fn import rl_collate_fn  # noqa: E402
-from nemo_rl.data.energon import sft_dataloader  # noqa: E402
 from nemo_rl.data.energon.config import (  # noqa: E402
     EnergonLoaderConfig,
     EnergonSourceConfig,
@@ -53,7 +52,6 @@ from nemo_rl.data.energon.sft_dataloader import (  # noqa: E402
     _identity_fingerprint,
     _loader_config,
     _loader_identity,
-    _set_nvdataset_cache_dir,
     build_energon_sft_loader,
 )
 from nemo_rl.data.interfaces import TaskDataSpec  # noqa: E402
@@ -484,6 +482,7 @@ def _identity(
     logical_rank: int = 0,
     packing_algorithm: str | None = None,
     max_sequences_per_bin: int | None = None,
+    sequence_length_pad_multiple: int = 1,
     only_unmask_final: bool = False,
 ) -> dict:
     config = loader_config or EnergonLoaderConfig(model_family="qwen")
@@ -504,7 +503,7 @@ def _identity(
         },
         packing_algorithm=packing_algorithm,
         max_sequences_per_bin=max_sequences_per_bin,
-        sequence_length_pad_multiple=1,
+        sequence_length_pad_multiple=sequence_length_pad_multiple,
         only_unmask_final=only_unmask_final,
     )
 
@@ -558,6 +557,11 @@ def test_identity_pins_packing_semantics():
             max_sequences_per_bin=4,
         ),
         _identity(packing_algorithm="greedy_knapsack", max_sequences_per_bin=2),
+        _identity(
+            packing_algorithm="greedy_knapsack",
+            max_sequences_per_bin=4,
+            sequence_length_pad_multiple=8,
+        ),
         _identity(
             packing_algorithm="greedy_knapsack",
             max_sequences_per_bin=4,

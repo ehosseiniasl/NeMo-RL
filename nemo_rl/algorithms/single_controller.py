@@ -5015,35 +5015,6 @@ class SingleControllerActor:
             )
         self._rollout_snapshots.trainer_checkpoint_published(step)
 
-    async def _finish_pending_save(self, *, blocking: bool) -> None:
-        """Finalize and publish a save deferred by defer_async_checkpoint_finalize.
-
-        Called from the train pump between policy-worker calls, and once at teardown
-        after the pumps stop: the finalize runs collectives on the training
-        communicator, so every rank must reach it at the same point. A non-blocking
-        poll finalizes the save on every worker only once all ranks' background writes
-        are done; until then the write overlaps training. tmp_step_N becomes step_N
-        after the finalize, under the same lock as every other checkpoint publication.
-        The save stays pending until the rename has started, so a cancellation while
-        waiting for the lock leaves it for the teardown publish.
-        """
-        if self._pending_checkpoint is None:
-            return
-        if blocking:
-            await asyncio.to_thread(self._trainer.finalize_async_save)
-        elif not await asyncio.to_thread(self._trainer.poll_async_save):
-            return
-        checkpoint_path, step = self._pending_checkpoint
-        async with self._checkpoint_save_lock:
-            self._checkpointer.begin_finalization(checkpoint_path)
-            # No await between the rename starting and the clear.
-            self._pending_checkpoint = None
-            await asyncio.to_thread(
-                _write_latest_checkpoint_status,
-                self._checkpointer,
-                last_checkpoint_step=step,
-            )
-
     # Grace on top of the workers' own refit deadline, so their attributable error wins
     # the race against this bound. They need to hit the deadline, abort, unwind, raise,
     # and have Ray deliver it -- seconds, not minutes. If this fires first we lose their
