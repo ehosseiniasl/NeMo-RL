@@ -1421,12 +1421,14 @@ def test_full_vocab_logprobs_preserve_rollout_sampling(monkeypatch, full_vocab):
     worker.cfg = {"logprob_batch_size": 1, "megatron_cfg": {}}
     worker.sampling_params = TrainingSamplingParams(top_k=3, top_p=0.9, temperature=0.6)
     worker._opd_full_enabled = full_vocab
+    worker.mimo_runtime = None
     worker.media_placeholder_token_id = None
     worker.mcore_state = SimpleNamespace(straggler_timer=None)
     worker.delegate_pack_to_model = False
     worker.delegate_mtp_loss_mask_to_model = False
     worker.model_slices_context_parallel_inputs = False
     worker.mtp_enabled = False
+    worker.allow_unmasked_chunkwise_cp = False
     worker._router_replay_enabled = False
     worker.defer_fp32_logits = False
     monkeypatch.setattr(
@@ -1457,6 +1459,56 @@ def test_full_vocab_logprobs_preserve_rollout_sampling(monkeypatch, full_vocab):
     assert worker.sampling_params == TrainingSamplingParams(
         top_k=3, top_p=0.9, temperature=0.6
     )
+
+
+@pytest.mark.parametrize(
+    ("method_name", "call_kwargs"),
+    [
+        ("get_logprobs", {}),
+        (
+            "get_logprobs_with_full_payload",
+            {"payload": "logits", "payload_dtype": "float32"},
+        ),
+        ("get_topk_logits", {"k": 2}),
+    ],
+)
+@pytest.mark.parametrize("allow_unmasked", [False, True])
+def test_logprob_microbatches_follow_the_unmasked_chunkwise_cp_mode(
+    monkeypatch, allow_unmasked, method_name, call_kwargs
+):
+    # The logprob forwards must drop the HybridEP padding mask exactly when training
+    # does, or a model with chunkwise CP rejects the mask on its first logprob pass.
+    from nemo_rl.models.policy.workers import megatron_policy_worker as worker_mod
+
+    worker = object.__new__(worker_mod.MegatronPolicyWorkerImpl)
+    worker.timer = MagicMock()
+    worker.model = MagicMock()
+    worker.cfg = {"logprob_batch_size": 1, "megatron_cfg": {}}
+    worker.sampling_params = None
+    worker._opd_full_enabled = False
+    worker.mimo_runtime = None
+    worker.media_placeholder_token_id = None
+    worker.mcore_state = SimpleNamespace(straggler_timer=None)
+    worker.delegate_pack_to_model = False
+    worker.delegate_mtp_loss_mask_to_model = False
+    worker.model_slices_context_parallel_inputs = True
+    worker.mtp_enabled = False
+    worker.allow_unmasked_chunkwise_cp = allow_unmasked
+    worker._router_replay_enabled = False
+    worker.defer_fp32_logits = False
+    captured = {}
+
+    def capture_iterator(*args, **kwargs):
+        captured.update(kwargs)
+        raise _PastTheGuard
+
+    monkeypatch.setattr(worker_mod, "get_microbatch_iterator", capture_iterator)
+    with torch.enable_grad(), pytest.raises(_PastTheGuard):
+        getattr(worker, method_name)(
+            data=BatchedDataDict(input_ids=torch.zeros(1, 4, dtype=torch.long)),
+            **call_kwargs,
+        )
+    assert captured["allow_unmasked_chunkwise_cp"] is allow_unmasked
 
 
 class _SentinelTimer:

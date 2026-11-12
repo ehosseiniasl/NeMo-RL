@@ -376,6 +376,141 @@ def test_packed_iterator_mimo_hybridep_mask_policy(
         assert kwargs["pad_packed_seq_to_multiple_of"] == 1024
 
 
+def _rollout_batch_packing_inputs(hybridep: bool) -> tuple[dict, MagicMock]:
+    """Non-MIMO packing config and a batch without cumulative boundaries."""
+    cfg = {
+        "dynamic_batching": {"enabled": False},
+        "sequence_packing": {"enabled": True, "fuse_loss": True},
+        "make_sequence_length_divisible_by": 128,
+        "megatron_cfg": {
+            "context_parallel_size": 4,
+            "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
+            "sequence_parallel": True,
+            "moe_token_dispatcher_type": "flex" if hybridep else "alltoall",
+            "moe_flex_dispatcher_backend": "hybridep" if hybridep else None,
+            "mimo": None,
+            "model_overrides": {"moe_hybridep_pad_uneven_dispatch_inputs": True},
+        },
+    }
+    # Rollout batches carry no cu_seqlens: the iterator packs them itself.
+    data = MagicMock()
+    data.__contains__.return_value = False
+    data.make_microbatch_iterator_for_packable_sequences.return_value = iter([])
+    data.get_microbatch_iterator_for_packable_sequences_len.return_value = (1, 1024)
+    return cfg, data
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("prepacked", [False, True])
+def test_unmasked_chunkwise_cp_packs_rollout_batches_without_masks(prepacked) -> None:
+    from nemo_rl.models.megatron.data import get_microbatch_iterator
+
+    cfg, data = _rollout_batch_packing_inputs(hybridep=True)
+    if prepacked:
+        data.__contains__.side_effect = lambda key: key in (
+            "cu_seqlens",
+            "cu_seqlens_padded",
+        )
+    with (
+        patch(
+            "nemo_rl.models.megatron.data.get_and_validate_seqlen",
+            return_value=(2, 512),
+        ),
+        patch(
+            "nemo_rl.models.megatron.data.make_processed_microbatch_iterator",
+            return_value=iter([]),
+        ) as make_iterator,
+    ):
+        get_microbatch_iterator(
+            data=data,
+            cfg=cfg,
+            mbs=1,
+            straggler_timer=None,
+            model_slices_context_parallel_inputs=True,
+            create_router_padding_mask=True,
+            allow_unmasked_chunkwise_cp=True,
+        )
+    kwargs = make_iterator.call_args.kwargs
+    assert kwargs["create_packed_seq_padding_mask"] is False
+    assert kwargs["create_nonpacked_router_padding_mask"] is False
+    # Dropping the masks must not drop the dispatch alignment requirement.
+    assert kwargs["pad_packed_seq_to_multiple_of"] == 1024
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("mcore_padding", [False, True])
+def test_unmasked_chunkwise_cp_rejects_nemorl_prepadding(mcore_padding) -> None:
+    from nemo_rl.models.megatron.data import get_microbatch_iterator
+
+    cfg, data = _rollout_batch_packing_inputs(hybridep=True)
+    cfg["megatron_cfg"]["moe_hybridep_prepad_packed_inputs"] = True
+    cfg["megatron_cfg"]["model_overrides"][
+        "moe_hybridep_pad_uneven_dispatch_inputs"
+    ] = mcore_padding
+    with (
+        patch(
+            "nemo_rl.models.megatron.data.get_and_validate_seqlen",
+            return_value=(2, 512),
+        ),
+        pytest.raises(ValueError, match="moe_hybridep_prepad_packed_inputs"),
+    ):
+        get_microbatch_iterator(
+            data=data,
+            cfg=cfg,
+            mbs=1,
+            straggler_timer=None,
+            allow_unmasked_chunkwise_cp=True,
+        )
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize(
+    "model_overrides", [None, {}, {"moe_hybridep_pad_uneven_dispatch_inputs": False}]
+)
+def test_unmasked_chunkwise_cp_requires_mcore_padding(model_overrides) -> None:
+    from nemo_rl.models.megatron.data import get_microbatch_iterator
+
+    cfg, data = _rollout_batch_packing_inputs(hybridep=True)
+    cfg["megatron_cfg"]["model_overrides"] = model_overrides
+    with (
+        patch(
+            "nemo_rl.models.megatron.data.get_and_validate_seqlen",
+            return_value=(2, 512),
+        ),
+        pytest.raises(ValueError, match="moe_hybridep_pad_uneven_dispatch_inputs=true"),
+    ):
+        get_microbatch_iterator(
+            data=data,
+            cfg=cfg,
+            mbs=1,
+            straggler_timer=None,
+            allow_unmasked_chunkwise_cp=True,
+        )
+
+
+@pytest.mark.mcore
+def test_unmasked_chunkwise_cp_requires_hybridep() -> None:
+    from nemo_rl.models.megatron.data import get_microbatch_iterator
+
+    cfg, data = _rollout_batch_packing_inputs(hybridep=False)
+    with (
+        patch(
+            "nemo_rl.models.megatron.data.get_and_validate_seqlen",
+            return_value=(2, 512),
+        ),
+        pytest.raises(ValueError, match="requires HybridEP inputs"),
+    ):
+        get_microbatch_iterator(
+            data=data,
+            cfg=cfg,
+            mbs=1,
+            straggler_timer=None,
+            model_slices_context_parallel_inputs=True,
+            allow_unmasked_chunkwise_cp=True,
+        )
+
+
 @pytest.mark.mcore
 @pytest.mark.parametrize(
     "model_overrides", [None, {}, {"moe_hybridep_pad_uneven_dispatch_inputs": False}]
