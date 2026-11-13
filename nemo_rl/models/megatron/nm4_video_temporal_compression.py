@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
-from typing import Annotated, Any, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 import torch
 import yaml
@@ -37,6 +37,9 @@ from pydantic import BaseModel, Field
 
 from nemo_rl.data.energon.config import EnergonTaskEncoderOptions
 from nemo_rl.utils.path_utils import open_path, path_exists, resolve_iter_dir_from_root
+
+if TYPE_CHECKING:
+    from megatron.bridge.models.megatron_mimo.conversion import MegatronMIMOBridge
 
 # Where the block lives, for error messages.
 VIDEO_TEMPORAL_COMPRESSION_KEY = "policy.megatron_cfg.mimo.video_temporal_compression"
@@ -358,32 +361,34 @@ def apply_video_temporal_compression_to_hf_config(
 
 
 def apply_video_temporal_compression_to_import_bridge(
-    bridge: Any, video_tc: VideoTemporalCompressionConfig
+    bridge: MegatronMIMOBridge, video_tc: VideoTemporalCompressionConfig
 ) -> None:
     """Prepare a MIMO HF import bridge for the block.
+
+    MIMO only: ``bridge`` must be a ``MegatronMIMOBridge``. A plain
+    ``AutoBridge`` has no ``source_bridge``.
 
     Call after ``from_hf_pretrained`` and before ``load_hf_weights``. The route
     mapping registries are built inside ``load_hf_weights``: it binds the
     per-model bridge's ``hf_config`` to ``bridge.hf_pretrained.config`` and then
-    builds each route registry from it, so they see the T set here. The route
-    bridges are shallow copies of the per-model bridge and keep the lazy-init
-    attributes set here.
+    builds each route registry from it, so they see the T set here. The import
+    options go through Bridge's declared API: ``MegatronMIMOBridge.source_bridge``
+    is the per-model bridge that ``load_hf_weights`` uses, and
+    ``Nemotron4Bridge.configure_video_patch_import`` sets them on it. The route
+    bridges are shallow copies of it and keep them.
     """
     source_t = apply_video_temporal_compression_to_hf_config(
         bridge.hf_pretrained.config, video_tc, imports_weights=True
     )
-    model_bridge = bridge._model_bridge
-    if bridge._model_bridge is not model_bridge:
-        raise RuntimeError(
-            f"{type(bridge).__name__} builds a new model bridge on each access, so "
-            "the video temporal compression attributes would be lost."
-        )
-    model_bridge.temporal_ckpt_compat = video_tc.init_missing_video_embedder
-    model_bridge.source_video_temporal_patch_size = source_t
+    source_bridge = bridge.source_bridge
+    source_bridge.configure_video_patch_import(
+        temporal_ckpt_compat=video_tc.init_missing_video_embedder,
+        source_video_temporal_patch_size=source_t,
+    )
     print(
         f"  ✓ Video temporal compression: T={video_tc.temporal_patch_size} "
         f"(source checkpoint T={source_t}), init_missing_video_embedder="
-        f"{video_tc.init_missing_video_embedder} on {type(model_bridge).__name__}",
+        f"{video_tc.init_missing_video_embedder} on {type(source_bridge).__name__}",
         flush=True,
     )
 
