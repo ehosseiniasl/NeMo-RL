@@ -14,13 +14,16 @@
 
 # ruff: noqa: E402
 
+import json
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("megatron.energon")
 
 import torch
 from PIL import Image
-from tokenizers import Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizerFast
 from transformers.models.pixtral.image_processing_pixtral import PixtralImageProcessor
 from transformers.models.pixtral.processing_pixtral import PixtralProcessor
@@ -41,18 +44,26 @@ from nemo_rl.data.energon.multimodal.types import MediaRef
 
 @pytest.fixture
 def processor() -> PixtralProcessor:
-    vocab = {"[UNK]": 0, "<img>": 1, "<img_break>": 2, "</img>": 3, "<image>": 4}
-    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    assets = Path(__file__).parent / "assets" / "n4_forge_v7"
+    config = json.loads((assets / "tokenizer.json").read_text())
+    # Exercise a checkpoint's alternate image spellings with the same N4 IDs.
+    aliases = {"<image>": "<img>", "<image_break>": "<img_break>"}
+    vocab = config["model"]["vocab"]
+    for original, alias in aliases.items():
+        vocab[alias] = vocab.pop(original)
+    for token in config["added_tokens"]:
+        token["content"] = aliases.get(token["content"], token["content"])
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer.from_str(json.dumps(config)),
+        unk_token="<unk>",
+        chat_template=(assets / "chat_template.jinja").read_text(),
+    )
     return PixtralProcessor(
         image_processor=PixtralImageProcessor(
             size={"longest_edge": 448}, patch_size={"height": 14, "width": 14}
         ),
-        tokenizer=PreTrainedTokenizerFast(
-            tokenizer_object=tokenizer,
-            unk_token="[UNK]",
-            additional_special_tokens=["<img>", "<img_break>", "</img>", "<image>"],
-        ),
+        tokenizer=tokenizer,
+        chat_template=tokenizer.chat_template,
         patch_size=14,
         spatial_merge_size=2,
         image_token="<img>",
@@ -84,6 +95,38 @@ def test_hf_plan_rejects_empty_grid(
             video_selections={},
             num_tokens_available=524288,
             data_augment=False,
+        )
+
+
+def test_default_dynamic_geometry_retains_template_validation(
+    processor: PixtralProcessor,
+) -> None:
+    adapter = _NemotronVisualProcessorAdapter(
+        processor=processor,
+        max_sequence_length=524288,
+        patch_dim=14,
+        temporal_patch_size=1,
+        prompt_format="processor_chat_template",
+    )
+    image = Image.new("RGB", (1920, 1080))
+    ref = MediaRef("image", image, (("width", 1920), ("height", 1080)))
+    (plan,) = adapter._plan_visual_occurrences(
+        [(0, ref)],
+        video_selections={},
+        num_tokens_available=524288,
+        data_augment=False,
+    )
+    # The default uses the pre-1029 patch budget rather than HF's longest_edge.
+    assert plan.patch_sizes == ((138, 78),)
+
+    processor.chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    with pytest.raises(ValueError, match="nonempty generation prefix"):
+        _NemotronVisualProcessorAdapter(
+            processor=processor,
+            max_sequence_length=524288,
+            patch_dim=14,
+            temporal_patch_size=1,
+            prompt_format="processor_chat_template",
         )
 
 
@@ -148,17 +191,16 @@ def test_hf_plan_matches_processor_tokens(
         image_token_id=adapter._image_token_id,
         image_break_token_id=adapter._image_break_token_id,
     )
-    assert log[0]["token_ids"].tolist() == ids.encode(
-        processor.replace_image_token(expected, 0), add_special_tokens=False
-    )
+    assert log[0]["token_ids"].tolist() == expected["input_ids"][0].tolist()
     assert adapter._image_break_token_id == ids.convert_tokens_to_ids("<img_break>")
 
 
 def test_legacy_token_and_format_remain_unchanged(processor: PixtralProcessor) -> None:
     # A legacy NM4 export declares "<image>"; its processor resolves the id at
     # construction, which is what the shared helper reads.
+    processor.tokenizer.add_special_tokens({"additional_special_tokens": ["<image>"]})
     processor.image_token = "<image>"
-    processor.image_token_id = 4
+    processor.image_token_id = processor.tokenizer.convert_tokens_to_ids("<image>")
     adapter = _NemotronVisualProcessorAdapter(
         processor=processor,
         max_sequence_length=524288,
@@ -166,7 +208,8 @@ def test_legacy_token_and_format_remain_unchanged(processor: PixtralProcessor) -
         temporal_patch_size=1,
         prompt_format="nemotron6-moe",
     )
-    assert adapter._image_token_id == _processor_image_token_id(processor) == 4
+    assert adapter._image_token_id == _processor_image_token_id(processor)
+    assert adapter._image_token_id == processor.image_token_id != 18
     assert adapter._image_break_token_id is None
 
 
@@ -216,9 +259,7 @@ def _one_image_tokens(processor: PixtralProcessor, width: int, height: int) -> l
         images=[Image.new("RGB", (width, height))],
         return_tensors="pt",
     )
-    return processor.tokenizer.encode(
-        processor.replace_image_token(expected, 0), add_special_tokens=False
-    )
+    return expected["input_ids"][0].tolist()
 
 
 def _compact_log(processor: PixtralProcessor, placeholders: int) -> list[dict]:

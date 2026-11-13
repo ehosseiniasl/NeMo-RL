@@ -636,6 +636,8 @@ def cook_nemotron_conversation(
         messages=messages,
         media=media,
         tools=None,
+        enable_thinking=payload.get("enable_thinking"),
+        reasoning_effort=payload.get("reasoning_effort"),
     )
 
 
@@ -863,6 +865,8 @@ def _cook_general_payload(
         messages=messages,
         media=media,
         tools=None,
+        enable_thinking=payload.get("enable_thinking"),
+        reasoning_effort=payload.get("reasoning_effort"),
     )
 
 
@@ -1019,6 +1023,7 @@ def _canonical_sample(
     offline_packed_messages: bool = False,
     extra_sources: tuple[SourceInfo, ...] = (),
 ) -> CanonicalSFTSample:
+    payload = _decode_payload(sample)
     sample_keys = _sample_keys_with_dataset(sample, extra_sources)
     if offline_packed_messages:
         subflavors = dict(sample_keys.get("__subflavors__", {}) or {})
@@ -1029,6 +1034,8 @@ def _canonical_sample(
         messages=messages,
         media=[] if media is None else media,
         tools=None,
+        enable_thinking=payload.get("enable_thinking"),
+        reasoning_effort=payload.get("reasoning_effort"),
     )
 
 

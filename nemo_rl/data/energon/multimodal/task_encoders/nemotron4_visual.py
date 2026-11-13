@@ -48,7 +48,9 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import
     NoTrainableTokensError,
     _processor_image_token_id,
     _token_id,
+    n4_sample_thinking_options,
     tokenize_nemotron_conversation,
+    validate_n4_processor_template,
     validate_text_content,
 )
 from nemo_rl.data.energon.multimodal.types import (
@@ -427,7 +429,7 @@ def _tokenize_nemotron_sample(
     prompt_format: str,
     image_token_id: int,
 ) -> list[dict[str, Any]]:
-    if sample.tools is not None:
+    if sample.tools is not None and prompt_format != "processor_chat_template":
         raise ValueError(
             "The Megatron Nemotron training tokenizer does not pass a tools "
             "argument to the chat template."
@@ -451,6 +453,11 @@ def _tokenize_nemotron_sample(
                 "Nemotron train_on_message is only valid on assistant turns."
             )
 
+    enable_thinking, reasoning_effort = (None, None)
+    if prompt_format == "processor_chat_template" and not sample.__subflavors__.get(
+        "skip_chat_template", False
+    ):
+        enable_thinking, reasoning_effort = n4_sample_thinking_options(sample)
     return tokenize_nemotron_conversation(
         messages,
         processor=processor,
@@ -464,6 +471,9 @@ def _tokenize_nemotron_sample(
         ),
         assistant_turn_loss=assistant_turn_loss,
         complete_conversation=sample.messages,
+        tools=sample.tools,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
         image_token_id=image_token_id,
     )
 
@@ -788,6 +798,7 @@ class _NemotronVisualProcessorAdapter:
                             "dynamic_image_budget."
                         )
         if prompt_format == "processor_chat_template":
+            validate_n4_processor_template(processor, enable_thinking=None)
             logger.info(
                 "NM4 image geometry: %s, budget %s (None: the processor's own budget).",
                 visual_geometry,
@@ -806,7 +817,7 @@ class _NemotronVisualProcessorAdapter:
         self.tiling_augment_prob = tiling_augment_prob
         # Decode-speed knob only: it does not change which frames are selected,
         # so it is deliberately left out of the fingerprint below to avoid
-        # invalidating checkpoint resume.
+        # splitting otherwise compatible encoder groups. Loader config owns resume checks.
         self.video_decode_thread_count = video_decode_thread_count
         self.mimo_role = mimo_role
         self.add_bos = add_bos
