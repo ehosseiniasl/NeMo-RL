@@ -523,6 +523,8 @@ class MegatronConfig(TypedDict):
     pipeline_dtype: str
     sequence_parallel: bool
     freeze_moe_router: bool
+    # Freeze the sparse-attention (DSA) indexer; fails on a model without one.
+    freeze_dsa_indexer: NotRequired[bool]
     # Optional multimodal provider controls. These map legacy Omni recipe
     # names onto the canonical NemotronOmniModel provider fields.
     freeze_vision_encoder: NotRequired[bool]
