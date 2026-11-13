@@ -2256,6 +2256,7 @@ def test_sync_params_before_refit_gathers_pending_bf16_params(
 
     worker = object.__new__(megatron_policy_worker.MegatronPolicyWorkerImpl)
     worker.model = FakeDDP()
+    worker.mimo_runtime = None
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker._forward_pre_hook_enabled = lambda: hooks_enabled
     worker.finalize_async_save = lambda: events.append(("finalize_async_save", None))
@@ -2352,6 +2353,7 @@ def test_megatron_sync_params_before_refit_materializes_latest_mxfp8_weights(
     monkeypatch.setattr(megatron_policy_worker, "DistributedDataParallel", FakeDDP)
     worker = object.__new__(MegatronPolicyWorkerImpl)
     worker.model = FakeDDP()
+    worker.mimo_runtime = None
     worker.finalize_async_save = lambda: events.append("finalize_async_save")
     worker.move_model = lambda model, device, **kwargs: (
         events.append(("move_model", device, kwargs)) or model
@@ -2389,6 +2391,7 @@ def test_megatron_sync_params_before_refit_is_noop_without_overlap(monkeypatch, 
 
     monkeypatch.setattr(megatron_policy_worker, "DistributedDataParallel", FakeDDP)
     worker.model = FakeDDP() if ddp else object()
+    worker.mimo_runtime = None
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.finalize_async_save = MagicMock()
     worker.move_model = MagicMock()
@@ -7053,6 +7056,7 @@ def test_megatron_mimo_checkpoint_uses_module_aware_bridge_context(monkeypatch):
         checkpoint_manager=manager,
         local_pg_collection=local_pg_collection,
         active_module_name="language",
+        module_to_grid_tuple=[],
     )
     worker.move_model = lambda model, device, move_params, move_grads: model
     worker.move_optimizer = lambda device: None
