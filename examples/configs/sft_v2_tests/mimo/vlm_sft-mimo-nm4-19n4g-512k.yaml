@@ -25,6 +25,8 @@ policy:
     hybridep_use_mnnvl: true
     manual_gc: true
     manual_gc_interval: 100
+    # The language activations fit without recompute (peak ~175 of 277 GiB at CP64).
+    recompute_modules: []
     env_vars:
       NRL_DIST_TIMEOUT_MINUTES: '120'
       NCCL_NET_PLUGIN: none
@@ -38,6 +40,7 @@ policy:
       moe_hybridep_pad_uneven_dispatch_inputs: false
       # 524288 tokens / language CP 64
       moe_hybridep_max_num_tokens_per_rank: 8192
+      residual_stream_recompute_num_layers: null
       vision_bias_activation_fusion: true
       vision_apply_rope_fusion: true
       vision_recompute_budget_gib: 115
