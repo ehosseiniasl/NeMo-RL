@@ -6183,6 +6183,14 @@ class MegatronPolicyWorkerImpl(
         but refit reads the parameters first. Megatron-FSDP handles this in its
         own module hooks and is intentionally not handled here.
         """
+        if self.mimo_runtime is not None:
+            # The global flag is uniform across ranks; per-rank components are not.
+            if self.megatron_cfg.ddp.overlap_param_gather:
+                # Settle checkpoint reads before rewriting the parameter buffers.
+                self.finalize_async_save()
+                self._sync_mimo_params()
+            return
+
         if (
             not isinstance(self.model, DistributedDataParallel)
             or not self.model.ddp_config.overlap_param_gather
@@ -6217,6 +6225,48 @@ class MegatronPolicyWorkerImpl(
             generation_cfg.get("backend") == "trtllm"
             and generation_cfg.get("refit_transport") == "nccl_reshard"
         )
+    @torch.no_grad()
+    def _sync_mimo_params(self) -> None:
+        """All-gather the parameter shards MIMO's optimizer step left pending.
+
+        MIMO wraps each component in its own DDP. With ``overlap_param_gather``
+        the step updates only the shards this rank's optimizer owns and leaves
+        the all-gather to the component's next forward, so a refit or a
+        checkpoint read in between sees the previous step's values for every
+        other shard.
+        """
+        modules = [
+            module
+            for module, _ in self.mimo_runtime.module_to_grid_tuple
+            if module.ddp_config.overlap_param_gather
+        ]
+        if not modules:
+            return
+
+        # Compact layer-wise components (no distributed-optimizer layout) gather
+        # into the gradient buffer, which offload_before_refit releases.
+        released = [
+            module
+            for module in modules
+            if not module.ddp_config.use_distributed_optimizer
+            and any(
+                buffer.grad_data is not None
+                and buffer.grad_data.untyped_storage().size() == 0
+                for buffer in module.buffers + module.expert_parallel_buffers
+            )
+        ]
+        for module in released:
+            self.move_model(module, "cuda", move_params=False, move_grads=True)
+        if self._uses_mxfp8_overlap_shared_param_buffer():
+            # The gather reads the shared buffer, which holds gradients until the
+            # masters are staged into it, as begin_train_step does.
+            self.optimizer.prepare_model_params_for_param_sync()
+        for module in modules:
+            module.start_param_sync(force_sync=True)
+        # Ensure exporters cannot observe a partially gathered buffer.
+        torch.cuda.synchronize()
+        for module in released:
+            self.move_model(module, "cpu", move_params=False, move_grads=True)
 
     @wrap_with_nvtx_name("megatron_policy_worker/offload_before_refit")
     def offload_before_refit(self):
@@ -6540,6 +6590,8 @@ class MegatronPolicyWorkerImpl(
 
             if self.should_disable_forward_pre_hook:
                 self.disable_forward_pre_hook()
+            elif self.mimo_runtime is not None:
+                self._sync_mimo_params()
             if self.mimo_runtime is None and self.scheduler is not None:
                 # Megatron-Bridge copies consumed_train_samples into scheduler.num_steps
                 # on checkpoint resume (override_opt_param_scheduler). This is defined
