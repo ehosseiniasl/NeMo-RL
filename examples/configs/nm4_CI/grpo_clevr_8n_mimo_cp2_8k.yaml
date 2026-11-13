@@ -154,6 +154,7 @@ policy:
       gpu_memory_utilization: 0.85
       env_vars:
         NCCL_NET_PLUGIN: none
+        VLLM_SDSA_CONFIG: '{"debug_full_attention": true}'
     vllm_kwargs:
       kernel_config:
         enable_jit_warmup: false
