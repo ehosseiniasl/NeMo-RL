@@ -171,6 +171,8 @@ def cook_conversation(sample: CrudeSample) -> CanonicalSFTSample:
         media=media,
         tools=deepcopy(tools),
         chat_template_preapplied=chat_template_preapplied,
+        enable_thinking=payload.get("enable_thinking"),
+        reasoning_effort=payload.get("reasoning_effort"),
     )
 
 

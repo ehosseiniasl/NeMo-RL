@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from typing import Any
 
 import torch
 
+from nemo_rl.data.energon.multimodal.types import CanonicalSFTSample
 from nemo_rl.data.multimodal_utils import resolve_image_token_id
 
 # Unicode Private Use Area. Tokenizing prose never produces it, and text parts
@@ -118,6 +120,92 @@ def _has_nonempty_thinking_trace(messages: list[dict[str, Any]]) -> bool:
         if content.split("<think>", 1)[1].split("</think>", 1)[0].strip():
             return True
     return False
+
+
+def _validate_n4_thinking_options(
+    enable_thinking: bool | None, reasoning_effort: str | None
+) -> None:
+    if enable_thinking is not None and type(enable_thinking) is not bool:
+        raise ValueError("N4 enable_thinking must be a boolean when provided.")
+    if reasoning_effort is not None and (
+        not isinstance(reasoning_effort, str)
+        or reasoning_effort not in {"medium", "high", "max"}
+    ):
+        raise ValueError("N4 reasoning_effort must be medium, high, or max.")
+    if enable_thinking is False and reasoning_effort is not None:
+        raise ValueError("N4 reasoning_effort conflicts with explicit no-thinking.")
+
+
+def n4_sample_thinking_options(
+    sample: CanonicalSFTSample,
+) -> tuple[bool | None, str | None]:
+    """Resolve row labels over source defaults; never read a run-wide mode.
+
+    A row's explicit no-thinking drops the source effort, while a row's effort
+    overrides a source no-thinking default. A row explicitly enabling thinking
+    may inherit a source effort. Unlabeled rows use the source labels as a pair.
+    """
+    source_mode = sample.__subflavors__.get("enable_thinking")
+    source_effort = sample.__subflavors__.get("reasoning_effort")
+    _validate_n4_thinking_options(source_mode, source_effort)
+    _validate_n4_thinking_options(sample.enable_thinking, sample.reasoning_effort)
+    if sample.enable_thinking is False or sample.reasoning_effort is not None:
+        return sample.enable_thinking, sample.reasoning_effort
+    if sample.enable_thinking is True:
+        return True, source_effort
+    return source_mode, source_effort
+
+
+def prepare_n4_conversation_thinking(
+    messages: list[dict[str, Any]],
+    *,
+    reasoning_effort: str | None = None,
+    enable_thinking: bool | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Select one mode using the reasoning that Forge actually renders.
+
+    Explicit reasoning wins over inline reasoning, including an empty string.
+    Only a leading complete inline block is reasoning; quoted tags are prose.
+    Explicit conversation mode/effort wins over reasoning detection.
+    Without a label or reasoning, canonicalize whitespace-only blocks
+    so the no-thinking generation prefix matches without dropping text.
+    """
+    _validate_n4_thinking_options(enable_thinking, reasoning_effort)
+    rendered = _renderable_messages(messages)
+    reasoning_by_turn: dict[int, str] = {}
+    for index, message in enumerate(rendered):
+        if message["role"] != "assistant":
+            continue
+        reasoning = message.get("reasoning_content")
+        if reasoning is not None and not isinstance(reasoning, str):
+            raise ValueError("N4 reasoning_content must be text when provided.")
+        if not isinstance(reasoning, str):
+            content = message["content"]
+            if content.startswith("<think>"):
+                if "</think>" not in content:
+                    raise ValueError(
+                        "N4 assistant has an unterminated leading thinking block."
+                    )
+                reasoning = content[len("<think>") :].split("</think>", 1)[0]
+            else:
+                reasoning = ""
+        reasoning_by_turn[index] = reasoning
+    has_reasoning = any(reasoning.strip() for reasoning in reasoning_by_turn.values())
+    if enable_thinking is False and has_reasoning:
+        raise ValueError(
+            "Explicit no-thinking conflicts with assistant reasoning and its generation prefix."
+        )
+    if enable_thinking is True or reasoning_effort is not None or has_reasoning:
+        return rendered, True
+    for index in reasoning_by_turn:
+        message = rendered[index]
+        if isinstance(message.get("reasoning_content"), str):
+            message["reasoning_content"] = ""
+        elif message["content"].startswith("<think>"):
+            message["content"] = (
+                "<think></think>" + message["content"].split("</think>", 1)[1]
+            )
+    return rendered, False
 
 
 def _native_tool_boundary_mask(messages: list[dict[str, Any]]) -> torch.Tensor:
@@ -336,70 +424,252 @@ def _processor_template_tokens_and_mask(
     train_only_on_last_assistant_turn: bool,
     assistant_turn_loss: list[bool] | None,
     image_token_id: int | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
-    """Render the configured processor template without materializing media."""
+    """Render once through the HF processor and mask complete assistant outputs.
+
+    Prefix renders locate supervision in the complete rendered conversation.
+    Both character spans and token offsets must agree: template history rewrites and
+    BPE merges across a loss boundary are rejected instead of corrupting masks.
+    Media are still represented by markers until the existing expansion stage.
+    """
     tokenizer = processor.tokenizer
     if image_token_id is None:
         image_token_id = _processor_image_token_id(processor)
-    chunks: list[torch.Tensor] = []
-    masks: list[torch.Tensor] = []
-    placeholder_positions: list[int] = []
-    previous = ""
-    assistant_index = 0
-    assistant_message_indices = [
-        index
-        for index, message in enumerate(messages)
-        if message["role"] == "assistant"
+    kwargs: dict[str, Any] = {"truncate_history_thinking": False}
+    if tools is not None:
+        kwargs["tools"] = tools
+    if enable_thinking is not None:
+        kwargs["enable_thinking"] = enable_thinking
+
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+
+    def render(history: list[dict[str, Any]], *, generation: bool) -> str:
+        formatted = processor.apply_chat_template(
+            history or [[]], tokenize=False, add_generation_prompt=generation, **kwargs
+        )
+        if isinstance(formatted, list) and len(formatted) == 1:
+            formatted = formatted[0]
+        if not isinstance(formatted, str):
+            raise ValueError("Processor chat template must return one conversation.")
+        # The processor's visual expansion supplies this opening delimiter.
+        return formatted.replace(f"<img>{MM_MARKER}", MM_MARKER)
+
+    formatted = render(messages, generation=False)
+    # Tokenize each media-separated segment once. Prefix masks use offsets in
+    # this full encoding, avoiding quadratic re-tokenization of long tool traces.
+    ids: list[int] = []
+    offsets: list[tuple[int, int]] = []
+    positions: list[int] = []
+    character_offset = 0
+    segments = formatted.split(MM_MARKER)
+    for index, segment in enumerate(segments):
+        if segment:
+            encoded = tokenizer(
+                segment, add_special_tokens=False, return_offsets_mapping=True
+            )
+            ids.extend(encoded["input_ids"])
+            offsets.extend(
+                (start + character_offset, end + character_offset)
+                for start, end in encoded["offset_mapping"]
+            )
+        character_offset += len(segment)
+        if index < len(segments) - 1:
+            positions.append(len(ids))
+            ids.append(image_token_id)
+            offsets.append((character_offset, character_offset + 1))
+            character_offset += 1
+    tokens = torch.tensor(ids, dtype=torch.long)
+    starts = [start for start, _ in offsets]
+    mask = torch.zeros_like(tokens)
+    assistants = [
+        i for i, message in enumerate(messages) if message["role"] == "assistant"
     ]
-    if not assistant_message_indices:
+    if not assistants:
         raise NoTrainableTokensError(
             "Processor chat-template conversation has no assistant turn."
         )
-    last_assistant_index = assistant_message_indices[-1]
-    offset = 0
-    for message_index, message in enumerate(messages):
-        formatted = processor.apply_chat_template(
-            messages[: message_index + 1],
-            tokenize=False,
-            add_generation_prompt=False,
+    if assistant_turn_loss is not None and len(assistant_turn_loss) != len(assistants):
+        raise ValueError(
+            "Explicit assistant loss count does not match assistant turns."
         )
-        if isinstance(formatted, list):
-            if len(formatted) != 1:
-                raise ValueError(
-                    "Processor chat template returned several conversations."
-                )
-            formatted = formatted[0]
-        # The processor's image expansion supplies the complete image token
-        # sequence. Remove our internal opening delimiter before splicing it.
-        formatted = formatted.replace(f"<img>{MM_MARKER}", MM_MARKER)
-        boundary = next(
-            (
-                index
-                for index, (old, new) in enumerate(
-                    zip(previous, formatted, strict=False)
-                )
-                if old != new
-            ),
-            min(len(previous), len(formatted)),
+
+    def boundary(prefix: str) -> int:
+        if not formatted.startswith(prefix):
+            raise ValueError(
+                "Processor chat template rewrites history or its generation prefix."
+            )
+        character_boundary = len(prefix)
+        token_boundary = bisect_left(starts, character_boundary)
+        if (
+            token_boundary > 0 and offsets[token_boundary - 1][1] != character_boundary
+        ) or (
+            token_boundary < len(offsets)
+            and offsets[token_boundary][0] != character_boundary
+        ):
+            raise ValueError(
+                "Processor chat-template loss boundary merges with adjacent tokens."
+            )
+        return token_boundary
+
+    for assistant_index, message_index in enumerate(assistants):
+        if assistant_turn_loss is not None and not assistant_turn_loss[assistant_index]:
+            continue
+        if train_only_on_last_assistant_turn and message_index != assistants[-1]:
+            continue
+        if message_index == 0:
+            raise ValueError(
+                "Processor chat-template loss requires context before an assistant turn."
+            )
+        context = render(messages[:message_index], generation=False)
+        prompt = render(messages[:message_index], generation=True)
+        if not prompt.startswith(context):
+            raise ValueError("Processor generation prompt must extend its context.")
+        if prompt == context:
+            raise ValueError(
+                "N4 processor chat template must add a nonempty generation prefix. "
+                "The checkpoint chat template must add an assistant generation prefix."
+            )
+        completed = render(messages[: message_index + 1], generation=False)
+        if not completed.startswith(prompt):
+            raise ValueError(
+                "Assistant output does not match the configured generation prefix."
+            )
+        # N4 stops generation at im_end. Its following newline separates turns
+        # and is context, matching the established N4 loss convention.
+        if completed.endswith("<|im_end|>\n"):
+            completed = completed[:-1]
+        if not completed.endswith("<|im_end|>"):
+            raise ValueError("N4 assistant targets must end with <|im_end|>.")
+        lower, upper = boundary(prompt), boundary(completed)
+        if upper < lower:
+            raise ValueError("Processor assistant loss span is reversed.")
+        mask[lower:upper] = 1
+    return tokens, mask, positions
+
+
+def validate_n4_processor_template(
+    processor: Any, *, enable_thinking: bool | None
+) -> None:
+    """Reject incompatible assets before Energon can skip every source row."""
+    tokenizer = processor.tokenizer
+    if not getattr(tokenizer, "is_fast", False):
+        raise ValueError("N4 processor masking requires a fast tokenizer with offsets.")
+    for text, expected in (("<|im_start|>", 10), ("<|im_end|>", 11)):
+        if tokenizer.encode(text, add_special_tokens=False) != [expected]:
+            raise ValueError(
+                f"N4 tokenizer must encode {text!r} as [{expected}]. "
+                "Select tokenizer assets compatible with the N4 chat template."
+            )
+    # The image spelling varies across checkpoints. Training inserts this ID
+    # directly; requiring a particular literal would reject compatible assets.
+    if _processor_image_token_id(processor) != 18:
+        raise ValueError("N4 processor image token must agree with tokenizer ID 18.")
+    # This is a startup compatibility check, not a substitute for the actual
+    # history renders used to locate every training sample's loss boundaries.
+    _processor_template_tokens_and_mask(
+        [
+            {"role": "user", "content": "N4 template check"},
+            {"role": "assistant", "content": "OK"},
+        ],
+        processor,
+        train_only_on_last_assistant_turn=False,
+        assistant_turn_loss=None,
+        enable_thinking=enable_thinking,
+    )
+
+    history = [{"role": "user", "content": "N4 template check"}]
+
+    def probe(
+        thinking: bool, effort: str, tools: list[dict[str, Any]] | None = None
+    ) -> tuple[str, str]:
+        kwargs = {
+            "tokenize": False,
+            "truncate_history_thinking": False,
+            "enable_thinking": thinking,
+            "reasoning_effort": effort,
+            "tools": tools or [],
+        }
+        context = processor.apply_chat_template(
+            history, add_generation_prompt=False, **kwargs
         )
-        chunk, positions = _encode_with_marker_splices(
-            formatted[boundary:],
-            tokenizer,
-            image_token_id=image_token_id,
+        prompt = processor.apply_chat_template(
+            history, add_generation_prompt=True, **kwargs
         )
-        train_turn = message["role"] == "assistant"
-        if train_turn and assistant_turn_loss is not None:
-            train_turn = assistant_turn_loss[assistant_index]
-        if train_turn and train_only_on_last_assistant_turn:
-            train_turn = message_index == last_assistant_index
-        chunks.append(chunk)
-        masks.append(torch.full_like(chunk, int(train_turn)))
-        placeholder_positions.extend(offset + position for position in positions)
-        offset += len(chunk)
-        previous = formatted
-        if message["role"] == "assistant":
-            assistant_index += 1
-    return torch.cat(chunks), torch.cat(masks), placeholder_positions
+        if not isinstance(context, str) or not isinstance(prompt, str):
+            raise ValueError("N4 processor template must render one conversation.")
+        if not prompt.startswith(context):
+            raise ValueError("N4 generation prompt must extend its context.")
+        prefix = prompt[len(context) :]
+        expected = "<think>" if thinking else "<think></think>"
+        if not prefix.endswith(expected):
+            raise ValueError(
+                "N4 processor template must honor enable_thinking: "
+                f"enable_thinking={thinking} requires a generation prefix "
+                f"ending in {expected!r}. Migrate the checkpoint's HF assets."
+            )
+        _processor_template_tokens_and_mask(
+            [*history, {"role": "assistant", "content": "OK"}],
+            processor,
+            train_only_on_last_assistant_turn=False,
+            assistant_turn_loss=None,
+            enable_thinking=thinking,
+            reasoning_effort=effort,
+            tools=tools,
+        )
+        return context, prefix
+
+    contexts: dict[tuple[bool, str], str] = {}
+    for effort in ("medium", "high", "max"):
+        thinking_context, thinking_prefix = probe(True, effort)
+        plain_context, plain_prefix = probe(False, effort)
+        if thinking_prefix == plain_prefix:
+            raise ValueError(
+                "N4 thinking and no-thinking generation prefixes must differ."
+            )
+        contexts[True, effort] = thinking_context
+        contexts[False, effort] = plain_context
+    if len({contexts[True, effort] for effort in ("medium", "high", "max")}) != 3:
+        raise ValueError(
+            "N4 processor template must honor reasoning_effort=medium/high/max "
+            "with distinct thinking contexts. Migrate the checkpoint's HF assets."
+        )
+
+    tool_name = "n4_startup_lookup"
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": tool_name,
+                "description": "Look up the startup check value.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    for thinking in (True, False):
+        context, _ = probe(thinking, "high", tools)
+        if context == contexts[thinking, "high"] or tool_name not in context:
+            raise ValueError(
+                "N4 processor template must render supplied tool definitions "
+                "in both thinking modes. Migrate the checkpoint's HF assets."
+            )
+
+
+def _reject_message_boundary_tokens(value: object) -> None:
+    """Reject literal delimiters that would be mistaken for loss boundaries."""
+    if isinstance(value, str):
+        if "<|im_start|>" in value or "<|im_end|>" in value:
+            raise ValueError("Native OpenAI data contains a reserved message boundary.")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _reject_message_boundary_tokens(key)
+            _reject_message_boundary_tokens(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_message_boundary_tokens(item)
 
 
 def tokenize_nemotron_conversation(
@@ -412,6 +682,9 @@ def tokenize_nemotron_conversation(
     tool_response_as_turn_boundary: bool,
     assistant_turn_loss: list[bool] | None,
     complete_conversation: list[dict[str, Any]] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
     image_token_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """Tokenize once and return the exact reference target as a binary mask."""
@@ -419,6 +692,18 @@ def tokenize_nemotron_conversation(
     if image_token_id is None:
         image_token_id = _processor_image_token_id(processor)
     rendered_messages = _renderable_messages(messages)
+    if not skip_chat_template and prompt_format == "processor_chat_template":
+        rendered_messages, enable_thinking = prepare_n4_conversation_thinking(
+            rendered_messages,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+        )
+        _reject_message_boundary_tokens(rendered_messages)
+        _reject_message_boundary_tokens(tools)
+    if tools is not None and (
+        skip_chat_template or prompt_format != "processor_chat_template"
+    ):
+        raise ValueError("Native tools require the processor chat template.")
     if assistant_turn_loss is not None and tool_response_as_turn_boundary:
         raise ValueError(
             "Explicit assistant loss is incompatible with tool-response boundaries."
@@ -493,6 +778,9 @@ def tokenize_nemotron_conversation(
                     ),
                     assistant_turn_loss=assistant_turn_loss,
                     image_token_id=image_token_id,
+                    tools=tools,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
                 )
             )
         elif prompt_format == "nemotron6-moe":

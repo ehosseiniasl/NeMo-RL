@@ -62,6 +62,10 @@ class CanonicalSFTSample(Sample):
     media: list[MediaRef]
     tools: list[dict[str, Any]] | None
     chat_template_preapplied: bool = False
+    # Optional row-level N4 conditioning; source defaults live in __subflavors__.
+    # None means unlabeled. An explicit false is an intentional no-thinking row.
+    enable_thinking: bool | None = None
+    reasoning_effort: str | None = None
 
 
 @edataclass
