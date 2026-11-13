@@ -510,6 +510,32 @@ def test_mimo_deadline_ends_the_update_in_flight_then_saves() -> None:
     assert calls[-2:] == [("save", 2, None), ("loader", "close_sft_dataloader")]
 
 
+def test_mimo_lookahead_blocks_end_at_saves_and_wait_for_a_deadline() -> None:
+    controller = _mimo_run_controller(max_steps=7, save_period=3)
+    controller._lookahead_balance_updates = 4
+    reads = []
+    load = controller._load_envelopes.side_effect
+    controller._load_envelopes.side_effect = lambda: (
+        reads.append(controller._next_load_updates()) or load()
+    )
+
+    def check_save() -> bool:
+        # The deadline fires after update 4, inside the block of updates 4-6.
+        fired = controller._save_state.total_steps == 4
+        controller._timeout.last_saved |= fired
+        return fired
+
+    controller._timeout.check_save.side_effect = check_save
+    calls = _run_calls(controller)
+
+    # Blocks of 4 end at the save after update 3; the deadline save after 6.
+    assert reads == [3, 0, 0, 3, 0, 0]
+    assert [call for call in calls if call[0] == "save"] == [
+        ("save", 3, None),
+        ("save", 6, None),
+    ]
+
+
 def test_mimo_validation_runs_with_no_update_in_flight() -> None:
     controller = _mimo_run_controller(max_steps=3, save_period=10)
     controller._master_config.sft.val_period = 1

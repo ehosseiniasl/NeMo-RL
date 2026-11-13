@@ -17,13 +17,16 @@
 A micro-batch moves from encoder rank (i, k) to encoder rank (j, k) only. The
 image assignment depends only on the micro-batch, so both ranks hold the same
 images. The control data goes over gloo, so it does not synchronize the GPU.
+The optional look-ahead balance plans several updates (a block) at once.
 """
 
 from __future__ import annotations
 
+import functools
 import io
 import math
 import pickle
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -145,7 +148,7 @@ def _send_and_receive(
         dist.P2POp(dist.irecv, data, peer, group)
         for (peer, _), data in zip(receives, recv_bytes.split(recv_sizes))
     ]
-    for work in dist.batch_isend_irecv(operations):
+    for work in dist.batch_isend_irecv(operations) if operations else []:
         work.wait()
     if on_gpu and receives:
         received = torch.empty(recv_bytes.numel(), dtype=torch.uint8, pin_memory=True)
@@ -179,7 +182,6 @@ def balance_microbatches_across_replicas(
     A rank that failed to load passes ``load_error`` and no batch. It joins the
     gather, then raises ``load_error``; the other ranks raise a RuntimeError.
     """
-    replica, encoder_rank = divmod(control_group.rank(), num_encoder_ranks)
     rows: list[BatchedDataDict] = []
     payloads: list[list[torch.Tensor]] = []
     report: dict[str, list[Any]] | None = None  # None: the load failed.
@@ -201,12 +203,38 @@ def balance_microbatches_across_replicas(
             }
         except Exception as error:
             load_error = error
-    reports: list[Any] = [None] * control_group.size()
-    dist.all_gather_object(reports, report, group=control_group)
+    reports = _gather_reports(report, group=control_group, load_error=load_error)
+    assert batch is not None
+    # The encoder ranks of a replica hold the same micro-batches: use the first.
+    assignment = assign_microbatches_to_replicas(
+        [other["costs"] for other in reports[::num_encoder_ranks]]
+    )
+    return _move_microbatches(
+        assignment,
+        batch=batch,
+        rows=rows,
+        payloads=payloads,
+        reports=reports,
+        control_group=control_group,
+        data_group=data_group,
+        num_encoder_ranks=num_encoder_ranks,
+        pad_token_id=pad_token_id,
+    )
+
+
+def _gather_reports(
+    report: dict[str, list[Any]] | None,
+    *,
+    group: dist.ProcessGroup,
+    load_error: Exception | None,
+) -> list[Any]:
+    """All-gather the report of each rank of ``group``; stop if a load failed."""
+    reports: list[Any] = [None] * group.size()
+    dist.all_gather_object(reports, report, group=group)
     if load_error is not None:
         raise load_error
     failed_ranks = [
-        dist.get_global_rank(control_group, rank)
+        dist.get_global_rank(group, rank)
         for rank, other in enumerate(reports)
         if other is None
     ]
@@ -216,11 +244,29 @@ def balance_microbatches_across_replicas(
             "their errors). This encoder rank stops too, so that no rank waits in "
             "the next collective."
         )
-    assert batch is not None
-    # The encoder ranks of a replica hold the same micro-batches: use the first.
-    assignment = assign_microbatches_to_replicas(
-        [other["costs"] for other in reports[::num_encoder_ranks]]
-    )
+    return reports
+
+
+def _move_microbatches(
+    assignment: list[list[tuple[int, int]]],
+    *,
+    batch: BatchedDataDict | None,
+    rows: list[BatchedDataDict],
+    payloads: list[list[torch.Tensor]],
+    reports: list[Any],
+    control_group: dist.ProcessGroup,
+    data_group: dist.ProcessGroup,
+    num_encoder_ranks: int,
+    pad_token_id: int,
+) -> BatchedDataDict:
+    """Move the micro-batches of ``assignment``; return this replica's, in train order.
+
+    ``assignment[replica]`` lists the micro-batches of that LLM replica as
+    (source replica, slot), in train order. ``rows``, ``payloads`` and the
+    reports' lists are indexed by slot. ``batch`` None (a look-ahead block):
+    build the batch from ``rows``.
+    """
+    replica, encoder_rank = divmod(control_group.rank(), num_encoder_ranks)
     train_order = assignment[replica]
 
     def partner(other_replica: int) -> int:
@@ -240,7 +286,7 @@ def balance_microbatches_across_replicas(
         if source != replica:
             sizes = reports[partner(source)]["payload_sizes"]
             receives.setdefault(source, []).append(sizes[slot])
-    if not sends and not receives:
+    if batch is not None and not sends and not receives:
         balanced = batch.select_indices([slot for _, slot in train_order])
     else:
         received = _send_and_receive(
@@ -279,4 +325,148 @@ def balance_microbatches_across_replicas(
     return balanced
 
 
-__all__ = ["balance_microbatches_across_replicas"]
+def plan_lookahead_block(
+    llm_costs: Sequence[float],
+    encoder_costs: Sequence[int],
+    source_replicas: Sequence[int],
+    num_updates: int,
+    num_replicas: int,
+    *,
+    encoder_tokens: float,
+) -> list[list[list[int]]]:
+    """Return plan[update][replica]: micro-batch indices in train order.
+
+    The heaviest micro-batches of all replicas train in the same updates: the
+    micro-batches are sorted by cost and cut into one band per update, where each
+    goes to the lane of lowest cost so far. The lane ends are the micro-batches of
+    lowest encoder cost. A lane trains by encoder cost up, the lowest last.
+    """
+    count = len(llm_costs)
+    lanes = num_updates * num_replicas
+    per_lane, rest = divmod(count, lanes)
+    assert per_lane and not rest, f"{count} micro-batches do not fill {lanes} lanes"
+    # About one micro-batch of a lane shows its encoder time (first forward, last
+    # backward), so a micro-batch weighs 1 / per_lane of its encoder cost.
+    cost = [
+        llm + encoder_tokens / per_lane * encoder
+        for llm, encoder in zip(llm_costs, encoder_costs, strict=True)
+    ]
+    by_encoder = sorted(
+        range(count), key=lambda i: (encoder_costs[i], -llm_costs[i], i)
+    )
+    ends = sorted(by_encoder[:lanes], key=lambda i: (-cost[i], i))
+    others = sorted(by_encoder[lanes:], key=lambda i: (-cost[i], i))
+    band = num_replicas * (per_lane - 1)
+    plan = []
+    for update in range(num_updates):
+        update_lanes = [[i] for i in ends[update * num_replicas :][:num_replicas]]
+        loads = [cost[lane[0]] for lane in update_lanes]
+        for i in others[update * band :][:band]:
+            target = min(
+                (j for j in range(num_replicas) if len(update_lanes[j]) < per_lane),
+                key=lambda j: (loads[j], j),
+            )
+            update_lanes[target].append(i)
+            loads[target] += cost[i]
+        row: list[list[int]] = [[] for _ in range(num_replicas)]
+        free = list(range(num_replicas))
+        for lane in update_lanes:
+            # The free replica that loaded most of the lane: fewer moved bytes.
+            replica = max(
+                free, key=lambda r: sum(source_replicas[i] == r for i in lane)
+            )
+            free.remove(replica)
+            by_cost = sorted(lane, key=lambda i: (encoder_costs[i], i))
+            # The heaviest encoder backward then overlaps the last LLM micro-batch.
+            row[replica] = by_cost[1:] + by_cost[:1]
+        plan.append(row)
+    return plan
+
+
+def balance_lookahead_block(
+    batches: list[BatchedDataDict],
+    *,
+    group: dist.ProcessGroup,
+    num_encoder_ranks: int,
+    pad_token_id: int,
+    attention_tokens: int,
+    encoder_tokens: float,
+    load_error: Exception | None = None,
+) -> list[Callable[[], BatchedDataDict]]:
+    """Plan the micro-batches of several updates (a block) over all LLM replicas.
+
+    ``batches`` holds the loaded batch of each update; ``attention_tokens`` and
+    ``encoder_tokens`` weigh the cost of a micro-batch (``MIMOSFTConfig``
+    ``lookahead_*``); the other arguments are as in
+    :func:`balance_microbatches_across_replicas` (``group`` is both groups).
+    Returns one call per update that moves and returns its micro-batches; the
+    slot of a micro-batch is its row in the block's batches.
+    """
+    rows: list[BatchedDataDict] = []
+    payloads: list[list[torch.Tensor]] = []
+    report: dict[str, list[Any]] | None = None  # None: the load failed.
+    if load_error is None:
+        try:  # all work that can fail runs before the gather
+            costs, failed_documents, llm_costs = [], [], []
+            for batch in batches:
+                costs += batch.pop(SLOWEST_ENCODER_RANK_COST_KEY).tolist()
+                failed_documents += batch.pop(FAILED_IMAGE_DOCUMENTS_KEY)
+                width = batch["input_ids"].shape[1]
+                for slot in range(batch.size):
+                    row = batch.slice(slot, slot + 1)  # views, no copy
+                    # Cut to the row's length, so that an update is as wide as its
+                    # longest row, as a loaded batch is: the step pads all replicas
+                    # to the longest row of the update and rejects a wider batch.
+                    length = int(row["input_lengths"][0])
+                    for key, value in row.items():
+                        if torch.is_tensor(value) and value.shape[1:2] == (width,):
+                            row[key] = value[:, :length]
+                    rows.append(row)
+                    lengths = row["cu_seqlens"].as_tensor().diff().tolist()
+                    llm_costs.append(
+                        sum(lengths) + sum(n * n for n in lengths) / attention_tokens
+                    )
+            payloads = [_to_bytes(row) for row in rows]
+            report = {
+                "costs": costs,
+                "failed_documents": failed_documents,
+                "llm_costs": llm_costs,
+                "payload_sizes": [sum(piece.numel() for piece in p) for p in payloads],
+            }
+        except Exception as error:
+            load_error = error
+    reports = _gather_reports(report, group=group, load_error=load_error)
+    # The encoder ranks of a replica hold the same micro-batches: use the first.
+    first = reports[::num_encoder_ranks]
+    microbatches = [
+        (replica, slot)
+        for replica, other in enumerate(first)
+        for slot in range(len(other["costs"]))
+    ]
+    # Every rank plans from the same reports, so all get the same plan (or error).
+    plan = plan_lookahead_block(
+        [cost for other in first for cost in other["llm_costs"]],
+        [cost for other in first for cost in other["costs"]],
+        [replica for replica, _ in microbatches],
+        len(batches),
+        len(first),
+        encoder_tokens=encoder_tokens,
+    )
+    return [
+        functools.partial(
+            _move_microbatches,
+            [[microbatches[i] for i in lane] for lane in update],
+            batch=None,
+            rows=rows,
+            payloads=payloads,
+            reports=reports,
+            control_group=group,
+            data_group=group,
+            num_encoder_ranks=num_encoder_ranks,
+            pad_token_id=pad_token_id,
+        )
+        for update in plan
+    ]
+
+
+__all__ = ["balance_lookahead_block", "balance_microbatches_across_replicas"]

@@ -38,6 +38,19 @@ class MIMOSFTConfig(BaseModel):
     # Frames per video tubelet, the smallest piece that split keeps whole. Match
     # the task encoder's temporal_patch_size; it only affects video.
     encoder_media_split_temporal_patch_size: int = Field(default=2, gt=0)
+    # Look-ahead balance (own-image decode only): plan the micro-batches of this
+    # many updates at once over all LLM replicas. A block ends at each save; a
+    # deadline save waits for the end of the block, so leave
+    # checkpoint_must_save_by a margin of this many update times.
+    lookahead_balance_updates: int = Field(default=1, ge=1)
+    # Look-ahead pack cost = tokens + sum(len^2) / lookahead_attention_tokens
+    # + lookahead_encoder_tokens / (packs per replica-update) x encoder cost.
+    # Document length at which attention FLOPs equal the other FLOPs: active
+    # params / (attention layers x query width); NM4: 7.86e9 / (11 x 16 x 256).
+    lookahead_attention_tokens: int = Field(default=174_000, gt=0)
+    # LLM tokens per encoder cost unit: encoder time per unit / LLM time per
+    # token, measured on NM4 (5.3-6.9).
+    lookahead_encoder_tokens: float = Field(default=6.0, gt=0)
     # NM4 video tubelet size of the vision encoder and lazy init of its video patch
     # embedder. The only switch that turns T>1 on: without it the model keeps the T of
     # its source checkpoint (T=1 for every checkpoint trained without it). Use this

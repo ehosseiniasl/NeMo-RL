@@ -793,3 +793,30 @@ def test_own_image_read_error_joins_the_balance_then_raises() -> None:
             only_unmask_final=False, make_sequence_length_divisible_by=1
         )
     joined.assert_called_once()
+
+
+def test_a_lookahead_block_reads_its_updates_once(monkeypatch) -> None:
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    worker = _own_image_worker(iter([_prepared(3, 2), _prepared(1, 1)]))
+    worker.cfg = {"megatron_cfg": {"mimo": {"parallelism": {}}}}
+    load = lambda updates: worker.load_next_sft_batch(  # noqa: E731
+        only_unmask_final=False,
+        make_sequence_length_divisible_by=1,
+        lookahead_updates=updates,
+    )
+    with (
+        patch(
+            "nemo_rl.data.energon.sft_worker.balance_lookahead_block",
+            side_effect=lambda batches, **_: [lambda b=b: b for b in batches[::-1]],
+        ) as plan,
+        patch("torch.cuda.set_device"),
+    ):
+        # The block reads both updates and trains them in its planned order.
+        assert load(2).sequence_lengths == (1, 1)
+        worker.commit_sft_batch()
+        with pytest.raises(RuntimeError, match="inside a look-ahead block"):
+            worker.sft_dataloader_state_dict()
+        assert load(0).sequence_lengths == (3, 2)
+        worker.commit_sft_batch()
+    plan.assert_called_once()
+    assert worker.sft_dataloader_state_dict() is worker._sft_loader.state_dict()

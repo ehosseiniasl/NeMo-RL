@@ -21,7 +21,7 @@ import os
 import threading
 import time
 from dataclasses import replace
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import ray
 import torch
@@ -33,6 +33,7 @@ from nemo_rl.data.energon.config import EnergonLoaderConfig
 from nemo_rl.data.energon.mimo_batch import MIMORole, mimo_data_plane_batch
 from nemo_rl.data.energon.mimo_image_split import EncoderShard, encoder_shard_for_rank
 from nemo_rl.data.energon.mimo_microbatch_balance import (
+    balance_lookahead_block,
     balance_microbatches_across_replicas,
 )
 from nemo_rl.data.energon.sft_dataloader import (
@@ -96,6 +97,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         self._sft_encoder_dp_client: DataPlaneClient | None = None
         # Own-image decode only: the gloo group of the micro-batch balance.
         self._sft_balance_group: torch.distributed.ProcessGroup | None = None
+        # The updates of the look-ahead block that are not loaded yet.
+        self._sft_block: list[Callable[[], Any]] = []
         self._ld_on = os.environ.get("NRL_LOADDIAG") == "1"
         self._ld_phase: Optional[str] = None
         self._ld_t0 = time.monotonic()
@@ -303,11 +306,16 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         encoder_dp = encoder_grid.shape[encoder_grid.dim_names.index("dp")]
         if encoder_dp // replicas < 2:
             return None
-        # Energon's watchdog stops a read after 60 s: 5 min is enough for a slow
-        # rank, and short when a rank died or failed outside the gather.
+        # Energon's watchdog stops a read after 60 s: 4 min + 1 min per read before
+        # the gather is enough for a slow rank, and short when a rank died or
+        # failed outside the gather.
+        mimo_config = resolve_mimo_sft_config(self.cfg)
+        assert mimo_config is not None
         group, _ = torch.distributed.new_subgroups_by_enumeration(
             encoder_grid.get_rank_enum(["dp", "cp"]),
-            timeout=datetime.timedelta(minutes=5),
+            timeout=datetime.timedelta(
+                minutes=4 + mimo_config.lookahead_balance_updates
+            ),
             backend="gloo",
         )
         if not isinstance(group, torch.distributed.ProcessGroup):
@@ -449,7 +457,10 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         previous = self._ld_phase
         elapsed = now - self._ld_t0
         if previous is not None:
-            self._ld_durations[previous] = elapsed
+            # Summed: a look-ahead block start reads several batches.
+            self._ld_durations[previous] = (
+                self._ld_durations.get(previous, 0.0) + elapsed
+            )
             if self._ld_on:
                 print(
                     "[LOADDIAG] batch=%d %s done in %.3fs -> %s"
@@ -510,8 +521,13 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         *,
         only_unmask_final: bool,
         make_sequence_length_divisible_by: int,
+        lookahead_updates: int = 1,
     ) -> StepEnvelope | None:
-        """Load, prepare, and publish one batch into this process's local store."""
+        """Load, prepare, and publish one batch into this process's local store.
+
+        ``lookahead_updates`` > 1 reads that many updates and plans them as one
+        block (own-image decode only); 0 takes the block's next update.
+        """
         if self._sft_loader is None:
             return None
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))  # thread starts on GPU 0
@@ -519,6 +535,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             validation=False,
             only_unmask_final=only_unmask_final,
             make_sequence_length_divisible_by=make_sequence_length_divisible_by,
+            lookahead_updates=lookahead_updates,
         )
         assert envelope is not None
         return envelope
@@ -542,6 +559,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         validation: bool,
         only_unmask_final: bool,
         make_sequence_length_divisible_by: int,
+        lookahead_updates: int = 1,
     ) -> Optional[StepEnvelope]:
         loader = self._sft_validation_loader if validation else self._sft_loader
         iterator = (
@@ -559,7 +577,9 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
                 "Commit or abort the active SFT batch before loading again: this "
                 "owner has no free batch slot."
             )
-        if self._sft_logical_rank is None or self._sft_logical_world_size is None:
+        logical_rank = self._sft_logical_rank
+        logical_world_size = self._sft_logical_world_size
+        if logical_rank is None or logical_world_size is None:
             raise RuntimeError("The SFT logical loader identity is missing.")
 
         started = time.monotonic()
@@ -570,31 +590,57 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         shard = self._sft_encoder_shard
         # Own-image train loads balance the micro-batches across LLM replicas.
         balance = not validation and shard is not None and shard.decode_only_own_images
-        prepared, load_error = None, None
+        if lookahead_updates != 1 and not balance:
+            raise ValueError("lookahead_balance_updates > 1 needs own-image decode.")
+        prepared, load_error, loaded = None, None, []
         try:
-            with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.read_batch"):
-                # restart when one epoch is exhausted
-                try:
-                    batch = next(iterator)
-                except StopIteration:
-                    if validation:
-                        return None
-                    self._sft_loader_iterator = iter(loader)
-                    batch = next(self._sft_loader_iterator)
-            self._ld_mark("prepare")
-            with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.prepare_batch"):
-                prepared = prepare_sft_batch(
-                    batch,
-                    tokenizer=self.tokenizer,
-                    only_unmask_final=only_unmask_final,
-                    make_sequence_length_divisible_by=make_sequence_length_divisible_by,
-                )
+            # A look-ahead block start reads all its batches, a planned update none.
+            for read in range(lookahead_updates):
+                if read:
+                    self._ld_mark("iter")
+                with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.read_batch"):
+                    # restart when one epoch is exhausted
+                    try:
+                        batch = next(iterator)
+                    except StopIteration:
+                        if validation:
+                            return None
+                        iterator = self._sft_loader_iterator = iter(loader)
+                        batch = next(iterator)
+                self._ld_mark("prepare")
+                with managed_span(
+                    RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.prepare_batch"
+                ):
+                    prepared = prepare_sft_batch(
+                        batch,
+                        tokenizer=self.tokenizer,
+                        only_unmask_final=only_unmask_final,
+                        make_sequence_length_divisible_by=make_sequence_length_divisible_by,
+                    )
+                loaded.append(prepared)
         except Exception as error:
             if not balance:
                 raise
             # The balance raises it after its gather, so no rank waits until timeout.
             load_error = error
-        if balance:
+        if balance and lookahead_updates != 1:
+            assert shard is not None and self._sft_balance_group is not None
+            if lookahead_updates:
+                self._ld_mark("lookahead_plan")
+                mimo_config = resolve_mimo_sft_config(self.cfg)
+                assert mimo_config is not None
+                self._sft_block = balance_lookahead_block(
+                    loaded,
+                    group=self._sft_balance_group,
+                    num_encoder_ranks=shard.count,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                    attention_tokens=mimo_config.lookahead_attention_tokens,
+                    encoder_tokens=mimo_config.lookahead_encoder_tokens,
+                    load_error=load_error,
+                )
+            self._ld_mark("balance_microbatches")
+            prepared = self._sft_block.pop(0)()
+        elif balance:
             assert shard is not None and self._sft_balance_group is not None
             self._ld_mark("balance_microbatches")
             prepared = balance_microbatches_across_replicas(
@@ -741,8 +787,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
                 sequence_lengths=list(lengths),
                 extra_info={**published_meta.extra_info, **batch_extra_info},
             ),
-            logical_rank=self._sft_logical_rank,
-            logical_world_size=self._sft_logical_world_size,
+            logical_rank=logical_rank,
+            logical_world_size=logical_world_size,
             source_ids=source_ids,
             field_names=tuple(field_names),
             sequence_lengths=lengths,
@@ -817,6 +863,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             return None
         if self._sft_active_envelope is not None:
             raise RuntimeError("Cannot checkpoint an uncommitted SFT batch.")
+        if self._sft_block:
+            raise RuntimeError("Cannot checkpoint inside a look-ahead block.")
         return self._sft_loader.state_dict()
 
     @accepts_trace_context
@@ -825,6 +873,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         """Clear local batch state and release the loader reference."""
         self.abort_sft_batch()
         self.abort_sft_validation_batch()
+        self._sft_block = []
         self._sft_loader_iterator = None
         self._sft_loader = None
         self._sft_validation_iterator = None

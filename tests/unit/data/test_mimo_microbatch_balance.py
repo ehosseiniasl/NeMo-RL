@@ -33,7 +33,9 @@ from nemo_rl.data.energon.mimo_image_split import (
     assign_microbatches_to_replicas,
 )
 from nemo_rl.data.energon.mimo_microbatch_balance import (
+    balance_lookahead_block,
     balance_microbatches_across_replicas,
+    plan_lookahead_block,
 )
 from nemo_rl.data.multimodal_utils import IMAGE_TOKEN_PLACEMENT_KEY, PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -298,3 +300,106 @@ def _fail_load_on_rank_0(rank: int, world_size: int) -> None:
 
 def test_a_failed_load_stops_every_encoder_rank(tmp_path: Path) -> None:
     _assert_ok_on_gloo(tmp_path, 2, _fail_load_on_rank_0)
+
+
+def test_lookahead_plan_trains_the_long_microbatches_of_all_replicas_together() -> None:
+    # 2 updates x 2 replicas x 2 micro-batches: replica 0 loaded 0-3, replica 1
+    # loaded 4-7. 1 and 6 are long; the lowest encoder cost ends each lane.
+    llm_costs, encoder_costs = (
+        [10, 300, 20, 30, 15, 25, 280, 5],
+        [3, 9, 4, 1, 2, 8, 7, 0],
+    )
+    plan = plan_lookahead_block(
+        llm_costs, encoder_costs, [0] * 4 + [1] * 4, 2, 2, encoder_tokens=6
+    )
+    assert plan == [[[6, 3], [1, 4]], [[2, 0], [5, 7]]]
+    # Train order: by encoder cost up, the lowest last.
+    assert plan_lookahead_block(
+        [1] * 4, [3, 1, 4, 2], [0] * 4, 1, 1, encoder_tokens=6
+    ) == [[[3, 0, 2, 1]]]
+
+
+# Per update, each replica's micro-batches as (source replica, row of the block).
+BLOCK_PLAN = [
+    [[(0, 5), (1, 0), (0, 0), (0, 2)], [(1, 6), (1, 1), (0, 1), (1, 3)]],
+    [[(0, 4), (1, 2), (0, 3), (1, 7)], [(0, 6), (0, 7), (1, 4), (1, 5)]],
+]
+
+
+def _move_block_and_compare_on_rank(rank: int, world_size: int) -> None:
+    """2 LLM replicas load 2 updates of 4 micro-batches; BLOCK_PLAN moves them.
+
+    Only the last encoder rank of replica 1 sees the failed document of its row 0,
+    which trains on replica 0: both its encoder ranks mask it.
+    """
+    num_encoder_ranks = world_size // 2
+    replica, encoder_rank = divmod(rank, num_encoder_ranks)
+
+    def loaded(source: int, update: int) -> BatchedDataDict:
+        batch = _batch(source + 2 * update, encoder_rank)
+        batch["cu_seqlens_padded"] = batch["cu_seqlens"]
+        return batch
+
+    failed = [[[]] * 4] * 2
+    if (replica, encoder_rank) == (1, num_encoder_ranks - 1):
+        failed[0] = [[0]] + [[]] * 3
+    plan = [[[8 * r + row for r, row in lane] for lane in u] for u in BLOCK_PLAN]
+    with patch(
+        "nemo_rl.data.energon.mimo_microbatch_balance.plan_lookahead_block",
+        return_value=plan,
+    ):
+        updates = balance_lookahead_block(
+            [_with_reports(loaded(replica, u), [1] * 4, failed[u]) for u in (0, 1)],
+            group=dist.group.WORLD,
+            num_encoder_ranks=num_encoder_ranks,
+            pad_token_id=PAD,
+            attention_tokens=174_000,
+            encoder_tokens=6,
+        )
+    for update, lanes in enumerate(BLOCK_PLAN):
+        expected = BatchedDataDict.from_batches(
+            [
+                loaded(r, row // 4).select_indices([row % 4])
+                for r, row in lanes[replica]
+            ],
+            pad_value_dict={"input_ids": PAD},
+            allow_missing_packed_tensors=True,
+        )
+        # As wide as the update's longest micro-batch, not as its loaded batches.
+        width = int(expected["input_lengths"].max())
+        for key in ("input_ids", "token_mask"):
+            expected[key] = expected[key][:, :width]
+        if (update, replica) == (0, 0):
+            expected["token_mask"][1] = expected["sample_mask"][1] = 0
+        _assert_same(updates[update](), expected)
+
+
+def test_a_lookahead_block_moves_microbatches_across_replicas_and_updates(
+    tmp_path: Path,
+) -> None:
+    _assert_ok_on_gloo(tmp_path, 2 * ENCODER_RANKS, _move_block_and_compare_on_rank)
+
+
+def test_a_lookahead_rank_that_fails_after_it_starts_its_report_gathers_none() -> None:
+    reports = []
+    with (
+        patch.object(
+            dist,
+            "all_gather_object",
+            side_effect=lambda gathered, report, group: reports.append(report),
+        ),
+        patch(
+            "nemo_rl.data.energon.mimo_microbatch_balance._to_bytes",
+            side_effect=ValueError("bad row"),
+        ),
+        pytest.raises(ValueError, match="bad row"),
+    ):
+        balance_lookahead_block(
+            [_with_reports(_batch(0, 0), [1] * 4, [[]] * 4)],
+            group=SimpleNamespace(size=lambda: 1),
+            num_encoder_ranks=1,
+            pad_token_id=PAD,
+            attention_tokens=174_000,
+            encoder_tokens=6,
+        )
+    assert reports == [None]
