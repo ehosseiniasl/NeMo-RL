@@ -3034,6 +3034,8 @@ def setup_model_and_optimizer(
     if policy_cfg["megatron_cfg"]["freeze_moe_router"]:
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router_weights])
+    if policy_cfg["megatron_cfg"].get("freeze_dsa_indexer"):
+        pre_wrap_hook.extend([freeze_dsa_indexer_weights])
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:
@@ -3440,6 +3442,60 @@ def freeze_moe_router_weights(megatron_model: Any) -> Any:
     return original_model
 
 
+def freeze_dsa_indexer_weights(megatron_model: Any) -> Any:
+    """Freeze the sparse-attention (DSA) indexer weights before distributed wrapping."""
+    original_model = megatron_model
+    if not isinstance(megatron_model, list):
+        megatron_model = [megatron_model]
+    has_language_model = False
+    pp_group = None
+    num_frozen = 0
+    for model_module in megatron_model:
+        if isinstance(model_module, Float16Module):
+            model_module = model_module.module
+        if hasattr(model_module, "thinker"):
+            model_module = model_module.thinker
+        if getattr(model_module, "llava_model", None) is not None and hasattr(
+            model_module.llava_model, "language_model"
+        ):
+            model_module = model_module.llava_model
+        if hasattr(model_module, "language_model"):
+            model_module = model_module.language_model
+        if model_module is None:
+            continue
+        has_language_model = True
+        pp_group = getattr(model_module, "pp_group", None)
+        for name, param in model_module.named_parameters():
+            if name.startswith("indexer.") or ".indexer." in name:
+                param.requires_grad = False
+                num_frozen += 1
+    if not has_language_model:
+        return original_model
+
+    # A pipeline stage may hold no DSA layer, so count over the whole pipeline.
+    if (
+        torch.distributed.is_initialized()
+        and pp_group is not None
+        and torch.distributed.get_world_size(group=pp_group) > 1
+    ):
+        count = torch.tensor(
+            [num_frozen], dtype=torch.long, device=torch.cuda.current_device()
+        )
+        torch.distributed.all_reduce(count, group=pp_group)
+        num_frozen = int(count.item())
+    if num_frozen == 0:
+        raise ValueError(
+            "policy.megatron_cfg.freeze_dsa_indexer is set, but the language "
+            "model has no sparse-attention indexer weights."
+        )
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(
+            f"freeze_dsa_indexer: froze {num_frozen} sparse-attention indexer weights"
+        )
+
+    return original_model
+
+
 def configure_megatron_mimo(
     policy_cfg: PolicyConfig,
     megatron_cfg: ConfigContainer,
@@ -3507,6 +3563,8 @@ def configure_megatron_mimo(
 
     if policy_cfg["megatron_cfg"].get("freeze_moe_router"):
         mimo_provider.register_pre_wrap_hook(freeze_moe_router_weights)
+    if policy_cfg["megatron_cfg"].get("freeze_dsa_indexer"):
+        mimo_provider.register_pre_wrap_hook(freeze_dsa_indexer_weights)
 
     megatron_cfg.model = mimo_provider
     megatron_mimo_runtime_config_update(megatron_cfg)

@@ -5537,6 +5537,76 @@ class TestSetupModelAndOptimizer:
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
+    @pytest.mark.parametrize("freeze_dsa_indexer", [False, True])
+    @patch("nemo_rl.models.megatron.setup.classify_gtp_remat_chains")
+    @patch("nemo_rl.models.megatron.setup.configure_gtp_remat")
+    @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
+    @patch("nemo_rl.models.megatron.setup.GlobalState")
+    @patch("nemo_rl.models.megatron.setup.initialize_megatron")
+    @patch("nemo_rl.models.megatron.setup.set_jit_fusion_options")
+    @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
+    @patch("nemo_rl.models.megatron.setup.build_tokenizer")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    @patch("nemo_rl.models.megatron.setup.setup_optimizer")
+    @patch("nemo_rl.models.megatron.setup.checkpoint_exists")
+    @patch("torch.distributed.all_reduce")
+    @patch("torch.distributed.barrier")
+    def test_setup_with_frozen_dsa_indexer(
+        self,
+        mock_barrier,
+        mock_all_reduce,
+        mock_checkpoint_exists,
+        mock_setup_optimizer,
+        mock_get_model,
+        mock_build_tokenizer,
+        mock_init_ckpt_context,
+        mock_set_jit,
+        mock_init_megatron,
+        mock_global_state,
+        mock_pg_collection,
+        mock_configure_gtp,
+        mock_classify_gtp,
+        freeze_dsa_indexer: bool,
+    ):
+        """freeze_dsa_indexer adds the indexer-freeze pre-wrap hook."""
+        from nemo_rl.models.megatron.setup import (
+            freeze_dsa_indexer_weights,
+            setup_model_and_optimizer,
+        )
+
+        mock_state = MagicMock()
+        mock_state.start_time = 0.0
+        mock_global_state.return_value = mock_state
+
+        mock_megatron_cfg = MagicMock()
+        mock_megatron_cfg.ft = None
+        mock_megatron_cfg.model.vocab_size = 32000
+        mock_megatron_cfg.model.make_vocab_size_divisible_by = 128
+        mock_megatron_cfg.model.tensor_model_parallel_size = 1
+        mock_megatron_cfg.checkpoint.load = None
+        mock_megatron_cfg.checkpoint.pretrained_checkpoint = None
+
+        mock_get_model.return_value = [MagicMock()]
+        mock_setup_optimizer.return_value = (MagicMock(), MagicMock())
+        mock_checkpoint_exists.return_value = False
+
+        policy_cfg = {
+            "megatron_cfg": {
+                "freeze_moe_router": False,
+                "freeze_dsa_indexer": freeze_dsa_indexer,
+            }
+        }
+
+        with patch("torch.tensor", return_value=torch.zeros(1)):
+            setup_model_and_optimizer(
+                policy_cfg=policy_cfg,
+                megatron_cfg=mock_megatron_cfg,
+                load_optimizer=True,
+            )
+
+        hooks = mock_get_model.call_args[1]["pre_wrap_hook"]
+        assert (freeze_dsa_indexer_weights in hooks) == freeze_dsa_indexer
+
 
 @pytest.mark.mcore
 class TestSetupReferenceModelState:
