@@ -520,6 +520,34 @@ def trace_cp_routed_experts(
     )
 
 
+def trace_router_replay_cp_layout(
+    *,
+    cp_layout: str,
+    cp_rank: int,
+    cp_size: int,
+    token_indices: Any,
+    input_ids: Any,
+    routed_experts: Any,
+) -> None:
+    """Record the final model-owned route partition, after generic preparation."""
+    ctx = _current_context()
+    if ctx is None:
+        return
+    _write_record(
+        {
+            "event": "router_replay_cp_layout",
+            "stage": ctx["stage"],
+            "trace_step": ctx["trace_step"],
+            "cp_layout": cp_layout,
+            "cp_rank": cp_rank,
+            "cp_size": cp_size,
+            "token_indices": _tensor_record(token_indices),
+            "input_ids": _tensor_record(input_ids),
+            "routed_experts": _tensor_record(routed_experts),
+        }
+    )
+
+
 def trace_router_replay_assignment(
     *,
     layer_number: int,

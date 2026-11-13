@@ -2134,3 +2134,84 @@ def test_nemotron4_replay_excludes_mtp_and_pipeline_separators(payload_layers):
     expected = {3: [0, 1, 2], 8: [3, 5, 7], 5: [2, 3, 4]}[payload_layers]
     routes = torch.arange(payload_layers).reshape(1, payload_layers, 1)
     assert [routes[0, column, 0].item() for column in columns] == expected
+
+
+@pytest.mark.mcore
+def test_validate_router_replay_rejects_explicit_fusion():
+    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+
+    config = {
+        "router_replay": {"enabled": True},
+        "generation": {"backend": "vllm"},
+        "megatron_cfg": {"enabled": True, "moe_router_fusion": True},
+    }
+    with pytest.raises(ValueError, match="moe_router_fusion=false"):
+        validate_router_replay_config(config)
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("missing", [False, True])
+def test_replay_requires_one_router_per_local_moe_layer(missing):
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from nemo_rl.models.megatron.router_replay import validate_router_replay_instances
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(num_layers=2, moe_layer_freq=[1, 1])
+    for number in (1, 2):
+        layer = torch.nn.Module()
+        layer.layer_number = number
+        if not (missing and number == 2):
+            layer.router_replay = RouterReplay()
+        model.add_module(str(number), layer)
+    try:
+        if missing:
+            with pytest.raises(RuntimeError, match="one RouterReplay per local MoE"):
+                validate_router_replay_instances(model)
+        else:
+            assert validate_router_replay_instances(model) == 2
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+def test_missing_route_fallback_reuses_forward_choices_in_backward():
+    from megatron.core.transformer.moe.router_replay import (
+        RouterReplay,
+        RouterReplayAction,
+    )
+
+    from nemo_rl.models.megatron.router_replay import (
+        _install_missing_route_fallback_patch,
+    )
+
+    _install_missing_route_fallback_patch()
+    replay = RouterReplay()
+    try:
+        replay.set_target_indices(torch.tensor([[0, 2], [-1, -1]]))
+        replay.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+        scores = torch.tensor([[1.0, 3.0, 2.0], [4.0, 2.0, 1.0]])
+
+        def topk(values, k, **kwargs):
+            return torch.topk(values, k, dim=-1)
+
+        # A host scalar conversion in the router would synchronize every layer.
+        from unittest.mock import patch
+
+        with patch.object(
+            torch.Tensor, "item", side_effect=AssertionError("host sync")
+        ):
+            _, forward = replay.get_replay_topk(scores, 2, default_compute_topk=topk)
+        assert forward.tolist() == [[0, 2], [0, 1]]
+        replay.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+
+        def no_recompute(*args, **kwargs):
+            raise AssertionError("backward recomputed routes")
+
+        _, backward = replay.get_replay_topk(
+            -scores, 2, default_compute_topk=no_recompute
+        )
+        assert torch.equal(backward, forward)
+        assert not replay.replay_backward_list
+    finally:
+        RouterReplay.clear_global_router_replay_instances()

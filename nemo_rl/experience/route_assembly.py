@@ -306,7 +306,10 @@ def execute_route_plan(
                         previous_route = decode_routed_experts(boundary, torch.int16)
                     except (TypeError, ValueError):
                         return None, ROUTE_FAILURE_PREFIX_BOUNDARY
-                    if previous_route.shape != (1, num_moe_layers, top_k):
+                    if previous_route.dim() != 3 or int(previous_route.shape[0]) != 1:
+                        return None, ROUTE_FAILURE_PREFIX_BOUNDARY
+                    previous_route = layout.select_moe_columns(previous_route)
+                    if previous_route is None:
                         return None, ROUTE_FAILURE_PREFIX_BOUNDARY
                     routed[position - 1] = previous_route[0]
             if mode == "full":
