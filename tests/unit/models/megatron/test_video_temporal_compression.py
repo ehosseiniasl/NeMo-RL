@@ -420,11 +420,13 @@ def _run_initialize_hf(policy: dict[str, Any], bridge: Any) -> None:
 
 @pytest.mark.mcore
 def test_initialize_hf_prepares_the_import_bridge_before_loading() -> None:
+    from megatron.bridge.models.nemotron4.nemotron4_bridge import Nemotron4Bridge
+
     hf_config = _StrictConfig()
-    model_bridge = SimpleNamespace()
+    model_bridge = Nemotron4Bridge()
     bridge = MagicMock()
     bridge.hf_pretrained.config = hf_config
-    bridge._model_bridge = model_bridge
+    bridge.source_bridge = model_bridge
     seen = {}
 
     def load_hf_weights(model: Any, infra: Any) -> None:
@@ -444,16 +446,20 @@ def test_initialize_hf_prepares_the_import_bridge_before_loading() -> None:
 
 @pytest.mark.mcore
 def test_initialize_hf_without_block_leaves_the_bridge_alone() -> None:
+    from megatron.bridge.models.nemotron4.nemotron4_bridge import Nemotron4Bridge
+
     hf_config = _StrictConfig()
-    model_bridge = SimpleNamespace()
+    model_bridge = Nemotron4Bridge()
     bridge = MagicMock()
     bridge.hf_pretrained.config = hf_config
-    bridge._model_bridge = model_bridge
+    bridge.source_bridge = model_bridge
     _run_initialize_hf(_policy(), bridge)
 
     bridge.load_hf_weights.assert_called_once_with("model", infra="infra")
     assert not hasattr(hf_config, "video_temporal_patch_size")
     assert vars(model_bridge) == {}
+    assert model_bridge.temporal_ckpt_compat is False
+    assert model_bridge.source_video_temporal_patch_size is None
 
 
 @pytest.mark.mcore
@@ -471,12 +477,13 @@ def test_mimo_route_bridges_see_the_block() -> None:
         bind_hf_source_to_bridge,
         make_route_local_bridge,
     )
+    from megatron.bridge.models.nemotron4.nemotron4_bridge import Nemotron4Bridge
 
     from nemo_rl.models.megatron.nm4_video_temporal_compression import (
         apply_video_temporal_compression_to_import_bridge,
     )
 
-    class _SourceBridge:
+    class _SourceBridge(Nemotron4Bridge):
         def mapping_registry(self) -> MegatronMappingRegistry:
             self.registry_t = self.hf_config.video_temporal_patch_size
             return MegatronMappingRegistry()
@@ -495,9 +502,9 @@ def test_mimo_route_bridges_see_the_block() -> None:
         ),
     )
     # What MegatronMIMOBridge.load_hf_weights -> import_hf_to_megatron_mimo does.
-    bind_hf_source_to_bridge(bridge._model_bridge, hf_pretrained)
+    bind_hf_source_to_bridge(bridge.source_bridge, hf_pretrained)
     route = SimpleNamespace(source_prefix="")
-    wrapped = make_route_local_bridge(bridge._model_bridge, route)
+    wrapped = make_route_local_bridge(bridge.source_bridge, route)
 
     assert source.registry_t == 2
     assert wrapped.temporal_ckpt_compat is True
