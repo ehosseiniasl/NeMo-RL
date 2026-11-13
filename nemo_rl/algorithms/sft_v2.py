@@ -276,6 +276,10 @@ class SFTSingleControllerActor:
     # that has been written but not yet finalized and published.
     _defer_checkpoint_finalize: bool = False
     _pending_checkpoint_path: Optional[str] = None
+    # MIMO look-ahead balance: block size, updates loaded, last update of the block.
+    _lookahead_balance_updates: int = 1
+    _loaded_updates: int = 0
+    _block_end: int = 0
 
     def __init__(
         self,
@@ -309,6 +313,11 @@ class SFTSingleControllerActor:
         self._timeout.start_iterations()
         # The update submitted ahead: its envelopes and one worker call per worker.
         self._next_step: Optional[tuple[list[StepEnvelope], list[ray.ObjectRef]]] = None
+        if self._trainer.mimo_config is not None:
+            self._lookahead_balance_updates = (
+                self._trainer.mimo_config.lookahead_balance_updates
+            )
+        self._loaded_updates = self._save_state.total_steps
         self._defer_checkpoint_finalize = (
             master_config.sft.defer_async_checkpoint_finalize
         )
@@ -349,10 +358,16 @@ class SFTSingleControllerActor:
                         metric = self._checkpoint_metric(metrics)
                         self._timeout.mark_iteration()
                         save_by_timeout = self._timeout.check_save() or save_by_timeout
-                        # Only a deadline save can meet an update in flight: none is
-                        # submitted ahead of a periodic save (_may_step_ahead).
-                        if save_by_timeout and self._next_step is not None:
-                            continue  # end the update in flight, then save
+                        # Only a deadline save can meet an update in flight or a
+                        # look-ahead block: neither runs past a periodic save.
+                        if save_by_timeout and (
+                            self._next_step is not None
+                            or (
+                                self._loaded_updates < self._block_end
+                                and self._should_save(save_by_timeout=True)
+                            )
+                        ):
+                            continue  # end them, then save
                         if self._should_save(save_by_timeout=save_by_timeout):
                             self._save_checkpoint(metric)
                         if save_by_timeout:
@@ -476,6 +491,23 @@ class SFTSingleControllerActor:
                     f"Unexpected SFT validation loader setup results: {results!r}."
                 )
 
+    def _next_load_updates(self) -> int:
+        """Updates that the next load reads: a new block's, or 0 inside a block.
+
+        A block ends at a save and at the last update, so a saved loader state has
+        no planned update and a resumed run plans the same blocks.
+        """
+        self._loaded_updates += 1
+        step = self._loaded_updates
+        if step <= self._block_end:
+            return 0
+        self._block_end = step
+        while self._block_end < min(
+            step + self._lookahead_balance_updates - 1, self._max_steps
+        ) and not self._should_save(save_by_timeout=False, step=self._block_end):
+            self._block_end += 1
+        return self._block_end - step + 1
+
     def _load_envelopes(self) -> list[StepEnvelope]:
         futures = self._trainer.worker_group.run_all_workers_single_data(
             "load_next_sft_batch",
@@ -486,6 +518,7 @@ class SFTSingleControllerActor:
             make_sequence_length_divisible_by=self._master_config.policy[
                 "make_sequence_length_divisible_by"
             ],
+            lookahead_updates=self._next_load_updates(),
             **trace_context_kwargs(),
         )
         envelopes = cast(
