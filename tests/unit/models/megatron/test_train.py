@@ -1468,6 +1468,67 @@ class TestMIMOForwardStep:
         with pytest.raises(NotImplementedError, match="sequence parallelism"):
             _mimo_local_routed_experts(microbatch, mimo_model, {})
 
+    @pytest.mark.parametrize(
+        "layout, rank, expected",
+        [
+            ("contiguous", 0, [0, 1, 2, 3]),
+            ("contiguous", 1, [4, 5, 6, 7]),
+            ("zigzag", 0, [0, 1, 6, 7]),
+            ("zigzag", 1, [2, 3, 4, 5]),
+        ],
+    )
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_mimo_routes_use_native_cp_partition(
+        self, monkeypatch, layout, rank, expected, packed
+    ):
+        from megatron.core.models.mimo.partition.utils import (
+            PartitionAdapter,
+            PartitionConfig,
+        )
+
+        from nemo_rl.models.megatron import train
+
+        group = SimpleNamespace(size=lambda: 2, rank=lambda: rank)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
+        monkeypatch.setattr(train, "get_context_parallel_rank", lambda: rank)
+        monkeypatch.setattr(train, "get_context_parallel_world_size", lambda: 2)
+        tokens = torch.arange(8).view(1, -1)
+        microbatch = SimpleNamespace(
+            input_ids=tokens,
+            routed_experts=tokens.view(1, 8, 1, 1),
+            routed_experts_cp_sharded=tokens.view(1, 8, 1, 1),
+        )
+        adapter = PartitionAdapter(
+            PartitionConfig(
+                seq_parallel=False,
+                use_cp=True,
+                tp_comm_overlap=False,
+                max_seq_len=8,
+                cp_group=group,
+                linear_cp_layout=layout,
+                attention_cp_layout=layout,
+                pad_packed_documents=packed,
+            )
+        )
+        boundaries = {}
+        if packed:
+            boundaries = {
+                "cu_seqlens": torch.tensor([[0, 3, 8]], dtype=torch.int32),
+                "cu_seqlens_padded": torch.tensor([[0, 3, 8]], dtype=torch.int32),
+                "max_seqlen": torch.tensor([5], dtype=torch.int32),
+            }
+            expected = {
+                ("contiguous", 0): [0, 1, 2, 3],
+                ("contiguous", 1): [4, 5, 6, 7],
+                ("zigzag", 0): [0, -1, 3, 4, -1, -1],
+                ("zigzag", 1): [1, 2, 5, 6, 7, -1],
+            }[layout, rank]
+        actual, _ = train._mimo_local_routed_experts(
+            microbatch, SimpleNamespace(partition_adapter=adapter), boundaries
+        )
+        assert actual.flatten().tolist() == expected
+
     @pytest.mark.parametrize("router_replay_train", [False, True])
     @pytest.mark.parametrize("fails", [False, True])
     def test_mimo_forward_arms_and_releases_router_replay(

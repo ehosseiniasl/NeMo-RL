@@ -25,6 +25,12 @@ never calls the replay hook, so config validation rejects
 `megatron_bridge` checkpoint carries its own value when the recipe omits the key,
 so model setup also rejects a checkpoint that turns fusion on.
 
+### MIMO policies
+
+Replay runs on language ranks. Routes follow the model's `PartitionAdapter`,
+including CP layout and padding. MIMO sequence parallelism is unsupported;
+set `policy.megatron_cfg.sequence_parallel: false`.
+
 ### vLLM generation
 
 When Router Replay is enabled with vLLM, NeMo RL configures rollout generation to return routed expert indices by setting `enable_return_routed_experts=True` in the vLLM kwargs. The generation payload is then carried through the normal rollout and policy data path as the `routed_experts` field.

@@ -870,12 +870,14 @@ class TestMIMORouterReplay:
         return w
 
     @pytest.mark.parametrize("language_rank", [True, False])
+    @pytest.mark.parametrize("enabled", [False, True])
     def test_mimo_train_replays_routes_on_language_ranks_only(
-        self, mock_module_symbols, language_rank
+        self, mock_module_symbols, language_rank, enabled
     ):
         from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 
         w = self._replay_worker(MIMO_LANGUAGE_MODULE_KEY if language_rank else "images")
+        w._router_replay_enabled = enabled
         with patch(
             f"{WORKER_MOD}.megatron_mimo_forward_backward", return_value=[]
         ) as schedule:
@@ -886,7 +888,7 @@ class TestMIMORouterReplay:
                 sequence_length=16,
             )
         kwargs = schedule.call_args.kwargs
-        assert kwargs["use_router_replay"] is language_rank
+        assert kwargs["use_router_replay"] is (language_rank and enabled)
         assert kwargs["router_replay_train"] is True
 
     def test_mimo_train_requires_routes_on_language_ranks(self, mock_module_symbols):
@@ -920,12 +922,13 @@ class TestMIMORouterReplay:
             raise _PastTheSchedule
 
         with (
+            torch.enable_grad(),
             patch(f"{WORKER_MOD}.megatron_mimo_forward_backward", side_effect=schedule),
             patch(f"{WORKER_MOD}.attach_media_token_validity_mask"),
             pytest.raises(_PastTheSchedule),
         ):
-            w._get_logprobs_mimo(
-                data=_routed_batch(),
+            w.get_logprobs(
+                data=_routed_batch() if require_router_replay else _fake_batch(),
                 micro_batch_size=4,
                 require_router_replay=require_router_replay,
                 num_microbatches=2,

@@ -96,6 +96,7 @@ from nemo_rl.models.megatron.router_replay import (
     set_router_replay_forward,
 )
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.utils.r3_trace import r3_trace_enabled, trace_router_replay_cp_layout
 from nemo_rl.utils.sequence_lengths import CpuIntTuple, to_cpu_int_tuple
 
 if TYPE_CHECKING:
@@ -1050,6 +1051,16 @@ def _mimo_local_routed_experts(
     )
     # [rows, local tokens, layers, topk]; index -1 reads the padding row.
     local_routes = torch.cat((flat_routes, padding_row))[local_index]
+    if r3_trace_enabled():
+        tokens = torch.cat((input_ids.reshape(-1), input_ids.new_zeros(1)))
+        trace_router_replay_cp_layout(
+            cp_layout=adapter.cfg.linear_cp_layout,
+            cp_rank=get_context_parallel_rank(),
+            cp_size=get_context_parallel_world_size(),
+            token_indices=local_index,
+            input_ids=tokens[local_index],
+            routed_experts=local_routes,
+        )
     if generated_mask is None:
         return local_routes, None
     flat_generated = generated_mask.reshape(-1).to(device=routes.device) > 0
