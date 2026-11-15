@@ -56,6 +56,9 @@ class MIMOSFTConfig(BaseModel):
     # its source checkpoint (T=1 for every checkpoint trained without it). Use this
     # block, not hf_config_overrides, which cannot add undeclared config keys.
     video_temporal_compression: Optional[VideoTemporalCompressionConfig] = None
+    # Receive the encoder outputs of a language replica on several of its ranks, not only
+    # on its leader (Bridge MegatronMIMOProvider.bridge_spread_fan_in; bitwise the same).
+    bridge_spread_fan_in: bool = False
 
 
 def resolve_mimo_sft_config(policy_config: Mapping[str, Any]) -> MIMOSFTConfig | None:
