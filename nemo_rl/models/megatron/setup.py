@@ -3560,6 +3560,7 @@ def configure_megatron_mimo(
         name: bool(getattr(standard_provider, "freeze_vision_projection", False))
         for name in encoder_module_names
     }
+    mimo_provider.bridge_spread_fan_in = mimo_config.bridge_spread_fan_in
 
     if policy_cfg["megatron_cfg"].get("freeze_moe_router"):
         mimo_provider.register_pre_wrap_hook(freeze_moe_router_weights)

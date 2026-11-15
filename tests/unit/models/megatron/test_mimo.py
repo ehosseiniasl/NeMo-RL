@@ -139,6 +139,7 @@ def test_mimo_config_validation_and_transport_do_not_import_backend(monkeypatch)
     config = Config.model_validate({"mimo": _mimo_config()})
     resolved = resolve_mimo_sft_config({"megatron_cfg": config.model_dump()})
     assert resolved is not None
+    assert resolved.bridge_spread_fan_in is False
     assert (
         pickle.loads(pickle.dumps(resolved)).parallelism
         == _mimo_config()["parallelism"]

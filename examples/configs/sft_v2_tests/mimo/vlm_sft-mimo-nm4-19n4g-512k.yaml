@@ -49,6 +49,7 @@ policy:
       muon_ns_batch_size: 32
     mimo:
       single_owner_loader: true
+      bridge_spread_fan_in: true
       parallelism:
         module_parallelisms:
           images:

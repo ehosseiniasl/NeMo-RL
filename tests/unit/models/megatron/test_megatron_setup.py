@@ -5948,6 +5948,52 @@ def test_mimo_encoder_media_split_checks_the_stack(
 
 
 @pytest.mark.mcore
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, False),
+        ({"bridge_spread_fan_in": False}, False),
+        ({"bridge_spread_fan_in": True}, True),
+    ],
+)
+def test_mimo_sft_forwards_bridge_spread_fan_in(options, expected) -> None:
+    """Omitted settings stay off; explicit settings reach the Bridge provider."""
+    from megatron.bridge.models.megatron_mimo import MegatronMIMOProvider
+
+    from nemo_rl.models.megatron.mimo import MIMOSFTConfig
+    from nemo_rl.models.megatron.setup import configure_megatron_mimo
+
+    parallelism = SimpleNamespace(
+        module_parallelisms={"language": SimpleNamespace(data_parallel_size=1)},
+        module_names=["language"],
+    )
+    parallelism.get_parallelism = lambda name: parallelism.module_parallelisms[name]
+    megatron_cfg = SimpleNamespace(
+        model=SimpleNamespace(build_mimo_modality_submodules_spec=MagicMock())
+    )
+    with (
+        patch(
+            "nemo_rl.models.megatron.setup.resolve_mimo_sft_config",
+            return_value=MIMOSFTConfig(parallelism={}, **options),
+        ),
+        patch(
+            "nemo_rl.models.megatron.setup.validate_mimo_parallelism",
+            return_value=parallelism,
+        ),
+        patch(
+            "megatron.bridge.models.megatron_mimo.MegatronMIMOProvider.from_standard_provider",
+            return_value=SimpleNamespace(),
+        ),
+        patch("megatron.bridge.training.config.megatron_mimo_runtime_config_update"),
+    ):
+        configure_megatron_mimo({"megatron_cfg": {}}, megatron_cfg, world_size=1)
+
+    assert megatron_cfg.model.bridge_spread_fan_in is expected
+    # The pinned Bridge must read the field; a plain attribute would be ignored.
+    assert "bridge_spread_fan_in" in MegatronMIMOProvider.__dataclass_fields__
+
+
+@pytest.mark.mcore
 def test_mimo_setup_registers_mistral_pretokenized_config_before_loading(monkeypatch):
     """Bridge loads the MIMO checkpoint, whose args pickle the pretokenized config."""
     from nemo_rl.models.megatron.setup import setup_mimo_model_and_optimizer
