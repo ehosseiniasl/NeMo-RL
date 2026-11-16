@@ -247,9 +247,9 @@ def create_local_venv_on_each_node(py_executable: str, venv_name: str) -> str:
             )
             # Launch one actor per node
             actors = [
-                _env_builder.options(placement_group=pg).remote(
-                    py_executable, venv_name, i, force_rebuild
-                )
+                _env_builder.options(
+                    placement_group=pg, placement_group_bundle_index=i
+                ).remote(py_executable, venv_name, i, force_rebuild)
                 for i, _ in enumerate(nodes)
             ]
             # Ensure setup runs on each node
