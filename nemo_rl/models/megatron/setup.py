@@ -2686,6 +2686,8 @@ def _create_megatron_config(
         ]
     if "nccl_comm_cfgs" in config["megatron_cfg"]:
         dist_cfg.nccl_comm_cfgs = config["megatron_cfg"]["nccl_comm_cfgs"]
+    if "gtp_remat_nccl_ub" in config["megatron_cfg"]:
+        dist_cfg.gtp_remat_nccl_ub = config["megatron_cfg"]["gtp_remat_nccl_ub"]
 
     # Omitted keys keep the Megatron Bridge defaults (automatic GC).
     manual_gc_kwargs = {

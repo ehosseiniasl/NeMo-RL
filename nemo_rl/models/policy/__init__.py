@@ -630,6 +630,10 @@ class MegatronConfig(TypedDict):
     # Per-group NCCL options keyed by Megatron-Core group name
     # (example: {"ep_dp": {"min_ctas": 16, "max_ctas": 32}}). Omitted: NCCL defaults.
     nccl_comm_cfgs: NotRequired[dict[str, dict[str, Any]]]
+    # Register the GTP wgrad reduce-scatter send buffers with an NCCL
+    # symmetric-memory pool on the dense GTP remat group. Needs nvcc at runtime.
+    # Omitted: the Megatron Bridge default (false).
+    gtp_remat_nccl_ub: NotRequired[bool]
     # False selects compact gradients with whole-matrix optimizer ownership.
     # Requires a layer-wise optimizer and use_distributed_optimizer=False.
     use_layer_wise_param_layout: NotRequired[bool]
