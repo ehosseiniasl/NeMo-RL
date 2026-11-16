@@ -3539,6 +3539,7 @@ class SingleControllerActor:
                             )
                         self._retune_lookahead_versions()
                         self._rollout_manager.set_weight_version(self._trainer_version)
+                        await self._collect_manual_gc_after_refit()
                         early_refit_done = True
                         log.info(
                             "PPO: step %d policy update/refit complete at version %d",
@@ -3845,6 +3846,7 @@ class SingleControllerActor:
                 if not early_refit_done:
                     self._retune_lookahead_versions()
                     self._rollout_manager.set_weight_version(self._trainer_version)
+                    await self._collect_manual_gc_after_refit()
                 step_metrics.update(
                     {
                         "evicted_stale_prompt_groups": evicted_stale_prompt_groups,
@@ -5341,6 +5343,16 @@ class SingleControllerActor:
         self._rollout_permitted.set()
         self._rollout_manager.resume_request_deadlines()
         return aborted_stale_inflight_groups
+
+    async def _collect_manual_gc_after_refit(self) -> None:
+        """Collect after publishing the rollout version, while generation runs."""
+        if self._master_config.policy.get("megatron_cfg", {}).get(
+            "manual_gc_after_refit"
+        ):
+            # Generation runs on separate GPUs. Await the trainer RPC so its
+            # GC cannot overlap the next training or checkpoint operation.
+            with self._timer.time("trainer_gc_after_refit"):
+                await asyncio.to_thread(self._trainer.collect_manual_gc)
 
     async def _value_stage(
         self, meta: KVBatchMeta, *, already_prepared: bool = False

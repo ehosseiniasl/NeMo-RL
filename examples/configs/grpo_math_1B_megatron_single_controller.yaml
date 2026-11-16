@@ -210,6 +210,8 @@ policy:
     enabled: false
   megatron_cfg:
     enabled: true
+    # With manual_gc=true, collect after refit while generation uses separate GPUs.
+    manual_gc_after_refit: false
 
   generation:
     # HTTP ports inherit the shared [3000, 4999) band from grpo_math_1B.yaml.

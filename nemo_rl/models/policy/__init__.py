@@ -651,6 +651,10 @@ class MegatronConfig(TypedDict):
     manual_gc: NotRequired[bool]
     # Updates between collections; must be > 0 when manual_gc is true.
     manual_gc_interval: NotRequired[int]
+    # Collect due manual GC after refit, while generation runs on separate GPUs.
+    # Multiple PPO updates before one refit share one collection.
+    # Requires SingleController and manual_gc=true; defaults to false.
+    manual_gc_after_refit: NotRequired[bool]
     # Enable grouped GEMM for MoE experts via CUTLASS. Significant throughput
     # gain when multiple experts are assigned per rank (num_local_experts > 1).
     # Requires TE >= 1.11.0 for FP8 and Ampere (sm_80) or newer.

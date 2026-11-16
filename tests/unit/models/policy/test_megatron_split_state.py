@@ -2810,6 +2810,19 @@ class TestManualGC:
         assert _run_split_updates(w, mock_gc, 1) == [2]
         assert w._manual_gc_steps == 1
 
+    def test_after_refit_collects_due_interval_once(self, mock_module_symbols, mock_gc):
+        w = _manual_gc_worker(interval=2)
+        w.cfg["megatron_cfg"]["manual_gc_after_refit"] = True
+        w.collect_manual_gc()  # Initial refit has no completed updates.
+        assert _run_split_updates(w, mock_gc, 1) == [1]
+        w.collect_manual_gc()  # Interval is not due yet.
+        assert mock_gc.collect.call_count == 1
+        assert _run_split_updates(w, mock_gc, 2) == [1, 1]
+        w.collect_manual_gc()  # Keep the due collection across later updates.
+        w.collect_manual_gc()  # A repeated refit must not collect twice.
+        assert mock_gc.collect.call_count == 2
+        assert not w._manual_gc_due
+
     @pytest.mark.parametrize("is_language_role", [True, False])
     @pytest.mark.parametrize("update_successful", [True, False])
     def test_mimo_roles_collect_after_the_same_completed_updates(

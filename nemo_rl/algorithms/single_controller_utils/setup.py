@@ -809,6 +809,7 @@ def _build_trainer(
         storage_unit_node_ids=storage_unit_node_ids,
         reserved_http_server_ports=reserved_http_server_ports,
         allow_mimo_sft=True,
+        allow_manual_gc_after_refit=True,
     )
     return trainer, time.perf_counter() - t0
 

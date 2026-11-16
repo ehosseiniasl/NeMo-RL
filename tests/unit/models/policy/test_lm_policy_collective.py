@@ -18,7 +18,8 @@ from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 
 
-def test_policy_waits_for_param_sync_before_refit(monkeypatch):
+@pytest.mark.parametrize("method", ["sync_params_before_refit", "collect_manual_gc"])
+def test_policy_waits_for_all_workers(monkeypatch, method):
     calls = []
     waited_for = []
 
@@ -31,10 +32,62 @@ def test_policy_waits_for_param_sync_before_refit(monkeypatch):
     policy = Policy.__new__(Policy)
     policy.worker_group = WorkerGroup()
 
-    policy.sync_params_before_refit()
+    getattr(policy, method)()
 
-    assert calls == [("sync_params_before_refit", {})]
+    assert calls == [(method, {})]
     assert waited_for == [["future"]]
+
+
+@pytest.mark.parametrize(
+    ("allow", "enabled", "manual_gc", "colocated", "after_refit", "accepted"),
+    [
+        pytest.param(True, True, True, False, True, True, id="valid-trainer"),
+        pytest.param(False, True, True, False, True, False, id="not-allowed"),
+        pytest.param(True, False, True, False, True, False, id="megatron-disabled"),
+        pytest.param(True, True, False, False, True, False, id="manual-gc-disabled"),
+        pytest.param(True, True, True, None, True, False, id="no-generation"),
+        pytest.param(True, True, True, True, True, False, id="colocated"),
+        pytest.param(False, True, True, False, False, True, id="option-false"),
+        pytest.param(False, True, True, False, None, True, id="option-unset"),
+    ],
+)
+def test_manual_gc_after_refit_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    allow: bool,
+    enabled: bool,
+    manual_gc: bool,
+    colocated: bool | None,
+    after_refit: bool | None,
+    accepted: bool,
+) -> None:
+    class PastGuard(Exception):
+        pass
+
+    def next_validator(_config: dict) -> None:
+        raise PastGuard
+
+    monkeypatch.setattr(
+        "nemo_rl.models.policy.lm_policy.validate_lora_refit_policy_config",
+        next_validator,
+    )
+    megatron_cfg = {"enabled": enabled, "manual_gc": manual_gc}
+    if after_refit is not None:
+        megatron_cfg["manual_gc_after_refit"] = after_refit
+    with pytest.raises(
+        PastGuard if accepted else ValueError,
+        match=None if accepted else "manual_gc_after_refit requires",
+    ):
+        Policy(
+            cluster=None,
+            tokenizer=None,
+            config={
+                "megatron_cfg": megatron_cfg,
+                "generation": (
+                    None if colocated is None else {"colocated": {"enabled": colocated}}
+                ),
+            },
+            allow_manual_gc_after_refit=allow,
+        )
 
 
 def _poll_policy(monkeypatch, worker_results):
