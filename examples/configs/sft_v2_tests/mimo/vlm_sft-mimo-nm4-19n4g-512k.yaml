@@ -29,6 +29,8 @@ policy:
     recompute_modules: []
     env_vars:
       NRL_DIST_TIMEOUT_MINUTES: '120'
+      # = OMP_NUM_THREADS: TransferQueue calls keep torch's thread count (no recompiles).
+      TQ_NUM_THREADS: ${policy.megatron_cfg.env_vars.OMP_NUM_THREADS}
       NCCL_NET_PLUGIN: none
       NVTE_CUTEDSL_FUSED_GROUPED_MLP: '1'
       NVTE_USE_CUTLASS_GROUPED_GEMM: '0'

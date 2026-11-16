@@ -2371,6 +2371,8 @@ class MegatronPolicyWorkerImpl(
         state = self._assert_step_open()
         if state.get("offloaded", False):
             raise RuntimeError("prepare_for_training must restore the offloaded step")
+        # A DataLoader pin thread sets the default to 1; new threads (autograd) must match this one.
+        torch.set_num_threads(torch.get_num_threads())
         if self.mimo_runtime is not None:
             self._train_mimo_microbatch_body(
                 state,

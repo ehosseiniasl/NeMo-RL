@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import threading
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -432,6 +433,34 @@ class TestAssertStepOpen:
         w = _make_worker(LossType.TOKEN_LEVEL)
         with pytest.raises(RuntimeError, match="no train step open"):
             w.finish_train_step()
+
+
+def test_train_microbatch_restores_default_thread_count(mock_module_symbols):
+    from nemo_rl.algorithms.loss.interfaces import LossType
+
+    def new_thread_count():
+        seen = []
+        t = threading.Thread(target=lambda: seen.append(torch.get_num_threads()))
+        t.start()
+        t.join()
+        return seen[0]
+
+    w = _make_worker(LossType.TOKEN_LEVEL)
+    w._assert_step_open = MagicMock(return_value={})
+    w.mimo_runtime = SimpleNamespace()
+    w._train_mimo_microbatch_body = MagicMock()
+    original = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        # Like a DataLoader pin-memory thread: sets the default for new threads to 1.
+        pin = threading.Thread(target=torch.set_num_threads, args=(1,))
+        pin.start()
+        pin.join()
+        assert new_thread_count() == 1
+        w.train_microbatch(None)
+        assert new_thread_count() == 2
+    finally:
+        torch.set_num_threads(original)
 
 
 # ── train_microbatch ─────────────────────────────────────────────────────
