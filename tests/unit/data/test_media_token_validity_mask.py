@@ -129,9 +129,22 @@ def test_capability_skips_chunks_whose_signature_cannot_be_read():
     )
 
 
-def test_image_counts_treats_a_batch_without_pixel_values_as_text_only():
+def test_image_counts_treats_a_batch_without_media_as_text_only():
     """No images anywhere is the case the mask exists for, not missing data."""
     assert image_counts_by_row({}, 3) == [0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "field", ["image_grid_thw", "video_grid_thw", "input_features"]
+)
+def test_other_media_without_pixels_keeps_model_placeholder_mask(field: str) -> None:
+    batch = {
+        "input_ids": torch.tensor([[TXT, IMG, TXT]]),
+        field: PackedTensor([torch.ones(1, 3)], dim_to_pack=0),
+    }
+    assert image_counts_by_row(batch, 1) is None
+    attach_media_token_validity_mask(batch, IMG)
+    assert "media_token_validity_mask" not in batch
 
 
 def test_image_counts_returns_none_for_unreadable_media():
@@ -156,6 +169,27 @@ def test_attach_sets_the_mask_for_a_text_row_that_spells_the_token():
         batch["media_token_validity_mask"],
         torch.tensor([[True, False, True]]),
     )
+
+
+def test_pixel_omission_preserves_image_and_text_placeholders():
+    batch = {
+        "input_ids": torch.tensor([[TXT, IMG], [TXT, IMG]]),
+        "pixel_values": PackedTensor([torch.ones(1, 3, 2, 2), None], dim_to_pack=0),
+        "imgs_sizes": PackedTensor([torch.tensor([[2, 2]]), None], dim_to_pack=0),
+    }
+    without_pixels = {
+        name: value for name, value in batch.items() if name != "pixel_values"
+    }
+    attach_media_token_validity_mask(batch, IMG)
+    attach_media_token_validity_mask(without_pixels, IMG)
+    torch.testing.assert_close(
+        without_pixels["media_token_validity_mask"],
+        batch["media_token_validity_mask"],
+    )
+    assert without_pixels["media_token_validity_mask"].tolist() == [
+        [True, True],
+        [True, False],
+    ]
 
 
 def test_attach_is_a_noop_without_a_media_token_id():

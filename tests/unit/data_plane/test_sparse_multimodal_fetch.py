@@ -3,6 +3,7 @@
 """Mixed-row reads through the real TransferQueue simple backend."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -22,7 +23,12 @@ from nemo_rl.experience.payload import pack_payload, record_to_train_batch
 from nemo_rl.experience.sync_rollout_actor import _flatten_rollout_message_log_for_tq
 
 
-def _write_rows(client, token_field="media_token_validity_mask", dense_tokens=True):
+def _write_rows(
+    client,
+    token_field="media_token_validity_mask",
+    dense_tokens=True,
+    pixel_field="pixel_values",
+):
     """Row 0 text, rows 1-2 image (row 2 also audio), row 3 audio only.
 
     Producers write per-token media fields on every row (zeros without
@@ -47,7 +53,7 @@ def _write_rows(client, token_field="media_token_validity_mask", dense_tokens=Tr
                 else torch.long,
             )
         if i in (1, 2):
-            media["pixel_values"] = PackedTensor(
+            media[pixel_field] = PackedTensor(
                 [torch.full((i, 3, 2, 2), float(i))], dim_to_pack=0
             )
             media["imgs_sizes"] = PackedTensor(
@@ -74,10 +80,11 @@ def _write_rows(client, token_field="media_token_validity_mask", dense_tokens=Tr
     return meta, originals
 
 
-def _read(client, meta, reader):
+def _read(client, meta, reader, *, reads_pixels=True):
     if reader == "driver":
         return read_columns(client, meta, meta.fields)
     worker = SimpleNamespace(
+        _reads_pixels=lambda: reads_pixels,
         _require_dp_client=lambda: client,
         _pad_value_dict=lambda: {},
         _forward_pad_seqlen=lambda meta: int(
@@ -86,6 +93,35 @@ def _read(client, meta, reader):
         _maybe_assemble_routed_experts=lambda meta, data: data,
     )
     return TQWorkerMixin._fetch(worker, meta, fetch_policy="independent")
+
+
+@pytest.mark.parametrize("pixel_field", ["pixel_values", "pixel_values_videos"])
+def test_language_fetch_omits_only_pixels(tq_client, monkeypatch, pixel_field):
+    meta, _ = _write_rows(tq_client, pixel_field=pixel_field)
+    fields = list(meta.fields)
+    try:
+        full = _read(tq_client, meta, "worker")
+        read = Mock(wraps=tq_client.get_samples)
+        monkeypatch.setattr(tq_client, "get_samples", read)
+        lean = _read(tq_client, meta, "worker", reads_pixels=False)
+        assert set(lean) == set(full) - {pixel_field}
+        assert meta.fields == fields
+        assert read.call_count > 0
+        assert all(
+            pixel_field not in call.kwargs["select_fields"]
+            for call in read.call_args_list
+        )
+        for name, value in lean.items():
+            if isinstance(value, PackedTensor):
+                assert (
+                    value.logical_segment_counts_by_row()
+                    == full[name].logical_segment_counts_by_row()
+                )
+                torch.testing.assert_close(value.as_tensor(), full[name].as_tensor())
+            else:
+                torch.testing.assert_close(value, full[name])
+    finally:
+        tq_client.clear_samples(None, meta.partition_id)
 
 
 @pytest.mark.parametrize("reader", ["driver", "worker"])

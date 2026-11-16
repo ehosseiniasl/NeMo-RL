@@ -25,7 +25,7 @@ from nemo_rl.data_plane.adapters.local import (
     materialize_local,
 )
 from nemo_rl.data_plane.interfaces import KVBatchMeta, LocalDataPlaneConfig
-from nemo_rl.data_plane.worker_mixin import _materialize_fetched
+from nemo_rl.data_plane.worker_mixin import TQWorkerMixin, _materialize_fetched
 
 
 def _client(*, max_partitions: int = 2) -> LocalDataPlaneClient:
@@ -85,6 +85,26 @@ def test_local_round_trip_preserves_tensor_and_packed_tensor_fields() -> None:
     assert pixels.logical_segment_counts_by_row() == [1, 1]
     assert torch.equal(pixels.tensors[0], torch.full((1, 2), 1.0))
     assert torch.equal(pixels.tensors[1], torch.full((2, 2), 2.0))
+
+
+@pytest.mark.parametrize("reads_pixels", [False, True])
+def test_worker_fetch_selects_local_pixels(
+    monkeypatch: pytest.MonkeyPatch, reads_pixels: bool
+) -> None:
+    client = _client()
+    _register(client)
+    meta = _put_multimodal_batch(client)
+    fields = list(meta.fields)
+    worker = TQWorkerMixin()
+    worker._dp_client = client
+    monkeypatch.setattr(worker, "_reads_pixels", lambda: reads_pixels)
+
+    batch = worker._fetch(meta, fetch_policy="independent", dp_aligned_seq_len=False)
+
+    assert ("pixel_values" in batch) is reads_pixels
+    assert meta.fields == fields
+    assert torch.equal(batch["input_ids"], torch.tensor([[1, 2, 0], [3, 4, 5]]))
+    assert batch["source_ids"] == ["source-a", "source-b"]
 
 
 def test_local_batch_builds_while_another_thread_compiles(
