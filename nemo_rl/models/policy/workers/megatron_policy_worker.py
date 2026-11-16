@@ -867,6 +867,7 @@ class MegatronPolicyWorkerImpl(
     # Set from megatron_cfg.keep_train_memory_on_gpu.
     _keep_train_memory_on_gpu: bool = False
     _setup_cache_released: bool = False
+    _manual_gc_due: bool = False
 
     def __repr__(self):
         """Customizes the actor's prefix in the Ray logs.
@@ -2883,6 +2884,21 @@ class MegatronPolicyWorkerImpl(
         gc.collect()
         torch.cuda.empty_cache()
         self._setup_cache_released = True
+
+    def _maybe_run_manual_gc(self) -> None:
+        """Count completed updates and defer due collections until refit if requested."""
+        if not self.cfg["megatron_cfg"].get("manual_gc_after_refit"):
+            super()._maybe_run_manual_gc()
+            return
+        if self._manual_gc_interval:
+            self._manual_gc_steps += 1
+            self._manual_gc_due |= self._manual_gc_steps % self._manual_gc_interval == 0
+
+    def collect_manual_gc(self) -> None:
+        """Collect due GC on the actor thread before the next trainer task."""
+        if self._manual_gc_due:
+            gc.collect()
+            self._manual_gc_due = False
 
     def _assemble_step_metrics(
         self,

@@ -2610,6 +2610,7 @@ def _train_pump_controller(*, sampler) -> object:
             num_prompts_per_step=2,
             max_num_steps=1,
         ),
+        policy={},
         # The pump's step epilogue reads the save triggers even when saving
         # is disabled.
         checkpointing=CheckpointingConfig.model_construct(
@@ -4724,6 +4725,38 @@ def test_streaming_ppo_dedicated_value_keeps_policy_resident(
         ("prepare_for_inference", True),
         ("finish_inference", True),
     ] * len(metas) + [("prepare_for_training", True), ("finish_training", True)]
+
+
+@pytest.mark.parametrize("mode", ["grpo", "streaming_ppo", "ppo"])
+def test_train_pump_collects_gc_after_rollout_version_is_published(monkeypatch, mode):
+    if mode == "streaming_ppo":
+        ctrl, _, calls = _streaming_ppo_controller(monkeypatch)
+    elif mode == "ppo":
+        ctrl, _, calls = _full_batch_ppo_controller(monkeypatch, policy_epochs=2)
+    else:
+        ctrl = _train_pump_controller(
+            sampler=_ChunkedSampler(_single_group_meta(), chunks=2)
+        )
+        calls = []
+        ctrl._sync_weights = AsyncMock(
+            side_effect=lambda **_: calls.append("refit") or 0
+        )
+        monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    ctrl._logger = MagicMock()
+    ctrl._master_config.policy["megatron_cfg"] = {"manual_gc_after_refit": True}
+
+    def collect():
+        ctrl._rollout_manager.set_weight_version.assert_called_once_with(1)
+        assert "weight_sync" not in ctrl._timer._start_times
+        assert "trainer_gc_after_refit" in ctrl._timer._start_times
+        assert calls.count("refit") == 1
+        calls.append("gc")
+
+    ctrl._trainer.collect_manual_gc = MagicMock(side_effect=collect)
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+    if mode != "grpo":
+        assert calls.index("gc") < calls.index("critic.prepare_for_training")
+    ctrl._trainer.collect_manual_gc.assert_called_once_with()
 
 
 @pytest.mark.parametrize("warmup", [False, True])

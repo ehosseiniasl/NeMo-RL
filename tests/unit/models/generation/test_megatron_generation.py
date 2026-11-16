@@ -323,6 +323,17 @@ def test_inference_optimized_rejects_explicit_generation_etp_above_one() -> None
 
 
 @pytest.mark.mcore
+def test_inference_config_drops_manual_gc_after_refit() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["megatron_cfg"]["manual_gc_after_refit"] = True
+    config["generation"]["mcore_generation_config"]["manual_gc_after_refit"] = True
+
+    merged = merged_inference_megatron_cfg(config)
+
+    assert "manual_gc_after_refit" not in merged
+
+
+@pytest.mark.mcore
 @pytest.mark.parametrize("refit_transport", [None, "mcore"])
 def test_megatron_generation_dispatches_refit_transport(refit_transport):
     generation = object.__new__(MegatronGeneration)

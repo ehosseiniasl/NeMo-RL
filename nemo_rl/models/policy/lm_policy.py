@@ -138,6 +138,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         is_refit_destination: bool = False,
         reserved_http_server_ports: Optional[dict[int, int]] = None,
         allow_mimo_sft: bool = False,
+        allow_manual_gc_after_refit: bool = False,
     ):
         self.debug_payload_metrics = False
         configured_extension_fqn = config.get("worker_extension_cls_fqn")
@@ -182,6 +183,20 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
         automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
+        if config.get("megatron_cfg", {}).get("manual_gc_after_refit"):
+            generation_config = config.get("generation")
+            if (
+                not allow_manual_gc_after_refit
+                or not megatron_enabled
+                or not config["megatron_cfg"].get("manual_gc")
+                or generation_config is None
+                or generation_config["colocated"]["enabled"]
+            ):
+                raise ValueError(
+                    "policy.megatron_cfg.manual_gc_after_refit requires "
+                    "SingleController, Megatron manual_gc=true, and "
+                    "policy.generation.colocated.enabled=false."
+                )
         validate_lora_refit_policy_config(config)
 
         mimo_config = resolve_mimo_sft_config(config) if megatron_enabled else None
@@ -1556,6 +1571,11 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
     def offload_before_refit(self) -> None:
         """Offload the optimizer and buffers to the CPU."""
         futures = self.worker_group.run_all_workers_single_data("offload_before_refit")
+        ray.get(futures)
+
+    def collect_manual_gc(self) -> None:
+        """Wait for due manual GC on every trainer after generation resumes."""
+        futures = self.worker_group.run_all_workers_single_data("collect_manual_gc")
         ray.get(futures)
 
     def offload_after_refit(self) -> None:
