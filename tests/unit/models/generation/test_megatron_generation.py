@@ -269,6 +269,20 @@ def test_non_native_refit_rejects_mcore_backend(refit_transport) -> None:
 
 
 @pytest.mark.mcore
+def test_generation_excludes_training_memory_settings() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["generation"]["colocated"]["enabled"] = False
+    config["megatron_cfg"].update(
+        keep_train_memory_on_gpu=True, non_torch_mem_reserve_gib=24
+    )
+
+    merged = merged_inference_megatron_cfg(config)
+
+    assert "keep_train_memory_on_gpu" not in merged
+    assert "non_torch_mem_reserve_gib" not in merged
+
+
+@pytest.mark.mcore
 def test_inference_optimized_pins_generation_etp_to_one() -> None:
     """Generation-side TP>1 must stay usable for MoE.
 

@@ -46,6 +46,7 @@ def packed_broadcast_producer(
     buffer_size_bytes: int | None = None,
     num_buffers: int | None = None,
     use_legacy_packing: bool = False,
+    alloc_on_current_stream: bool = False,
 ):
     """Broadcast a list of tensors in a packed manner.
 
@@ -58,6 +59,9 @@ def packed_broadcast_producer(
         num_buffers: number of alternating CUDA buffers. Uses the default when unset.
         use_legacy_packing: pack an oversized tensor with the ones before it, as
             vLLM's own consumer expects, instead of sending it in its own broadcast.
+        alloc_on_current_stream: allocate/export on the caller stream so later
+            policy work reuses its allocator pool. Broadcasts use side streams
+            with recorded buffer lifetimes and finish before return.
 
     Returns:
         None
@@ -73,6 +77,7 @@ def packed_broadcast_producer(
 
     num_buffers = get_num_buffers() if num_buffers is None else num_buffers
     streams = [torch.cuda.Stream() for _ in range(num_buffers)]
+    allocation_stream = torch.cuda.current_stream() if alloc_on_current_stream else None
     buffer_idx = 0
     pending_tensor = None
 
@@ -81,6 +86,15 @@ def packed_broadcast_producer(
     packed_tensors = [
         torch.empty(0, dtype=torch.uint8, device="cuda") for _ in range(num_buffers)
     ]
+
+    def broadcast_buffer(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        if allocation_stream is None:
+            group.broadcast(tensor, src=src)
+        else:
+            stream.wait_stream(allocation_stream)
+            tensor.record_stream(stream)
+            with torch.cuda.stream(stream):
+                group.broadcast(tensor, src=src)
 
     # The iterator is driven from alternating streams, but the work it enqueues
     # for one item (e.g. an FSDP2 all-gather whose completion ``full_tensor()``
@@ -91,6 +105,8 @@ def packed_broadcast_producer(
     # dependencies over to the new stream with an event recorded *before* the
     # previous broadcast is issued, so packing of buffer k+1 still overlaps the
     # broadcast of buffer k and no host synchronization is added.
+    # With caller-stream packing, broadcast_buffer's wait_stream already orders
+    # these exports; the carry-over event is redundant on that path.
     export_done: torch.cuda.Event | None = None
     while True:
         # Move to the next buffer
@@ -99,8 +115,10 @@ def packed_broadcast_producer(
         streams[buffer_idx].synchronize()
         if export_done is not None:
             streams[buffer_idx].wait_event(export_done)
-        # Start tasks for the new buffer in a new stream
-        with torch.cuda.stream(streams[buffer_idx]):  # type: ignore[arg-type]
+        packing_stream = (
+            allocation_stream if allocation_stream is not None else streams[buffer_idx]
+        )
+        with torch.cuda.stream(packing_stream):  # type: ignore[arg-type]
             try:
                 # Initialize the packing tensor list and sizes
                 packing_tensor_list[buffer_idx] = []
@@ -141,8 +159,8 @@ def packed_broadcast_producer(
                     else torch.cat(packing_tensor_list[buffer_idx], dim=0)
                 )
                 export_done = torch.cuda.Event()
-                export_done.record(streams[buffer_idx])
-                group.broadcast(packed_tensors[buffer_idx], src=src)
+                export_done.record(packing_stream)
+                broadcast_buffer(packed_tensors[buffer_idx], streams[buffer_idx])
                 if (
                     len(packing_tensor_list[buffer_idx]) == 1
                     and packing_tensor_sizes[buffer_idx] > target_packed_tensor_size
@@ -164,7 +182,7 @@ def packed_broadcast_producer(
                         if len(packing_tensor_list[buffer_idx]) == 1
                         else torch.cat(packing_tensor_list[buffer_idx], dim=0)
                     )
-                    group.broadcast(packed_tensors[buffer_idx], src=src)
+                    broadcast_buffer(packed_tensors[buffer_idx], streams[buffer_idx])
                 break
 
     # Join all packing/broadcast side streams before returning. Without this,
