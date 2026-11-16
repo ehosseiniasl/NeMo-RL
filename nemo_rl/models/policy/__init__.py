@@ -475,6 +475,16 @@ class MegatronConfig(TypedDict):
     # Optimizer steps between manual collections; must be a positive integer when
     # manual_gc is True (validated at worker setup).
     manual_gc_interval: NotRequired[int]
+    # Non-colocated generation only. Keeps gradient/optimizer storage on the GPU
+    # between updates and skips the per-phase allocator release and the
+    # per-refit gc.collect, overriding the optimizer offload options and
+    # empty_unused_memory_level; collection follows manual_gc. Requires
+    # non_torch_mem_reserve_gib. PPO policy offload is rejected.
+    keep_train_memory_on_gpu: NotRequired[bool]
+    # GiB of GPU memory that PyTorch may not use, left for NCCL and other
+    # non-PyTorch allocations. None (default) sets no cap. The cap does not
+    # guarantee that the workload fits.
+    non_torch_mem_reserve_gib: NotRequired[float | None]
     # When True, offload_after_refit skips rerunning the full offload_before_refit
     # pass (grad-buffer moves, cache clears, and a second gc.collect/empty_cache)
     # and only re-offloads the optimizer with a single allocator cleanup.

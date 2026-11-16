@@ -2853,3 +2853,108 @@ class TestManualGC:
             assert mock_gc.collect.call_count == 2
         mock_gc.disable.assert_called_once_with()
         assert w._manual_gc_steps == 1
+
+
+class TestKeepTrainMemoryOnGpu:
+    @pytest.mark.parametrize(
+        ("level", "keep_on_gpu", "min_level", "expected"),
+        [(1, False, 1, True), (1, True, 1, False), (1, False, 2, False)],
+    )
+    def test_cache_release_respects_keep_mode_and_level(
+        self, level, keep_on_gpu, min_level, expected
+    ):
+        w = TestPrepareForLpInference._worker()
+        w.cfg["megatron_cfg"]["empty_unused_memory_level"] = level
+        w._keep_train_memory_on_gpu = keep_on_gpu
+
+        assert w._empty_unused_memory(min_level) is expected
+
+    def test_options_are_checked_before_the_allocator_changes(self):
+        w = TestPrepareForLpInference._worker()
+        mcfg = w.cfg["megatron_cfg"]
+        with (
+            patch("torch.cuda.current_device", return_value=3),
+            patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(total_memory=80 * 1024**3),
+            ),
+            patch("torch.cuda.set_per_process_memory_fraction") as cap,
+        ):
+            # Both unset (the defaults) leave the allocator and offloads alone.
+            w._configure_train_memory()
+            mcfg["keep_train_memory_on_gpu"] = True
+            w.is_generation_colocated = True
+            with pytest.raises(ValueError, match="non-colocated"):
+                w._configure_train_memory()
+            w.is_generation_colocated = False
+            with pytest.raises(ValueError, match="requires megatron_cfg.non_torch"):
+                w._configure_train_memory()
+            for bad in (0, float("nan"), 80, True, "24"):
+                mcfg["non_torch_mem_reserve_gib"] = bad
+                with pytest.raises(ValueError, match="non_torch_mem_reserve_gib"):
+                    w._configure_train_memory()
+            cap.assert_not_called()
+            assert not w._keep_train_memory_on_gpu
+            # A reserve alone is only a cap.
+            mcfg["keep_train_memory_on_gpu"] = False
+            mcfg["non_torch_mem_reserve_gib"] = 24
+            w._configure_train_memory()
+            cap.assert_called_once_with(0.7, 3)
+            assert not w._keep_train_memory_on_gpu
+            mcfg["keep_train_memory_on_gpu"] = True
+            w._configure_train_memory()
+        assert w._keep_train_memory_on_gpu
+
+    def test_refit_and_logprob_keep_buffers_and_clear_setup_cache_once(self):
+        w = TestPrepareForLpInference._worker()
+        w._keep_train_memory_on_gpu = True
+        w.fp8_cfg = None
+        w.offload_optimizer_for_refit = True
+        w.finalize_async_save = MagicMock()
+        with (
+            patch("torch.randn"),
+            patch("torch.cuda.memory_allocated", return_value=0),
+            patch("torch.cuda.memory_reserved", return_value=0),
+            patch("torch.cuda.empty_cache") as release,
+        ):
+            w.offload_before_refit()
+            release.assert_not_called()
+            w.prepare_for_lp_inference()
+            w.prepare_for_lp_inference()
+        w.finalize_async_save.assert_called_once()
+        assert TestPrepareForLpInference._grad_offload_calls(w) == []
+        w.move_optimizer.assert_not_called()
+        release.assert_called_once()
+        assert w._setup_cache_released
+
+    def test_keep_on_gpu_rejects_both_policy_offload_paths(self):
+        w = TestPrepareForLpInference._worker()
+        w._keep_train_memory_on_gpu = True
+        w._assert_step_open = MagicMock()
+        w.finalize_async_save = MagicMock()
+        for offload in (w.pause_train_step_with_offloading, w.offload_after_refit):
+            with pytest.raises(
+                ValueError, match="incompatible with keep_train_memory_on_gpu"
+            ):
+                offload()
+        w._assert_step_open.assert_not_called()
+        w.finalize_async_save.assert_not_called()
+        w.move_model.assert_not_called()
+
+    def test_nccl_reshard_keeps_cache_and_packs_on_caller_stream(self):
+        w = TestPrepareForLpInference._worker()
+        w._keep_train_memory_on_gpu = True
+        w.nccl_reshard_refit_info = {"layer_names": [], "misc_meta": {"misc": object()}}
+        w._misc_conversion_tasks = []
+        w.model_update_group = object()
+        w._iter_params_with_optional_kv_scales = MagicMock(return_value=iter(()))
+        with (
+            patch("nemo_rl.distributed.refit_watchdog.sync_stream_within"),
+            patch("torch.cuda.current_stream"),
+            patch("torch.cuda.empty_cache") as release,
+            patch("torch.distributed.get_rank", return_value=1),
+            patch(f"{WORKER_MOD}.packed_broadcast_producer") as producer,
+        ):
+            w._nccl_reshard_refit()
+        release.assert_not_called()
+        assert producer.call_args.kwargs["alloc_on_current_stream"] is True

@@ -864,6 +864,9 @@ class MegatronPolicyWorkerImpl(
     _async_checkpoint_cuda_cache_active: bool = False
     # Completed save_checkpoint calls in this process (empty_cache_before_save).
     _num_checkpoint_saves: int = 0
+    # Set from megatron_cfg.keep_train_memory_on_gpu.
+    _keep_train_memory_on_gpu: bool = False
+    _setup_cache_released: bool = False
 
     def __repr__(self):
         """Customizes the actor's prefix in the Ray logs.
@@ -1174,6 +1177,9 @@ class MegatronPolicyWorkerImpl(
         )
         self.offload_optimizer_for_refit = runtime_config.offload_optimizer_for_refit
         self.is_generation_colocated = runtime_config.is_generation_colocated
+        self._keep_train_memory_on_gpu = False
+        self._setup_cache_released = False
+        self._configure_train_memory()
         self.final_padded_vocab_size = runtime_config.final_padded_vocab_size
         self.sampling_params = runtime_config.sampling_params
 
@@ -1820,7 +1826,7 @@ class MegatronPolicyWorkerImpl(
                 self._set_moe_grad_scale_func(None)  # pragma: no cover
 
                 # Empty unused memory.
-                if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+                if self._empty_unused_memory(1):
                     torch.cuda.empty_cache()
 
                 if _uses_in_loss_seq_filter(loss_fn):
@@ -1891,7 +1897,7 @@ class MegatronPolicyWorkerImpl(
                 warn_if_inf_grad_norm(grad_norm)
 
                 # Empty unused memory.
-                if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 2:
+                if self._empty_unused_memory(2):
                     torch.cuda.empty_cache()
 
                 if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
@@ -2756,7 +2762,7 @@ class MegatronPolicyWorkerImpl(
         self._add_step_phase("fwd_bwd", time.monotonic() - fwd_bwd_started)
 
         empty_cache_started = time.monotonic()
-        if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+        if self._empty_unused_memory(1):
             torch.cuda.empty_cache()
         self._add_step_phase("empty_cache", time.monotonic() - empty_cache_started)
         self._log_gpu_mem("chunk_exit")
@@ -2825,6 +2831,57 @@ class MegatronPolicyWorkerImpl(
         self._maybe_run_manual_gc()
         return result
 
+    def _configure_train_memory(self) -> None:
+        """Apply keep_train_memory_on_gpu and non_torch_mem_reserve_gib."""
+        keep_on_gpu = bool(self.cfg["megatron_cfg"].get("keep_train_memory_on_gpu"))
+        reserve_gib = self.cfg["megatron_cfg"].get("non_torch_mem_reserve_gib")
+        if keep_on_gpu and self.is_generation_colocated:
+            raise ValueError(
+                "megatron_cfg.keep_train_memory_on_gpu needs non-colocated "
+                "generation: a colocated engine needs the memory that this mode "
+                "keeps mapped."
+            )
+        if keep_on_gpu and reserve_gib is None:
+            raise ValueError(
+                "megatron_cfg.keep_train_memory_on_gpu requires "
+                "megatron_cfg.non_torch_mem_reserve_gib: without a cap, the PyTorch "
+                "cache can take the memory that NCCL needs."
+            )
+        if reserve_gib is not None:
+            if (
+                isinstance(reserve_gib, bool)
+                or not isinstance(reserve_gib, (int, float))
+                or not 0 < reserve_gib < float("inf")
+            ):
+                raise ValueError(
+                    "megatron_cfg.non_torch_mem_reserve_gib must be a positive, "
+                    f"finite number of GiB, got {reserve_gib!r}."
+                )
+            device = torch.cuda.current_device()
+            total = torch.cuda.get_device_properties(device).total_memory
+            cap = total - int(reserve_gib * 1024**3)
+            if cap <= 0:
+                raise ValueError(
+                    "megatron_cfg.non_torch_mem_reserve_gib exceeds device memory"
+                )
+            torch.cuda.set_per_process_memory_fraction(cap / total, device)
+        self._keep_train_memory_on_gpu = keep_on_gpu
+
+    def _empty_unused_memory(self, min_level: int) -> bool:
+        """Whether a per-step release at ``min_level`` runs; never when kept on GPU."""
+        return (
+            not self._keep_train_memory_on_gpu
+            and self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= min_level
+        )
+
+    def _release_setup_cache_once(self) -> None:
+        """Release setup/refit scratch once before the first policy forward."""
+        if not self._keep_train_memory_on_gpu or self._setup_cache_released:
+            return
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._setup_cache_released = True
+
     def _assemble_step_metrics(
         self,
         *,
@@ -2834,7 +2891,7 @@ class MegatronPolicyWorkerImpl(
         state: dict[str, Any],
     ) -> dict[str, Any]:
         """Apply common finish-step cleanup and build the worker result."""
-        if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 2:
+        if self._empty_unused_memory(2):
             torch.cuda.empty_cache()
         if grad_norm is not None:
             warn_if_inf_grad_norm(grad_norm)
@@ -4071,7 +4128,7 @@ class MegatronPolicyWorkerImpl(
                 raise_if_key_missing=True,
             )
 
-            if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+            if self._empty_unused_memory(1):
                 gc.collect()
                 torch.cuda.empty_cache()
 
@@ -4103,7 +4160,7 @@ class MegatronPolicyWorkerImpl(
                 raise_if_key_missing=True,
             )
 
-            if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+            if self._empty_unused_memory(1):
                 gc.collect()
                 torch.cuda.empty_cache()
 
@@ -5174,6 +5231,7 @@ class MegatronPolicyWorkerImpl(
             group=self.model_update_group,
             src=0,
             post_iter_func=lambda x: x[1],
+            alloc_on_current_stream=self._keep_train_memory_on_gpu,
             buffer_size_bytes=buffer_size_bytes,
             num_buffers=num_buffers,
             use_legacy_packing=use_legacy_packing,
@@ -5229,6 +5287,7 @@ class MegatronPolicyWorkerImpl(
             group=self.model_update_group,
             src=0,
             post_iter_func=lambda x: x[1],
+            alloc_on_current_stream=self._keep_train_memory_on_gpu,
             buffer_size_bytes=buffer_size_bytes,
             num_buffers=num_buffers,
         )
@@ -5837,7 +5896,10 @@ class MegatronPolicyWorkerImpl(
                 f"the bulk parameter transfer (generation layout {idx})",
             )
         # TRT-LLM reuses cached allocations for the following misc broadcast.
-        if not self._refit_is_trtllm_nccl_reshard():
+        if (
+            not self._refit_is_trtllm_nccl_reshard()
+            and not self._keep_train_memory_on_gpu
+        ):
             torch.cuda.empty_cache()
         misc_t0 = time.perf_counter()
         self._broadcast_misc_params_packed(kv_scales=kv_scales)
@@ -5965,6 +6027,7 @@ class MegatronPolicyWorkerImpl(
             group=self.model_update_group,
             src=0,
             post_iter_func=lambda x: x[1].contiguous(),
+            alloc_on_current_stream=self._keep_train_memory_on_gpu,
         )
 
     def prepare_for_lp_inference(self, keep_train_buffers: bool = False) -> None:
@@ -6023,8 +6086,9 @@ class MegatronPolicyWorkerImpl(
             # masters before a logprob forward gathers parameters from it.
             self._copy_main_params_to_param_buffer(zero_grad_buffer=True)
         self.model.eval()
+        keep_on_gpu = self._keep_train_memory_on_gpu
 
-        if not keep_train_buffers and not uses_mxfp8_shared_buffer:
+        if not keep_train_buffers and not uses_mxfp8_shared_buffer and not keep_on_gpu:
             # offload grads to cpu
             self.model = self.move_model(
                 self.model, "cpu", move_params=False, move_grads=True
@@ -6034,6 +6098,7 @@ class MegatronPolicyWorkerImpl(
         torch.randn(1).cuda()  # wake up torch allocator
         if (
             not keep_train_buffers
+            and not keep_on_gpu
             and hasattr(self, "optimizer")
             and self.optimizer is not None
             and not self.optimizer_cpu_offload
@@ -6045,8 +6110,11 @@ class MegatronPolicyWorkerImpl(
         # follow the configured offload policy here too.
         self._release_opd_full_teacher_lm_head()
 
-        gc.collect()
-        torch.cuda.empty_cache()
+        if keep_on_gpu:
+            self._release_setup_cache_once()
+        else:
+            gc.collect()
+            torch.cuda.empty_cache()
         self._log_gpu_mem("lp_prep_exit")
 
     def _build_colocated_inference_model(self, config: PolicyConfig) -> None:
@@ -6087,6 +6155,10 @@ class MegatronPolicyWorkerImpl(
         Pending dense/expert gradients stay on GPU. Counts, metrics and disabled
         reduction hooks are preserved until ``prepare_for_training`` resumes it.
         """
+        if self._keep_train_memory_on_gpu:
+            raise ValueError(
+                "PPO streaming offload is incompatible with keep_train_memory_on_gpu"
+            )
         state = self._assert_step_open()
         if state.get("offloaded", False):
             raise RuntimeError("the open train step is already offloaded")
@@ -6117,6 +6189,7 @@ class MegatronPolicyWorkerImpl(
         torch.cuda.empty_cache()
 
     def prepare_for_training(self, *args, **kwargs):
+        self._release_setup_cache_once()
         # onload models and optimizer state to cuda
         self.model = self.move_model(
             self.model, "cuda", move_grads=True, move_params=True
@@ -6139,7 +6212,7 @@ class MegatronPolicyWorkerImpl(
         if self._train_step_state is not None:
             self._train_step_state["offloaded"] = False
 
-        if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+        if self._empty_unused_memory(1):
             torch.cuda.empty_cache()
         # The interval peak reported here covers the logprob phase and the
         # grad/optimizer onload, which is the figure that decides whether keeping
@@ -6303,7 +6376,7 @@ class MegatronPolicyWorkerImpl(
             self.model,
             "cpu",
             move_params=False,
-            move_grads=not keep_shared_buffer,
+            move_grads=not keep_shared_buffer and not self._keep_train_memory_on_gpu,
         )
 
         # When True, clear Transformer Engine's per-module _fp8_workspaces scratch
@@ -6320,12 +6393,14 @@ class MegatronPolicyWorkerImpl(
             hasattr(self, "optimizer")
             and self.optimizer is not None
             and not self.optimizer_cpu_offload
+            and not self._keep_train_memory_on_gpu
             and self.offload_optimizer_for_refit
         ):
             self.move_optimizer("cpu")
 
-        gc.collect()
-        torch.cuda.empty_cache()
+        if not self._keep_train_memory_on_gpu:
+            gc.collect()
+            torch.cuda.empty_cache()
 
         # Print memory stats after offloading
         allocated = torch.cuda.memory_allocated() / (1024**3)  # Convert to GB
@@ -6338,6 +6413,11 @@ class MegatronPolicyWorkerImpl(
     @wrap_with_nvtx_name("megatron_policy_worker/offload_after_refit")
     def offload_after_refit(self):
         """Offload as much as possible on the CPU."""
+        if self._keep_train_memory_on_gpu:
+            raise ValueError(
+                "Offloading policy memory for a PPO critic is incompatible with "
+                "keep_train_memory_on_gpu"
+            )
         # Finalize before replacing model-buffer storage. With cached NVRx async
         # saves, the persistent writer otherwise retains CUDA IPC handles to the
         # old storage after the model is moved to CPU.

@@ -242,6 +242,11 @@ policy:
     # together every manual_gc_interval optimizer steps (a positive integer).
     manual_gc: false
     manual_gc_interval: 10
+    # Non-colocated only. Keep grads and optimizer state on the GPU between updates and
+    # skip the per-phase cache release; GC then follows manual_gc. Needs non_torch_mem_reserve_gib.
+    keep_train_memory_on_gpu: false
+    # GiB that PyTorch may not use, left for NCCL and other memory. null: no cap.
+    non_torch_mem_reserve_gib: null
     activation_checkpointing: false
     # Clear the RoPE cache and MoE dispatcher tensors after training; see MegatronConfig.
     clear_memory_caches_before_refit: false

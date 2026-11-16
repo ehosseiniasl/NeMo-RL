@@ -214,6 +214,9 @@ def merged_inference_megatron_cfg(policy_config: PolicyConfig) -> dict[str, Any]
         "activation_checkpointing": False,
         "context_parallel_size": 1,
     }
+    # These memory settings apply only to the training workers.
+    merged.pop("keep_train_memory_on_gpu", None)
+    merged.pop("non_torch_mem_reserve_gib", None)
     # inference_optimized layers hard-require SP with TP>1. Raise with the
     # config key: the colocated build bypasses validate_and_set_config, so this
     # merge is the only spot the inference cfg gets a named error instead of a

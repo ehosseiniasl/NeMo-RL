@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -167,13 +168,23 @@ def test_packed_broadcast_consumer_closes_abandoned_lazy_batches(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-@pytest.mark.parametrize("return_iterator", [False, True])
 @pytest.mark.parametrize(
-    ("producer_num_buffers", "consumer_num_buffers"),
-    [(None, None), (2, 1)],
+    (
+        "producer_num_buffers",
+        "consumer_num_buffers",
+        "return_iterator",
+        "alloc_on_current_stream",
+    ),
+    [
+        (None, None, False, False),
+        (None, None, True, False),
+        (2, 1, False, False),
+        (2, 1, True, False),
+        (2, 1, True, True),
+    ],
 )
 def test_packed_broadcast_producer_consumer_roundtrip(
-    producer_num_buffers, consumer_num_buffers, return_iterator
+    producer_num_buffers, consumer_num_buffers, return_iterator, alloc_on_current_stream
 ):
     """Test that producer and consumer work together correctly."""
     # Create mock parameters
@@ -201,6 +212,7 @@ def test_packed_broadcast_producer_consumer_roundtrip(
             src=0,
             post_iter_func=post_iter_func,
             num_buffers=producer_num_buffers,
+            alloc_on_current_stream=alloc_on_current_stream,
         )
 
         # Now test consumer with the broadcasted tensors
@@ -459,3 +471,30 @@ def test_packed_broadcast_producer_carries_export_dependency_across_streams(
             "next buffer's stream did not wait on an export event recorded on the "
             "previous stream before the previous broadcast"
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_caller_stream_producer_reuses_reserved_memory_on_second_call():
+    """Fresh broadcast streams must not create another cached packing pool."""
+    if torch.cuda.get_allocator_backend() != "native":
+        pytest.skip("Caller-stream reuse targets the native caching allocator")
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    params = [
+        torch.randn(size, device="cuda")
+        for size in (300_000, 1_000_000, 5, 2_000_000, 700)
+    ]
+    group = SimpleNamespace(broadcast=lambda tensor, src: None)
+    reserved = []
+    for _ in range(2):
+        packed_broadcast_producer(
+            iter(params),
+            group,
+            0,
+            lambda tensor: tensor * 1,
+            buffer_size_bytes=4 * 1024**2,
+            num_buffers=2,
+            alloc_on_current_stream=True,
+        )
+        reserved.append(torch.cuda.memory_reserved())
+    assert reserved[1] == reserved[0]
