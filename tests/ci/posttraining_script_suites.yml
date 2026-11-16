@@ -1,4 +1,6 @@
 schema_version: 1
+# Per-test timeout_minutes is a positive integer Slurm wall-time override.
+# Omitting it preserves the launcher's default.
 suites:
   nt4_nightly:
     posttraining_repo: https://gitlab-master.nvidia.com/post-training/pipeline.git
@@ -83,9 +85,13 @@ suites:
     tests:
       - name: nt4_clevr_5n_mimo_dense_sft
         script: SFT/scripts/nm4_ci/launch_nt4_clevr_5n_mimo_dense_sft.sh
+        timeout_minutes: 30
       - name: nt4_clevr_5n_mimo_sparse_sft
         script: SFT/scripts/nm4_ci/launch_nt4_clevr_5n_mimo_sparse_sft.sh
+        timeout_minutes: 30
       - name: nt4_clevr_9n_mimo_dense_rl
         script: RLVR/scripts/nm4_ci/launch_nt4_clevr_9n_mimo_dense_rl.sh
+        timeout_minutes: 45
       - name: nt4_clevr_9n_mimo_sparse_rl
         script: RLVR/scripts/nm4_ci/launch_nt4_clevr_9n_mimo_sparse_rl.sh
+        timeout_minutes: 45

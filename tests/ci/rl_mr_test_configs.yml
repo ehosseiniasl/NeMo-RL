@@ -3,7 +3,7 @@ configs:
   - name: rl_mr_unit_model
     test_type: unit
     group: model
-    timeout_minutes: 90
+    timeout_minutes: 75
     gpus_per_script: 4
     max_concurrent_scripts: 1
     scripts:
@@ -12,7 +12,7 @@ configs:
   - name: rl_mr_unit_data
     test_type: unit
     group: data
-    timeout_minutes: 60
+    timeout_minutes: 15
     gpus_per_script: 4
     max_concurrent_scripts: 1
     scripts:
@@ -21,7 +21,7 @@ configs:
   - name: rl_mr_unit_other
     test_type: unit
     group: other
-    timeout_minutes: 60
+    timeout_minutes: 30
     gpus_per_script: 4
     max_concurrent_scripts: 1
     scripts:
@@ -29,7 +29,7 @@ configs:
 
   - name: rl_mr_functional_singlecontroller_1
     test_type: functional
-    timeout_minutes: 60
+    timeout_minutes: 40
     gpus_per_script: 4
     max_concurrent_scripts: 1
     scripts:
@@ -37,7 +37,7 @@ configs:
 
   - name: rl_mr_functional_singlecontroller_2
     test_type: functional
-    timeout_minutes: 60
+    timeout_minutes: 25
     gpus_per_script: 4
     max_concurrent_scripts: 1
     scripts:
@@ -45,7 +45,7 @@ configs:
 
   - name: rl_mr_functional_singlecontroller_3
     test_type: functional
-    timeout_minutes: 90
+    timeout_minutes: 45
     gpus_per_script: 4
     max_concurrent_scripts: 1
     scripts:
