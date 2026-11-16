@@ -4003,6 +4003,14 @@ class TestCreateMegatronConfigGlooProcessGroups:
 
         assert dist_config.nccl_comm_cfgs == cfgs
 
+    def test_gtp_remat_nccl_ub_reaches_the_dist_config(self):
+        """gtp_remat_nccl_ub reaches the dist config."""
+        dist_config = self._dist_config_passed_to_container(
+            self._config(gtp_remat_nccl_ub=True)
+        )
+
+        assert dist_config.gtp_remat_nccl_ub is True
+
 
 @pytest.mark.mcore
 class TestDistributedTimeoutMinutes:

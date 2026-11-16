@@ -176,6 +176,8 @@ policy:
     # manual_gc_interval training updates on all ranks (> 0 when enabled).
     manual_gc: false
     manual_gc_interval: 100
+    # Register the GTP wgrad reduce-scatter send buffers with NCCL symmetric memory.
+    gtp_remat_nccl_ub: false
     gradient_accumulation_fusion: false
     use_fused_weighted_squared_relu: false
 
