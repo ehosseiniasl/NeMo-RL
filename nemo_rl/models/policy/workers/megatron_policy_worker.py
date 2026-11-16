@@ -3469,6 +3469,13 @@ class MegatronPolicyWorkerImpl(
         result = BatchedDataDict[LogprobOutputSpec](logprobs=cpu_logprobs)
         return result
 
+    def _reads_pixels(self) -> bool:
+        """MIMO language ranks receive media embeddings from the encoder."""
+        return (
+            self.mimo_runtime is None
+            or self.mimo_runtime.active_module_name != MIMO_LANGUAGE_MODULE_KEY
+        )
+
     def _holds_logprob_vocabulary(self) -> bool:
         """Only the MIMO language ranks have logprobs to write back."""
         if self.mimo_runtime is None:

@@ -129,6 +129,13 @@ Only the replica-group leader reads from TQ; it broadcasts the batch unpadded, o
 
 ---
 
+## Pixel reads
+
+MIMO language ranks skip image and video pixel reads because they receive media
+embeddings from the encoder. Encoder ranks still read pixels. Image geometry
+supplies the row counts needed for media-token masks. Token data and caller
+metadata stay intact. No configuration is needed.
+
 ## `KVBatchMeta`
 
 The receipt for a put. `meta.fields` is only what was written by *this* put, not the partition-wide schema. See `interfaces.py` for the ABC.

@@ -38,6 +38,7 @@ from nemo_rl.data.multimodal_utils import (
     MULTIMODAL_CONTENT_TYPES,
     PACKED_MULTIMODAL_FIELDS,
     PER_TOKEN_MULTIMODAL_FIELDS,
+    PIXEL_PAYLOAD_FIELDS,
     VLLM_PROMPT_KEYS,
     PackedTensor,
 )
@@ -153,8 +154,6 @@ def _select_nested_rows(
 
 
 class BatchedDataDict(UserDict, Generic[DictT]):
-    _PIXEL_DTYPE_CAST_KEYS = frozenset({"pixel_values", "pixel_values_videos"})
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -222,7 +221,7 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                 # In-memory PackedTensor (or a per-token field a caller
                 # happened to wrap; matches the pre-refactor behavior of
                 # unwrapping via as_tensor).
-                if pixel_dtype is not None and k in self._PIXEL_DTYPE_CAST_KEYS:
+                if pixel_dtype is not None and k in PIXEL_PAYLOAD_FIELDS:
                     v = v.to_dtype(pixel_dtype)
                 preprocess_mode = pixel_preprocess_mode if k == "pixel_values" else None
                 # Sizes follow the same logical rows as pixels through packing,

@@ -1390,6 +1390,26 @@ def test_model_cp_slicing_accepts_data_plane_setup():
     assert worker._dp_client is client
 
 
+@pytest.mark.parametrize(
+    "role,reads_pixels",
+    [
+        (None, True),
+        ("encoder", True),
+        ("language", False),
+    ],
+)
+def test_pixel_reads_follow_mimo_role(role, reads_pixels):
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = (
+        None if role is None else SimpleNamespace(active_module_name=role)
+    )
+    assert worker._reads_pixels() is reads_pixels
+
+
 def _opd_full_teacher_worker(model_config):
     """A teacher double whose only live attribute is its model config.
 

@@ -247,12 +247,13 @@ HOST_MULTIMODAL_FIELDS = frozenset(
     }
 )
 
+PIXEL_PAYLOAD_FIELDS = frozenset({"pixel_values", "pixel_values_videos"})
+
 # Packed per-sample: jagged. ``PackedTensor`` in-memory; a single
 # ``torch.nested`` value on the wire, whose rows carry their own shapes.
 PACKED_MULTIMODAL_FIELDS = frozenset(
     {
-        "pixel_values",
-        "pixel_values_videos",
+        *PIXEL_PAYLOAD_FIELDS,
         "image_grid_thw",
         "video_grid_thw",
         "second_per_grid_ts",  # transformers 4.x spelling; kept for old pins
@@ -2307,14 +2308,18 @@ def image_counts_by_row(batch: Any, num_rows: int) -> Optional[list[int]]:
     so the caller leaves the model's own derivation alone rather than guessing a
     count and masking against it.
     """
-    pixel_values = batch.get("pixel_values", None)
-    if pixel_values is None:
-        # A text-only batch genuinely has no images anywhere, which is exactly
-        # the case the mask exists for -- not a missing-data case.
+    images = batch.get("pixel_values")
+    if images is None:
+        # MIMO language ranks can fetch image geometry without pixel payloads.
+        images = batch.get("imgs_sizes")
+    if images is None:
+        if any(batch.get(field) is not None for field in PACKED_MULTIMODAL_FIELDS):
+            return None
+        # Only a batch without packed media can be treated as text-only.
         return [0] * num_rows
-    if not isinstance(pixel_values, PackedTensor):
+    if not isinstance(images, PackedTensor):
         return None
-    counts = pixel_values.logical_segment_counts_by_row()
+    counts = images.logical_segment_counts_by_row()
     return counts if len(counts) == num_rows else None
 
 

@@ -33,13 +33,14 @@ import logging
 import os
 import time
 from collections import Counter
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import numpy as np
 import torch
 
 from nemo_rl.data.llm_message_utils import attach_message_log_view
-from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.multimodal_utils import PIXEL_PAYLOAD_FIELDS, PackedTensor
 from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
 from nemo_rl.data_plane.codec import pad_batch
 from nemo_rl.data_plane.column_io import fetch_columns
@@ -617,6 +618,13 @@ class TQWorkerMixin:
 
         from nemo_rl.data_plane.adapters.local import is_local_batch_meta
 
+        if not self._reads_pixels() and meta.fields is not None:
+            meta = replace(
+                meta,
+                fields=[
+                    name for name in meta.fields if name not in PIXEL_PAYLOAD_FIELDS
+                ],
+            )
         pad_value_dict = self._pad_value_dict()
         replica_group = (
             self._get_replica_group()
@@ -729,6 +737,10 @@ class TQWorkerMixin:
         if preprocess is not None:
             data = preprocess(self, data)
         return data
+
+    def _reads_pixels(self) -> bool:
+        """Return whether this rank needs pixel columns."""
+        return True
 
     def _fetch_route_fragments(
         self,
