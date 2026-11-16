@@ -571,6 +571,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     num_advantage_workers: NonNegativeInt = 0
     # Collect controller cycles at refit boundaries instead of during rollouts.
     controller_manual_gc: bool = False
+    # Plain GRPO only: transfer one clipped value per sample. Default: disabled.
+    compact_advantages: bool = False
 
     @model_validator(mode="after")
     def _reject_renamed_blocks(self) -> "AsyncRLConfig":
@@ -2369,6 +2371,15 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         opd_module.assert_prev_logprobs_available(master_config)
         opd_module.assert_trust_region_supported(master_config)
         _validate_opd_full_config(master_config, opd_config)
+    if async_config.compact_advantages and (
+        algo_cfg.adv_estimator.name != "grpo"
+        or penalties_enabled
+        or token_capture_config.forest_training
+    ):
+        raise ValueError(
+            "async_rl.compact_advantages requires plain GRPO without message-level "
+            "advantage penalties or token_capture.forest_training"
+        )
 
     if (
         reference_policy_kl_penalty == 0

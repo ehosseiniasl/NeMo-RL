@@ -53,6 +53,8 @@ SAMPLE_MASK = "sample_mask"
 MASK_SAMPLE = "mask_sample"
 TRUNCATED = "truncated"
 META_IDX = "meta_idx"
+# One clipped GRPO advantage per sample; workers expand it before packing.
+SAMPLE_ADVANTAGES = "sample_advantages"
 
 # Token-aligned message-violation fields consumed by SingleController advantages.
 INVALID_TOOL_CALL_MASK = "invalid_tool_call_mask"
@@ -94,6 +96,7 @@ OPD_FULL_TEACHER_INDEX_FIELD = "opd_full_teacher_index"
 # TransferQueue's lazy field-name registration race.
 SC_ROLLOUT_SCHEMA_FIELDS = (
     *DP_TRAIN_FIELDS,
+    SAMPLE_ADVANTAGES,
     MASK_SAMPLE,
     TRUNCATED,
     "prompt_ids_for_adv",

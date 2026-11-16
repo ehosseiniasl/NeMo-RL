@@ -80,7 +80,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
-from nemo_rl.data_plane.schema import INPUT_IDS, INPUT_LENGTHS
+from nemo_rl.data_plane.schema import INPUT_IDS, INPUT_LENGTHS, SAMPLE_ADVANTAGES
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 if TYPE_CHECKING:
@@ -101,6 +101,7 @@ class AdvantageStageConfig:
     teacher_logprobs_required: bool
     opd_full_enabled: bool
     message_level_advantage_penalties_enabled: bool
+    compact_advantages: bool
     shardable: bool
     # Where the per-step training dump writes, or None when it is disabled.
     # The stage owns the dump because it is the only place that still holds
@@ -152,6 +153,7 @@ class AdvantageStageConfig:
                 algo_cfg.invalid_tool_call_advantage is not None
                 or algo_cfg.malformed_thinking_advantage is not None
             ),
+            compact_advantages=master_config.async_rl.compact_advantages,
             shardable=not create_advantage_estimator(
                 algo_cfg.adv_estimator, loss_cfg
             ).requires_global_batch,
@@ -359,6 +361,16 @@ class AdvantageComputer:
         ):
             raise ValueError(
                 "Forest logical owners require the standard GRPO estimator"
+            )
+        if cfg.compact_advantages and (
+            logical
+            or cfg.is_ppo
+            or cfg.message_level_advantage_penalties_enabled
+            or not isinstance(self._advantage_estimator, GRPOAdvantageEstimator)
+        ):
+            raise ValueError(
+                "async_rl.compact_advantages requires the GRPO estimator without "
+                "Forest owners or message-level advantage penalties"
             )
         input_fields = cfg.input_fields()
         if logical and adv_cfg.prompt_ids_field not in input_fields:
@@ -686,9 +698,15 @@ class AdvantageComputer:
         # OPD accumulates its statistics from the estimator output above. The
         # ordinary advantage metrics and policy training use the clipped values,
         # matching the legacy paths.
+        sample_advantages = None
         if not cfg.is_ppo and owner_batch is None:
             assert isinstance(cfg.algo, GRPOConfig)
-            advantages = _clip_grpo_advantages(advantages, cfg.algo)
+            if cfg.compact_advantages:
+                # GRPO gives every token of a row the same advantage.
+                sample_advantages = _clip_grpo_advantages(advantages[:, 0], cfg.algo)
+                advantages = sample_advantages.unsqueeze(-1).expand(mask.shape)
+            else:
+                advantages = _clip_grpo_advantages(advantages, cfg.algo)
         response_advantages = torch.masked_select(advantages, mask.bool())
         advantage_partial = AdvantagePartial.from_values(response_advantages)
 
@@ -735,10 +753,14 @@ class AdvantageComputer:
             )
             train_data_dump_s = time.perf_counter() - dump_started
 
-        fields_to_put = {adv_cfg.output_field: advantages}
+        fields_to_put = (
+            {SAMPLE_ADVANTAGES: sample_advantages}
+            if sample_advantages is not None
+            else {adv_cfg.output_field: advantages}
+        )
+        new_fields = list(fields_to_put)
         if not torch.equal(final_sample_mask, sample_mask):
             fields_to_put[adv_cfg.sample_mask_field] = final_sample_mask
-        new_fields = [adv_cfg.output_field]
         if returns is not None:
             fields_to_put[adv_cfg.returns_field] = returns
             new_fields.append(adv_cfg.returns_field)

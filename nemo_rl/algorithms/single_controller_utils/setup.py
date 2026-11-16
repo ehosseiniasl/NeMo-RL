@@ -107,6 +107,7 @@ from nemo_rl.data_plane import (
 )
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    SAMPLE_ADVANTAGES,
     SAMPLER_TOPK_FIELDS,
     SC_ROLLOUT_SCHEMA_FIELDS,
     fields_with_optional_routed_experts,
@@ -364,7 +365,7 @@ def _register_single_controller_partitions(
         partition_fields = fields_with_optional_routed_experts(
             SC_ROLLOUT_SCHEMA_FIELDS
             if token_capture_cfg.forest_training
-            else DP_TRAIN_FIELDS,
+            else (*DP_TRAIN_FIELDS, SAMPLE_ADVANTAGES),
             enabled=r3_enabled and not token_capture_cfg.defer_routed_experts_to_policy,
         )
         if master_config.policy["generation"]["top_logprobs"] > 0:
