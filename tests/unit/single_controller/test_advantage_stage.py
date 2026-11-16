@@ -17,7 +17,7 @@ import asyncio
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -66,7 +66,15 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
 from nemo_rl.data.llm_message_utils import decompose_message_log
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import GROUP_ID_TAG
+from nemo_rl.data_plane.codec import materialize
+from nemo_rl.data_plane.schema import (
+    GROUP_ID_TAG,
+    MICRO_BATCH_INDICES,
+    MICRO_BATCH_LENGTHS,
+    SAMPLE_ADVANTAGES,
+)
+from nemo_rl.data_plane.worker_mixin import TQWorkerMixin, _expand_sample_advantages
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.rpc_guard import assert_metadata_only
 from nemo_rl.utils.timer import Timer
@@ -82,6 +90,7 @@ def _config(**overrides) -> AdvantageStageConfig:
         teacher_logprobs_required=False,
         opd_full_enabled=False,
         message_level_advantage_penalties_enabled=False,
+        compact_advantages=False,
         shardable=True,
         train_data_dump_dir=None,
     )
@@ -101,6 +110,7 @@ def test_from_master_config_uses_typed_logger(
         policy={"generation": {"top_k": None, "top_p": 1.0}},
         logger=LoggerConfig(log_dir=str(tmp_path)),
         async_rl=SimpleNamespace(
+            compact_advantages=False,
             log_full_train_data=log_full_train_data,
             debug_writer=DebugWriterConfig(target="json"),
         ),
@@ -637,6 +647,7 @@ def _controller(
         teacher_logprobs_required=is_opd,
         opd_full_enabled=opd_full_enabled,
         message_level_advantage_penalties_enabled=False,
+        compact_advantages=False,
         shardable=not estimator.requires_global_batch,
         train_data_dump_dir=dump_dir,
         # The controller below merges JSONL parts, so the computers write JSONL.
@@ -1400,3 +1411,115 @@ def test_request_override_applies_the_threshold_like_the_separate_pass(override)
     if override:
         expected[1] = 0.0
     assert masks == expected
+
+
+@pytest.mark.parametrize("all_masked", [False, True])
+def test_compact_advantages_match_token_advantages(all_masked: bool) -> None:
+    rows = _rows()
+    lengths = [i % (SEQ + 1) for i in range(len(rows))]
+    for i, row in enumerate(rows.values()):
+        row["total_reward"] = torch.tensor(0.7 * (i % GROUP_SIZE))
+        row["token_mask"] = (torch.arange(SEQ) < lengths[i]).float()
+        row["sample_mask"] = torch.tensor(0.0 if all_masked or i == 2 else 1.0)
+        row["mask_sample"] = torch.tensor(i == 3)
+        row["truncated"] = torch.tensor(i == 4)
+        row["prev_logprobs"] = row["generation_logprobs"] - (3.0 if i == 8 else 0.01)
+    meta = _pool_meta()
+    meta = replace(
+        meta,
+        sample_ids=list(reversed(meta.sample_ids)),
+        tags=list(reversed(meta.tags)),
+        sequence_lengths=list(reversed(lengths)),
+        extra_info={
+            MICRO_BATCH_INDICES: [[0, 1], list(range(2, len(rows)))],
+            MICRO_BATCH_LENGTHS: [SEQ + 3, SEQ + 3],
+        },
+    )
+    algo = GRPOConfig(
+        num_generations_per_prompt=GROUP_SIZE,
+        overlong_filtering=True,
+        seq_logprob_error_threshold=2.0,
+        # A positive floor shows that all-masked zeros are still clipped.
+        advantage_clip_low=0.2 if all_masked else -0.5,
+        advantage_clip_high=0.75,
+    )
+    outputs = []
+    for compact in (False, True):
+        store = _RowStore({sid: dict(row) for sid, row in rows.items()})
+        computer = AdvantageComputer(
+            store,
+            config=_config(
+                algo=algo, policy_logprobs_required=True, compact_advantages=compact
+            ),
+            advantage_estimator=GRPOAdvantageEstimator(algo.adv_estimator, None),
+        )
+        outcome = asyncio.run(computer.run(AdvantageRequest(meta=meta)))
+        column = SAMPLE_ADVANTAGES if compact else "advantages"
+        assert outcome.meta.fields == ["total_reward", column]
+        written = [store.rows[sid][column] for sid in meta.sample_ids]
+        if compact:
+            wire = torch.stack(written)
+            assert wire.shape == (len(rows),)
+        else:
+            wire = torch.nested.as_nested_tensor(written, layout=torch.jagged)
+        fetched = {
+            column: wire,
+            "input_lengths": torch.tensor(meta.sequence_lengths),
+            "token_mask": torch.nested.as_nested_tensor(
+                [torch.ones(n) for n in meta.sequence_lengths], layout=torch.jagged
+            ),
+        }
+        data = materialize(
+            TensorDict(fetched, batch_size=[len(rows)]), pad_to_seqlen=SEQ + 3
+        )
+        data = TQWorkerMixin()._attach_or_repack_pack_metadata(data, meta)
+        assert SAMPLE_ADVANTAGES not in data
+        outputs.append((outcome, data["advantages"], store.rows))
+
+    baseline, compact = outputs
+    assert replace(compact[0], meta=baseline[0].meta) == baseline[0]
+    assert baseline[1].shape == (len(rows), SEQ + 3)
+    assert compact[1].dtype == baseline[1].dtype
+    assert torch.equal(compact[1].view(torch.int32), baseline[1].view(torch.int32))
+    for sid in meta.sample_ids:
+        assert torch.equal(
+            compact[2][sid]["sample_mask"], baseline[2][sid]["sample_mask"]
+        )
+    if all_masked:
+        assert baseline[1].count_nonzero() > 0
+    else:
+        assert (baseline[1].min().item(), baseline[1].max().item()) == (-0.5, 0.75)
+
+
+def test_compact_advantages_reject_message_level_penalties() -> None:
+    algo = GRPOConfig(num_generations_per_prompt=GROUP_SIZE)
+    computer = AdvantageComputer(
+        _RowStore(_rows()),
+        config=_config(
+            algo=algo,
+            compact_advantages=True,
+            message_level_advantage_penalties_enabled=True,
+        ),
+        advantage_estimator=GRPOAdvantageEstimator(algo.adv_estimator, None),
+    )
+    with pytest.raises(ValueError, match="compact_advantages"):
+        asyncio.run(computer.run(AdvantageRequest(meta=_pool_meta())))
+
+
+def test_expand_sample_advantages() -> None:
+    data = BatchedDataDict(
+        {"input_lengths": torch.tensor([2, 0]), "token_mask": torch.ones(2, 3)}
+    )
+    _expand_sample_advantages(data)
+    assert "advantages" not in data
+
+    data[SAMPLE_ADVANTAGES] = torch.tensor([1.5, -2.0])
+    _expand_sample_advantages(data)
+    assert SAMPLE_ADVANTAGES not in data
+    assert torch.equal(
+        data["advantages"], torch.tensor([[1.5, 1.5, 0.0], [0.0, 0.0, 0.0]])
+    )
+
+    data[SAMPLE_ADVANTAGES] = torch.ones(2, 3)
+    with pytest.raises(ValueError, match="one scalar per sample"):
+        _expand_sample_advantages(data)

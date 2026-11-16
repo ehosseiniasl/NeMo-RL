@@ -4722,6 +4722,7 @@ def forest_config():
         ("grpo.invalid_tool_call_advantage", 0.0, "message-level advantage"),
         ("grpo.malformed_thinking_advantage", 0.0, "message-level advantage"),
         ("token_capture.defer_routed_experts_to_policy", True, "direct routed-expert"),
+        ("async_rl.compact_advantages", True, "compact_advantages"),
         ("reward_penalties.penalize_malformed_think_tag", True, "reward penalties"),
         ("policy.megatron_cfg.enabled", False, "non-interleaved Megatron"),
         ("policy.dynamic_batching.enabled", True, "non-interleaved Megatron"),
@@ -4743,6 +4744,25 @@ def test_forest_startup_rejects_unsupported_setting(forest_config, path, value, 
         setattr(obj, key, value)
     with pytest.raises(ValueError, match=reason):
         validate_single_controller_config(forest_config)
+
+
+def test_compact_advantages_require_plain_grpo():
+    mc = _make_master_config(env={"should_use_nemo_gym": True})
+    mc.policy["generation"]["vllm_cfg"] = {
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    mc.async_rl.compact_advantages = True
+    validate_single_controller_config(mc)
+
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="reinforce_plus_plus")
+    with pytest.raises(ValueError, match="compact_advantages"):
+        validate_single_controller_config(mc)
+
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="grpo")
+    mc.grpo.invalid_tool_call_advantage = -5.0
+    with pytest.raises(ValueError, match="compact_advantages"):
+        validate_single_controller_config(mc)
 
 
 @pytest.mark.parametrize("field", ["train_micro_batch_size", "logprob_batch_size"])

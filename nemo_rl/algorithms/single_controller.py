@@ -179,6 +179,7 @@ from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
+    SAMPLE_ADVANTAGES,
     SAMPLER_TOPK_FIELDS,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -312,10 +313,11 @@ def _train_fields_for_step(
     policy_logprobs_required: bool,
     reference_logprobs_required: bool,
     sampler_head_required: bool,
+    compact_advantages: bool,
 ) -> tuple[str, ...]:
     """Return only the data-plane columns produced for this train step."""
     fields = tuple(
-        field
+        SAMPLE_ADVANTAGES if compact_advantages and field == "advantages" else field
         for field in DP_TRAIN_FIELDS
         if (policy_logprobs_required or field != "prev_logprobs")
         and (reference_logprobs_required or field != "reference_policy_logprobs")
@@ -449,6 +451,7 @@ class SingleControllerActor:
             # Score centering and sampler replay both read the captured head.
             sampler_head_required=master_config.loss_fn.score_centering
             or sampler_replay_enabled(master_config.policy["generation"]),
+            compact_advantages=stage_cfg.compact_advantages,
         )
         self._dp_client = actor_args.dp_client
         self._dp_backend = master_config.data_plane["backend"]

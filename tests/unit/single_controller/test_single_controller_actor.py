@@ -90,6 +90,7 @@ from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     GROUP_ID_TAG,
     ROLLOUT_METRICS,
+    SAMPLE_ADVANTAGES,
     SAMPLER_TOPK_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS, STAGING_FIELDS
@@ -118,14 +119,27 @@ def test_train_fields_add_the_sampler_topk_for_score_centering():
         policy_logprobs_required=True,
         reference_logprobs_required=False,
         sampler_head_required=False,
+        compact_advantages=False,
     )
     with_topk = single_controller._train_fields_for_step(
         policy_logprobs_required=True,
         reference_logprobs_required=False,
         sampler_head_required=True,
+        compact_advantages=False,
     )
     assert "reference_policy_logprobs" not in without
     assert with_topk == without + SAMPLER_TOPK_FIELDS
+
+
+def test_train_fields_fetch_sample_advantages_when_compact():
+    fields = single_controller._train_fields_for_step(
+        policy_logprobs_required=True,
+        reference_logprobs_required=False,
+        sampler_head_required=False,
+        compact_advantages=True,
+    )
+    assert SAMPLE_ADVANTAGES in fields
+    assert "advantages" not in fields
 
 
 class FakeWeightSynchronizer:
@@ -555,6 +569,7 @@ def _stamp_advantage_stage_config(
         teacher_logprobs_required=ctrl._teacher_logprobs_required,
         opd_full_enabled=opd_full_enabled,
         message_level_advantage_penalties_enabled=penalties_enabled,
+        compact_advantages=False,
         shardable=shardable,
         train_data_dump_dir=str(dump.log_dir) if dump is not None else None,
         # The dumps installed here are JsonDebugWriters, so the stage writes JSONL.
@@ -2627,6 +2642,7 @@ def _train_pump_controller(*, sampler) -> object:
         policy_logprobs_required=False,
         reference_logprobs_required=False,
         sampler_head_required=False,
+        compact_advantages=False,
     )
     ctrl._advantage_estimator = None
     ctrl._partition_id = "rollout_data"
@@ -3496,6 +3512,7 @@ def test_train_pump_requests_and_fetches_only_required_logprobs(
         policy_logprobs_required=policy_logprobs_required,
         reference_logprobs_required=reference_logprobs_required,
         sampler_head_required=False,
+        compact_advantages=False,
     )
     trainer = _LogprobRecordingTrainer()
     ctrl._trainer = trainer

@@ -56,6 +56,7 @@ from nemo_rl.data_plane.schema import (
     ROUTED_EXPERTS_ENCODING_FIELD,
     ROUTED_EXPERTS_FIELD,
     ROUTED_EXTRAS_METADATA_FIELD,
+    SAMPLE_ADVANTAGES,
     SAMPLE_MASK,
     Layout,
 )
@@ -378,6 +379,20 @@ def _materialize_fetched(
         pad_value_dict=pad_value_dict,
         pad_to_seqlen=pad_to_seqlen,
         tags=tags,
+    )
+
+
+def _expand_sample_advantages(data: BatchedDataDict[Any]) -> None:
+    """Expand sample advantages to the token width, zero past each row's length."""
+    rows = data.pop(SAMPLE_ADVANTAGES, None)
+    if rows is None:
+        return
+    lengths = data["input_lengths"].to(rows.device)
+    if rows.shape != lengths.shape:
+        raise ValueError(f"{SAMPLE_ADVANTAGES} requires one scalar per sample")
+    positions = torch.arange(data["token_mask"].shape[1], device=rows.device)
+    data["advantages"] = torch.where(
+        positions < lengths.unsqueeze(-1), rows.unsqueeze(-1), 0.0
     )
 
 
@@ -980,6 +995,7 @@ class TQWorkerMixin:
         meta: "KVBatchMeta",
     ) -> tuple[BatchedDataDict[Any], Optional[list[int]]]:
         """:meth:`_attach_or_repack_pack_metadata` plus the local row permutation."""
+        _expand_sample_advantages(data)
         extra = meta.extra_info or {}
         if MICRO_BATCH_INDICES in extra and MICRO_BATCH_LENGTHS in extra:
             data.micro_batch_indices = extra[MICRO_BATCH_INDICES]
