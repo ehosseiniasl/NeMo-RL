@@ -230,6 +230,9 @@ class _VisualFrameSpec:
     height: int
     is_video: bool
     aug_scale_frames_up: float = 1.0
+    # Frames sharing one encoder unit (a video tubelet), which projects to one
+    # frame's tokens; 1 for images and single video frames.
+    unit_frames: int = 1
 
 
 def _radio_token_count(*, height: int, width: int, patch_dim: int) -> int:
@@ -1178,6 +1181,11 @@ class _NemotronVisualProcessorAdapter:
                     height=_required_metadata_int(ref, "video_height"),
                     is_video=True,
                     aug_scale_frames_up=selection.aug_scale_frames_up,
+                    unit_frames=(
+                        1
+                        if len(selection.timestamps) == 1
+                        else self.temporal_patch_size
+                    ),
                 )
                 for _ in selection.timestamps
             )
@@ -1186,21 +1194,11 @@ class _NemotronVisualProcessorAdapter:
 
         # A complete spatial-merge block is the smallest valid image grid.
         min_num_patches = max(min_num_patches, downsample_factor**2)
-        patch_budget = num_tokens_available * downsample_factor**2
-        num_images = sum(not frame.is_video for frame in frames)
-        num_video_frames = len(frames) - num_images
-        if self.temporal_patch_size > 1 and num_video_frames:
-            if not num_images:
-                patch_budget *= self.temporal_patch_size
-            else:
-                patch_budget = int(
-                    patch_budget
-                    * (
-                        num_images / len(frames)
-                        + num_video_frames / len(frames) * self.temporal_patch_size
-                    )
-                )
-        patch_budget = max(patch_budget, min_num_patches * len(frames))
+        # Each image starts at the whole budget (capped by max_num_patches); the
+        # fit loop below shrinks the images until the sample fits.
+        patch_budget = max(
+            num_tokens_available * downsample_factor**2, min_num_patches * len(frames)
+        )
         per_frame_budgets = [
             max(min(patch_budget, max_num_patches), min_num_patches) for _ in frames
         ]
@@ -1294,16 +1292,49 @@ class _NemotronVisualProcessorAdapter:
             ]
             patch_sizes = [result[0] for result in results]
             counts = [result[1] for result in results]
-            total = sum(counts)
-            if total <= patch_budget:
+            # Fit in sequence tokens, as NemotronVisualPlan.num_visual_tokens
+            # counts them: projected embeddings plus, with HF row delimiters, one
+            # <image_break> per row after the first. A video tubelet of
+            # unit_frames frames projects to one frame's tokens, so each of its
+            # frames carries 1/unit_frames of them. Video sizes are fixed
+            # (video_target_num_patches), so only the images shrink.
+            frame_tokens = [
+                (
+                    _radio_token_count(
+                        height=height * self.patch_dim,
+                        width=width * self.patch_dim,
+                        patch_dim=self.patch_dim,
+                    )
+                    + (
+                        height // downsample_factor - 1
+                        if self._image_break_token_id is not None
+                        else 0
+                    )
+                )
+                / frame.unit_frames
+                for frame, (width, height) in zip(frames, patch_sizes, strict=True)
+            ]
+            total_tokens = sum(frame_tokens)
+            if total_tokens <= num_tokens_available:
                 break
-            scale = patch_budget / total
+            video_tokens = sum(
+                tokens
+                for frame, tokens in zip(frames, frame_tokens, strict=True)
+                if frame.is_video
+            )
+            image_tokens = total_tokens - video_tokens
+            if not image_tokens:
+                break
+            scale = max(num_tokens_available - video_tokens, 0) / image_tokens
             scaled = [max(min_num_patches, int(count * scale)) for count in counts]
             per_frame_budgets = (
                 scaled
                 if any(
                     new < old
-                    for new, old in zip(scaled, per_frame_budgets, strict=True)
+                    for frame, new, old in zip(
+                        frames, scaled, per_frame_budgets, strict=True
+                    )
+                    if not frame.is_video
                 )
                 else [min_num_patches] * len(frames)
             )

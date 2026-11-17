@@ -27,6 +27,7 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_multimodal import (
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
     _NemotronVisualProcessorAdapter,
+    _VideoSelection,
 )
 from nemo_rl.data.energon.multimodal.types import MediaRef
 
@@ -106,6 +107,64 @@ def test_normal_image_budget_keeps_expected_grid(
 
     assert plans[0].patch_sizes == ((12, 4),)
     assert plans[0].num_embeddings == 12
+
+
+@pytest.mark.parametrize("num_tokens_available", [64, 300, 2_000])
+def test_image_budget_counts_row_break_tokens(
+    adapter: _NemotronVisualProcessorAdapter, num_tokens_available: int
+) -> None:
+    """Tall images add one <image_break> per row; the fit must leave room for them."""
+    adapter._image_break_token_id = 19
+    occurrences = [
+        (index, MediaRef("image", f"page-{index}", (("width", 448), ("height", 4_480))))
+        for index in range(3)
+    ]
+    plans = adapter._plan_visual_occurrences(
+        occurrences,
+        video_selections={},
+        num_tokens_available=num_tokens_available,
+        data_augment=False,
+    )
+
+    assert all(plan.row_widths for plan in plans)
+    assert sum(plan.num_visual_tokens for plan in plans) <= num_tokens_available
+
+
+@pytest.mark.parametrize("num_tokens_available", [1_500, 3_000, 6_000])
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+def test_mixed_image_video_budget_counts_video_row_breaks(
+    adapter: _NemotronVisualProcessorAdapter,
+    num_tokens_available: int,
+    temporal_patch_size: int,
+) -> None:
+    """Video tubelets also get <image_break> rows; images shrink to make room."""
+    adapter._image_break_token_id = 19
+    adapter.temporal_patch_size = temporal_patch_size
+    occurrences = [
+        (0, MediaRef("image", "page-0", (("width", 448), ("height", 4_480)))),
+        (
+            0,
+            MediaRef("video", "clip", (("video_width", 640), ("video_height", 480))),
+        ),
+        (1, MediaRef("image", "page-1", (("width", 448), ("height", 4_480)))),
+    ]
+    plans = adapter._plan_visual_occurrences(
+        occurrences,
+        video_selections={
+            1: _VideoSelection(timestamps=(0.0, 0.5, 1.0, 1.5), aug_scale_frames_up=1.0)
+        },
+        num_tokens_available=num_tokens_available,
+        data_augment=False,
+    )
+
+    video = plans[1]
+    assert video.modality == "video"
+    assert len(video.embedding_widths) == 4 // temporal_patch_size
+    assert video.row_widths and all(
+        width // row_width > 1
+        for width, row_width in zip(video.embedding_widths, video.row_widths)
+    )
+    assert sum(plan.num_visual_tokens for plan in plans) <= num_tokens_available
 
 
 def test_nm4_sample_errors_are_skipped_without_consecutive_limit() -> None:

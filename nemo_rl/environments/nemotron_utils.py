@@ -402,12 +402,22 @@ def get_image_placeholder_token_ids(processor: Any) -> "tuple[int, int, int] | N
     tokenizer = getattr(processor, "tokenizer", None)
     if tokenizer is None or not uses_image_placeholder(processor):
         return None
-    return image_placeholder_token_ids_from_tokenizer(
+    ids = image_placeholder_token_ids_from_tokenizer(
         tokenizer,
         image_token=getattr(processor, "image_token", "<image>"),
         image_start_token=getattr(processor, "image_start_token", "<img>"),
         image_end_token=getattr(processor, "image_end_token", "</img>"),
     )
+    if ids is not None and ids[0] == ids[1]:
+        # Nemotron4Processor exports with image_token="<img>" (the SSA stage-2
+        # and kimi129 SFT HF exports) have no start token, so the lookup above
+        # falls back to "<img>" for the start and the <img><image>*N</img> run
+        # parser would read every patch as a nested start ("Nested <img>
+        # region"). No run parity for them. Exports with namespaced tokens
+        # (image_token="<nemo:img>", no "<img>" in the vocab) already return
+        # None above.
+        return None
+    return ids
 
 
 def supports_image_placeholder_run_parity(processor: Any) -> bool:
