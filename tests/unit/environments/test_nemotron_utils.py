@@ -20,6 +20,8 @@ from PIL import Image
 from nemo_rl.environments.nemotron_utils import (
     NEMOTRON_VIDEO_PROCESSOR_NAMES,
     _resize_and_normalize_nemotron_video_frame,
+    get_image_placeholder_token_ids,
+    supports_image_placeholder_run_parity,
 )
 
 
@@ -64,3 +66,52 @@ def test_policy_video_resize_matches_stock_vllm() -> None:
 )
 def test_omni_processor_aliases_are_nemotron_video_processors(processor_name):
     assert processor_name in NEMOTRON_VIDEO_PROCESSOR_NAMES
+
+
+class _Tokenizer:
+    def __init__(self, vocab: dict[str, int]) -> None:
+        self.vocab = vocab
+        self.unk_token_id = 0
+
+    def convert_tokens_to_ids(self, tokens: list[str]) -> list[int]:
+        return [self.vocab.get(token, 0) for token in tokens]
+
+
+def _processor(name: str, **attrs):
+    return type(name, (), attrs)()
+
+
+def test_placeholder_ids_for_start_delimited_processor() -> None:
+    processor = _processor(
+        "NemotronH_Omni_Reasoning_V3Processor",
+        tokenizer=_Tokenizer({"<image>": 5, "<img>": 6, "</img>": 7}),
+    )
+    assert get_image_placeholder_token_ids(processor) == (5, 6, 7)
+    assert supports_image_placeholder_run_parity(processor)
+
+
+def test_no_run_parity_when_image_token_is_the_start_token() -> None:
+    """nemotron4 SSA exports use "<img>" as the per-patch token, with no start token."""
+    processor = _processor(
+        "Nemotron4Processor",
+        image_token="<img>",
+        image_start_token="<img>",
+        tokenizer=_Tokenizer({"<img>": 10, "</img>": 11}),
+    )
+    assert get_image_placeholder_token_ids(processor) is None
+    assert not supports_image_placeholder_run_parity(processor)
+
+
+def test_no_run_parity_for_namespaced_nemotron4_processor() -> None:
+    """Newer exports use <nemo:img>/<nemo:/img>/<nemo:img_break> and have no "<img>"."""
+    processor = _processor(
+        "Nemotron4Processor",
+        image_token="<nemo:img>",
+        image_end_token="<nemo:/img>",
+        image_break_token="<nemo:img_break>",
+        tokenizer=_Tokenizer(
+            {"<nemo:img>": 10, "<nemo:/img>": 11, "<nemo:img_break>": 12}
+        ),
+    )
+    assert get_image_placeholder_token_ids(processor) is None
+    assert not supports_image_placeholder_run_parity(processor)
