@@ -150,7 +150,23 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             logical_world_size = language_grid.shape[
                 language_grid.dim_names.index("dp")
             ]
-            dp_group = mimo_runtime.local_pg_collection.dp
+            if "gtp_remat" in language_grid.dim_names:
+                logical_world_size *= language_grid.shape[
+                    language_grid.dim_names.index("gtp_remat")
+                ]
+            groups = mimo_runtime.local_pg_collection
+            dp_group = groups.dp_gtp_remat
+            if dp_group is None:
+                local_parallelism = self.mimo_parallelism_config.get_parallelism(
+                    mimo_runtime.active_module_name
+                )
+                if local_parallelism.gtp_weight_remat_size > 1:
+                    raise RuntimeError(
+                        "MIMO SFT requires dp_gtp_remat for a module with GTP > 1: "
+                        f"{mimo_runtime.active_module_name}. Refusing to fall back "
+                        "to DP-only loader ranks."
+                    )
+                dp_group = groups.dp
             logical_rank = dp_group.rank()
             if mimo_role == "encoder":
                 # The lane's encoder ranks share its stream; each keeps one

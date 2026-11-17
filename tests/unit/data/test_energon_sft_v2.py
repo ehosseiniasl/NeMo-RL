@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -479,6 +480,7 @@ def test_mimo_dp4_dp2_loader_owners_and_lanes(rank: int, single_owner: bool) -> 
     worker.mimo_runtime = MagicMock()
     worker.mimo_runtime.active_module_name = "images" if encoder else "language"
     worker.mimo_runtime.local_pg_collection.dp = dp_group
+    worker.mimo_runtime.local_pg_collection.dp_gtp_remat = None
     language_grid = worker.mimo_runtime.megatron_mimo_infra.module_to_grid_map[
         "language"
     ]
@@ -486,6 +488,7 @@ def test_mimo_dp4_dp2_loader_owners_and_lanes(rank: int, single_owner: bool) -> 
     language_grid.dim_names = ["tp", "cp", "dp", "pp"]
     worker.mimo_parallelism_config = MagicMock()
     worker.mimo_parallelism_config.get_parallelism.return_value.data_parallel_size = 2
+    worker.mimo_parallelism_config.get_parallelism.return_value.gtp_weight_remat_size = 1
     worker._is_replica_leader = MagicMock(return_value=encoder or rank % 2 == 0)
     worker._configure_sft_dataloader = MagicMock()
     worker._create_balance_group = MagicMock(return_value=None)
@@ -562,6 +565,9 @@ def test_own_image_decode_accepts_video_tubelets() -> None:
     worker = object.__new__(SFTMegatronPolicyWorker.__ray_metadata__.modified_class)
     worker._sft_encoder_dp_client = None
     worker.mimo_runtime = MagicMock(active_module_name="images")
+    worker.mimo_runtime.local_pg_collection.dp_gtp_remat = None
+    worker.mimo_parallelism_config = MagicMock()
+    worker.mimo_parallelism_config.get_parallelism.return_value.gtp_weight_remat_size = 1
     # 2 encoder dp ranks and 1 LLM replica: 2 encoder ranks per LLM replica.
     worker.mimo_runtime.local_pg_collection.dp.size.return_value = 2
     worker.mimo_runtime.local_pg_collection.dp.rank.return_value = 0
@@ -820,3 +826,73 @@ def test_a_lookahead_block_reads_its_updates_once(monkeypatch) -> None:
         worker.commit_sft_batch()
     plan.assert_called_once()
     assert worker.sft_dataloader_state_dict() is worker._sft_loader.state_dict()
+
+
+@pytest.mark.parametrize(
+    "role,local_gtp,language_gtp,expert_gtp,has_group",
+    [
+        ("language", 2, 2, 1, False),
+        ("encoder", 2, 2, 1, False),
+        ("language", 2, 2, 1, True),
+        ("language", 1, 1, 1, False),
+        ("language", 1, 1, 2, False),
+        ("encoder", 1, 2, 1, False),
+        ("language", 1, 1, 1, True),
+    ],
+)
+def test_mimo_loader_requires_gtp_group(
+    role: str, local_gtp: int, language_gtp: int, expert_gtp: int, has_group: bool
+) -> None:
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    worker = object.__new__(SFTMegatronPolicyWorker.__ray_metadata__.modified_class)
+    worker._sft_encoder_dp_client = None
+    worker._create_balance_group = MagicMock(return_value=None)
+    worker._mimo_loader_role = MagicMock(return_value=role)
+    worker._check_encoder_placement = MagicMock()
+    worker._configure_sft_dataloader = MagicMock()
+    dp = MagicMock()
+    dp.rank.return_value, dp.size.return_value = 0, 2
+    combined = MagicMock()
+    combined.rank.return_value, combined.size.return_value = 1, 2
+    active_module = "images" if role == "encoder" else "language"
+    worker.mimo_runtime = SimpleNamespace(
+        active_module_name=active_module,
+        local_pg_collection=SimpleNamespace(
+            dp=dp, dp_gtp_remat=combined if has_group else None
+        ),
+        megatron_mimo_infra=SimpleNamespace(
+            module_to_grid_map={
+                "language": SimpleNamespace(
+                    shape=[language_gtp, 2 // language_gtp],
+                    dim_names=["gtp_remat", "dp"],
+                )
+            }
+        ),
+    )
+    worker.mimo_parallelism_config = MagicMock()
+    worker.mimo_parallelism_config.get_parallelism.return_value = SimpleNamespace(
+        gtp_weight_remat_size=local_gtp, expert_gtp_weight_remat_size=expert_gtp
+    )
+    kwargs = dict(
+        single_owner=False,
+        data_config={},
+        batch_size=1,
+        max_sequence_length=8,
+        placement_fingerprint="test",
+        only_unmask_final=False,
+    )
+    if local_gtp > 1 and not has_group:
+        with pytest.raises(RuntimeError, match="requires dp_gtp_remat"):
+            worker.setup_sft_dataloader(**kwargs)
+        dp.rank.assert_not_called()
+        worker._configure_sft_dataloader.assert_not_called()
+    else:
+        assert worker.setup_sft_dataloader(**kwargs) is True
+        args = worker._configure_sft_dataloader.call_args.kwargs
+        assert args["logical_rank"] == (1 if has_group else 0)
+        assert args["logical_world_size"] == 2
+    if not has_group:
+        worker.mimo_parallelism_config.get_parallelism.assert_called_once_with(
+            active_module
+        )

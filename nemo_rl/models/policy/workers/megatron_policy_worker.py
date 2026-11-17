@@ -1305,7 +1305,7 @@ class MegatronPolicyWorkerImpl(
                 active_data_parallel_size = (
                     self.mimo_parallelism_config.get_parallelism(
                         self.mimo_runtime.active_module_name
-                    ).data_parallel_size
+                    ).batch_parallel_size
                 )
                 if active_data_parallel_size is None:
                     raise RuntimeError(
@@ -1316,7 +1316,7 @@ class MegatronPolicyWorkerImpl(
                     active_data_parallel_size=active_data_parallel_size,
                     language_data_parallel_size=self.mimo_parallelism_config.get_parallelism(
                         MIMO_LANGUAGE_MODULE_KEY
-                    ).data_parallel_size,
+                    ).batch_parallel_size,
                 )
             else:
                 language_tensor_parallel_size = None
@@ -2982,7 +2982,7 @@ class MegatronPolicyWorkerImpl(
                 all_mb_metrics, global_loss = aggregate_training_statistics(
                     all_mb_metrics=step_metrics,
                     losses=[float(sum(m["loss"] for m in mb_metrics))],
-                    data_parallel_group=self.mimo_runtime.local_pg_collection.dp,
+                    data_parallel_group=self.mimo_runtime.local_pg_collection.dp_gtp_remat,
                 )
 
             metrics = self._assemble_step_metrics(

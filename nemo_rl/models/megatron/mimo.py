@@ -73,6 +73,20 @@ def resolve_mimo_sft_config(policy_config: Mapping[str, Any]) -> MIMOSFTConfig |
     return MIMOSFTConfig.model_validate(raw_config)
 
 
+def mimo_batch_parallel_size(module: Mapping[str, Any]) -> int:
+    """Count independent data lanes, including dense GTP weight shards.
+
+    A missing GTP field denotes the legacy topology with no GTP axis.
+    Expert GTP changes only the expert weight view, not sample ownership.
+    """
+    gtp = module.get("gtp_weight_remat_size")
+    return (
+        module["data_parallel_size"]
+        if gtp is None
+        else module["data_parallel_size"] * gtp
+    )
+
+
 def mimo_loads_hf_directly(policy_config: Mapping[str, Any]) -> bool:
     """Load HF weights after building MIMO's component groups, without conversion."""
     return (
@@ -136,12 +150,12 @@ def validate_mimo_parallelism(
         raise ValueError(
             "The initial MIMO SFT v2 data path requires exactly one encoder component."
         )
-    if encoders[0].data_parallel_size < language.data_parallel_size:
+    if encoders[0].batch_parallel_size < language.batch_parallel_size:
         raise NotImplementedError(
             "MIMO SFT v2 currently requires encoder DP >= language DP; "
             "multi-lane encoder owners are not implemented."
         )
-    if encoders[0].data_parallel_size % language.data_parallel_size:
+    if encoders[0].batch_parallel_size % language.batch_parallel_size:
         raise ValueError("MIMO encoder DP must be a multiple of language DP.")
     if encoders[0].context_parallel_size != 1:
         raise NotImplementedError("MIMO encoder data delivery currently requires CP=1.")
@@ -157,6 +171,10 @@ def validate_mimo_parallelism(
         "expert_model_parallel_size": megatron_config["expert_model_parallel_size"],
         "expert_tensor_parallel_size": megatron_config["expert_tensor_parallel_size"],
     }
+    overrides = megatron_config.get("model_overrides") or {}
+    for name in ("gtp_weight_remat_size", "expert_gtp_weight_remat_size"):
+        if overrides.get(name) is not None:
+            expected_language_parallelism[name] = overrides[name]
     mismatches = {
         name: (getattr(language, name), expected)
         for name, expected in expected_language_parallelism.items()
@@ -191,8 +209,8 @@ def mimo_rank_to_lane(parallelism: Mapping[str, Any], *, world_size: int) -> lis
         raise ValueError("MIMO GRPO requires exactly one encoder component.")
     encoder = encoders[0]
 
-    language_dp = language["data_parallel_size"]
-    encoder_dp = encoder["data_parallel_size"]
+    language_dp = mimo_batch_parallel_size(language)
+    encoder_dp = mimo_batch_parallel_size(encoder)
     if language_dp <= 0 or encoder_dp <= 0 or encoder_dp % language_dp:
         raise ValueError(
             f"MIMO encoder DP {encoder_dp} must be a positive multiple of "

@@ -84,14 +84,19 @@ def _module(dp: int, offset: int, cp: int = 1) -> dict[str, int]:
     }
 
 
-def _worker(*, module: str, dp_rank: int, dp_size: int, language_dp: int) -> Any:
+def _worker(
+    *, module: str, dp_rank: int, dp_size: int, language_dp: int, gtp_size: int = 1
+) -> Any:
     # The Ray actor wraps the worker class; build one without Ray or __init__.
     actor_class = SFTMegatronPolicyWorker.__ray_metadata__.modified_class
     worker = object.__new__(actor_class)
     encoder_dp = dp_size if module == "images" else 8
     worker.mimo_runtime = SimpleNamespace(
         active_module_name=module,
-        local_pg_collection=SimpleNamespace(dp=_Group(dp_rank, dp_size)),
+        local_pg_collection=SimpleNamespace(
+            dp=_Group(dp_rank // gtp_size, dp_size // gtp_size),
+            dp_gtp_remat=_Group(dp_rank, dp_size),
+        ),
         megatron_mimo_infra=SimpleNamespace(
             module_to_grid_map={
                 "language": SimpleNamespace(
@@ -109,6 +114,8 @@ def _worker(*, module: str, dp_rank: int, dp_size: int, language_dp: int) -> Any
             "language": _module(language_dp, encoder_dp, cp=2),
         }
     }
+    parallelism["module_parallelisms"][module]["data_parallel_size"] //= gtp_size
+    parallelism["module_parallelisms"][module]["gtp_weight_remat_size"] = gtp_size
     worker.cfg = {
         "megatron_cfg": {
             "mimo": {
@@ -118,7 +125,7 @@ def _worker(*, module: str, dp_rank: int, dp_size: int, language_dp: int) -> Any
         }
     }
     world_size = encoder_dp + 2 * language_dp
-    # Global rank of this worker in the controller's placement (DP-major, TP=CP=PP=1).
+    # The placement enumerates independent DP/GTP lanes in global rank order.
     worker._test_global_rank = (
         dp_rank if module == "images" else encoder_dp + 2 * dp_rank
     )
@@ -145,9 +152,12 @@ def _setup(worker: Any, *, global_rank: int | None = None) -> dict[str, Any]:
     return captured
 
 
-@pytest.mark.parametrize(("dp_size", "language_dp"), [(8, 1), (8, 4), (4, 4)])
+@pytest.mark.parametrize(
+    ("dp_size", "language_dp", "gtp_size"),
+    [(8, 1, 1), (8, 4, 1), (4, 4, 1), (8, 4, 2)],
+)
 def test_every_encoder_replica_loads_its_lane_with_a_shard(
-    dp_size: int, language_dp: int
+    dp_size: int, language_dp: int, gtp_size: int
 ) -> None:
     stride = dp_size // language_dp
     for dp_rank in range(dp_size):
@@ -157,6 +167,7 @@ def test_every_encoder_replica_loads_its_lane_with_a_shard(
                 dp_rank=dp_rank,
                 dp_size=dp_size,
                 language_dp=language_dp,
+                gtp_size=gtp_size,
             )
         )
         assert captured["mimo_role"] == "encoder"

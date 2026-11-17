@@ -53,6 +53,7 @@ def _policy(
     megatron: bool = True,
 ) -> Policy:
     policy = cast(Any, object.__new__(Policy))
+    policy.mimo_config = None
     policy.cfg = {
         "train_global_batch_size": 4,
         "train_micro_batch_size": mbs,
