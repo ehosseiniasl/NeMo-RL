@@ -629,6 +629,7 @@ logger:
     project: "grpo-dev"
     name: "grpo-dev-logger"
   tensorboard:
+    max_queue: 128
     log_dir: null
   mlflow:
     experiment_name: "grpo-dev"

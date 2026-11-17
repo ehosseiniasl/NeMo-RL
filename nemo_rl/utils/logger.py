@@ -82,6 +82,12 @@ class SwanlabConfig(BaseModel, extra="allow"):
 
 class TensorboardConfig(BaseModel, extra="allow"):
     log_dir: Optional[str] = None
+    max_queue: int = Field(
+        default=128,
+        gt=0,
+        strict=True,
+        description="Maximum queued events before a log call waits for the writer.",
+    )
 
 
 class MLflowConfig(BaseModel, extra="allow"):
@@ -181,7 +187,9 @@ class TensorboardLogger(LoggerInterface):
     """Tensorboard logger backend."""
 
     def __init__(self, cfg: TensorboardConfig, log_dir: Optional[str] = None):
-        self.writer = SummaryWriter(log_dir=log_dir)
+        # A full queue blocks log calls until the writer catches up with disk I/O.
+        self.writer = SummaryWriter(log_dir=log_dir, max_queue=cfg.max_queue)
+        atexit.register(self.finish)
         print(f"Initialized TensorboardLogger at {log_dir}")
 
     @staticmethod
