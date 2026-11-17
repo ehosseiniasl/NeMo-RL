@@ -52,6 +52,7 @@ policy:
     mimo:
       single_owner_loader: true
       bridge_spread_fan_in: true
+      bridge_shapes_from_batch: true
       parallelism:
         module_parallelisms:
           images:

@@ -574,6 +574,7 @@ from nemo_rl.models.megatron.hybridep import (
 )
 from nemo_rl.models.megatron.memory_saver import inference_model_alloc_region
 from nemo_rl.models.megatron.mimo import (
+    MIMOSFTConfig,
     mimo_loads_hf_directly,
     resolve_mimo_sft_config,
     validate_mimo_parallelism,
@@ -3572,6 +3573,37 @@ def configure_megatron_mimo(
     return parallelism
 
 
+def _mimo_bridge_shape_fns(
+    mimo_config: MIMOSFTConfig, mimo_provider: Any
+) -> dict[str, Callable[[Any], Any]]:
+    """Derive each encoder -> language bridge shape from the micro-batch."""
+    from functools import partial
+
+    from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+
+    from nemo_rl.data.multimodal_utils import mimo_bridge_shapes
+
+    parallelism = mimo_provider.megatron_mimo_parallelism_config
+    language_dp = parallelism.get_parallelism(
+        MIMO_LANGUAGE_MODULE_KEY
+    ).data_parallel_size
+    encoders = {
+        name: config.data_parallel_size // language_dp
+        for name, config in parallelism.module_parallelisms.items()
+        if name != MIMO_LANGUAGE_MODULE_KEY
+    }
+    if not mimo_config.single_owner_loader:
+        raise ValueError("bridge_shapes_from_batch requires single_owner_loader.")
+    return {
+        name: partial(
+            mimo_bridge_shapes,
+            num_encoder_ranks=num_encoder_ranks,
+            hidden_size=mimo_provider.standard_provider.hidden_size,
+        )
+        for name, num_encoder_ranks in encoders.items()
+    }
+
+
 def setup_mimo_model_and_optimizer(
     policy_cfg: PolicyConfig,
     megatron_cfg: ConfigContainer,
@@ -3596,6 +3628,11 @@ def setup_mimo_model_and_optimizer(
     # Pass the configured layout as is; unset keeps Bridge's default.
     layout = policy_cfg["megatron_cfg"].get("use_layer_wise_param_layout")
     kwargs = {} if layout is None else {"use_layer_wise_param_layout": layout}
+    mimo_config = resolve_mimo_sft_config(policy_cfg)
+    if mimo_config is not None and mimo_config.bridge_shapes_from_batch:
+        kwargs["bridge_recv_shape_fns"] = _mimo_bridge_shape_fns(
+            mimo_config, megatron_cfg.model
+        )
     direct_hf = mimo_loads_hf_directly(policy_cfg)
     video_tc = resolve_video_temporal_compression(policy_cfg)
     resume_exists = megatron_cfg.checkpoint.load is not None and checkpoint_exists(

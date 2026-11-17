@@ -2367,6 +2367,47 @@ def attach_media_token_validity_mask(batch: Any, media_token_id: Optional[int]) 
         batch["media_token_validity_mask"] = mask
 
 
+def mimo_bridge_shapes(
+    microbatch: Any, *, num_encoder_ranks: int, hidden_size: int
+) -> tuple[int, int] | list[tuple[int, int]]:
+    """Derive receive shapes from host metadata for one micro-batch.
+
+    Core takes one shape for a single source, or one shape per fan-in source.
+    One source owns all media rows; fan-in also needs the image ownership.
+    """
+    if num_encoder_ranks == 1:
+        counts = (
+            None
+            if microbatch is None
+            else microbatch.data_dict.get(MIMO_MEDIA_OUTPUT_COUNTS_KEY)
+        )
+        if counts is None or len(counts) != 1:
+            raise ValueError(
+                "Bridge shapes from one encoder need the media output counts "
+                "of one micro-batch."
+            )
+        counts = counts.as_tensor()
+        if counts is not None and counts.device.type != "cpu":
+            raise ValueError("Bridge media output counts must stay on the host.")
+        return (0 if counts is None else int(counts.sum()), hidden_size)
+
+    placement = (
+        None
+        if microbatch is None
+        else microbatch.data_dict.get(IMAGE_TOKEN_PLACEMENT_KEY)
+    )
+    if placement is None or len(placement) != 1:
+        raise ValueError(
+            "Bridge shapes from the batch need the image token placement of one "
+            "micro-batch (single_owner_loader with own-image decode)."
+        )
+    placement = placement.as_tensor()
+    rows = torch.zeros(num_encoder_ranks, dtype=torch.long).index_add_(
+        0, placement[:, 2], placement[:, 1]
+    )
+    return [(n, hidden_size) for n in rows.tolist()]
+
+
 def mimo_modality_token_indices(
     input_ids: torch.Tensor, data: Any, special_token_ids: dict[str, int]
 ) -> dict[str, Any]:
@@ -2384,7 +2425,8 @@ def mimo_modality_token_indices(
             f"The image token placement needs micro-batch size 1, got {len(placement)}."
         )
     # The placement is on the host: a GPU sync here would stall each LLM forward.
-    first_slots, rows = placement.as_tensor().unbind(1)
+    placement = placement.as_tensor()
+    first_slots, rows = placement[:, 0], placement[:, 1]
     num_image_tokens = int(rows.sum())
     # The images must cover the image token slots once each, without gaps.
     slot_order = torch.argsort(first_slots)

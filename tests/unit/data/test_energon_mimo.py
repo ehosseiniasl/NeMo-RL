@@ -51,13 +51,16 @@ def _prepared_visual_batch() -> dict[str, Any]:
     }
 
 
-def test_language_data_plane_batch_drops_all_multimodal_payloads() -> None:
+def test_language_data_plane_batch_keeps_counts_without_media_payloads() -> None:
     prepared = _prepared_visual_batch()
 
     language = mimo_data_plane_batch(prepared, role="language")
     encoder = mimo_data_plane_batch(prepared, role="encoder")
 
-    assert not any(isinstance(value, PackedTensor) for value in language.values())
+    assert not {"pixel_values", "imgs_sizes", "num_frames"} & language.keys()
+    assert (
+        language[MIMO_MEDIA_OUTPUT_COUNTS_KEY] is prepared[MIMO_MEDIA_OUTPUT_COUNTS_KEY]
+    )
     assert encoder["pixel_values"] is prepared["pixel_values"]
 
 

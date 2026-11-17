@@ -6095,6 +6095,89 @@ def test_mimo_setup_forwards_layer_wise_param_layout(layout, expected) -> None:
 
 
 @pytest.mark.mcore
+@pytest.mark.parametrize("num_encoder_ranks", [1, 3])
+def test_mimo_setup_derives_bridge_shapes_from_batch(num_encoder_ranks) -> None:
+    from nemo_rl.data.energon.mimo_image_split import image_token_placement
+    from nemo_rl.data.multimodal_utils import (
+        IMAGE_TOKEN_PLACEMENT_KEY,
+        MIMO_MEDIA_OUTPUT_COUNTS_KEY,
+        PackedTensor,
+    )
+    from nemo_rl.models.megatron.mimo import MIMOSFTConfig
+    from nemo_rl.models.megatron.setup import (
+        _mimo_bridge_shape_fns,
+        setup_mimo_model_and_optimizer,
+    )
+
+    calls = []
+
+    def setup_megatron_mimo(state, build_data_iterators_fn=None, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            schedulers={},
+            active_module_name="language",
+            global_state=state,
+            model=[],
+            optimizer=None,
+        )
+
+    parallelism = SimpleNamespace(
+        module_parallelisms={
+            "language": SimpleNamespace(data_parallel_size=2),
+            "images": SimpleNamespace(data_parallel_size=2 * num_encoder_ranks),
+        }
+    )
+    parallelism.get_parallelism = lambda name: parallelism.module_parallelisms[name]
+    megatron_cfg = MagicMock()
+    megatron_cfg.model.megatron_mimo_parallelism_config = parallelism
+    megatron_cfg.model.standard_provider.hidden_size = 8
+    with (
+        patch("nemo_rl.models.megatron.setup.GlobalState"),
+        patch(
+            "nemo_rl.models.megatron.setup._patch_bridge_signal_handler_for_worker_threads"
+        ),
+        patch(
+            "nemo_rl.models.megatron.setup._register_mistral_pretokenized_config_safe_global"
+        ),
+        patch(
+            "megatron.bridge.training.setup_megatron_mimo.setup_megatron_mimo",
+            autospec=True,
+            side_effect=setup_megatron_mimo,
+        ),
+    ):
+        setup_mimo_model_and_optimizer(
+            {
+                "megatron_cfg": {
+                    "mimo": {"parallelism": {}, "bridge_shapes_from_batch": True}
+                },
+                "pretrained_checkpoint": {"format": "megatron_bridge", "path": "/ckpt"},
+            },
+            megatron_cfg,
+            load_optimizer=True,
+            load_weights=True,
+        )
+
+    (shape_fn,) = calls[0]["bridge_recv_shape_fns"].values()
+    if num_encoder_ranks == 1:
+        data = {
+            MIMO_MEDIA_OUTPUT_COUNTS_KEY: PackedTensor(
+                [torch.tensor([2, 3, 4])], dim_to_pack=0
+            )
+        }
+        expected = (9, 8)
+    else:
+        # Encoder rank 0 encodes image 1, rank 1 images 0 and 2, rank 2 none.
+        placement = image_token_placement([2, 3, 4], [[1], [0, 2], []])
+        data = {IMAGE_TOKEN_PLACEMENT_KEY: PackedTensor([placement], dim_to_pack=0)}
+        expected = [(3, 8), (6, 8), (0, 8)]
+    assert shape_fn(SimpleNamespace(data_dict=data)) == expected
+    with pytest.raises(ValueError, match="single_owner_loader"):
+        _mimo_bridge_shape_fns(
+            MIMOSFTConfig(parallelism={}, single_owner_loader=False), megatron_cfg.model
+        )
+
+
+@pytest.mark.mcore
 def test_mimo_validate_model_paths_skips_conversion_cache() -> None:
     """MIMO loads HF weights itself; the flat-model cache must not be consulted."""
     from nemo_rl.models.megatron.setup import validate_model_paths
