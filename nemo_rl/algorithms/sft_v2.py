@@ -59,6 +59,7 @@ from nemo_rl.models.megatron.alignment import (
 )
 from nemo_rl.models.megatron.mimo import (
     hybridep_group_fits_mimo_replica,
+    mimo_batch_parallel_size,
     resolve_mimo_sft_config,
 )
 from nemo_rl.models.megatron.nm4_video_temporal_compression import (
@@ -1004,16 +1005,6 @@ def setup_sft_v2(
             raise ValueError("MIMO SFT v2 requires Energon-owned sequence packing.")
         if master_config.policy["train_micro_batch_size"] != 1:
             raise ValueError("MIMO SFT v2 currently requires train_micro_batch_size=1.")
-        model_overrides = (
-            master_config.policy["megatron_cfg"].get("model_overrides") or {}
-        )
-        for name in ("gtp_weight_remat_size", "expert_gtp_weight_remat_size"):
-            size = model_overrides.get(name)
-            if size is not None and size != 1:
-                raise NotImplementedError(
-                    "The pinned Bridge MIMO provider constructs singleton GTP groups; "
-                    f"{name}={size} requires Bridge MIMO GTP support."
-                )
     # Workers read policy.pretrained_checkpoint. YAML stores the block under
     # checkpointing, so copy it here the same way SFT v1 does.
     checkpointing_pretrained = master_config.checkpointing.pretrained_checkpoint
@@ -1175,7 +1166,7 @@ def setup_sft_v2(
             + module["tensor_model_parallel_size"]
             * module["context_parallel_size"]
             * module["pipeline_model_parallel_size"]
-            * module["data_parallel_size"]
+            * mimo_batch_parallel_size(module)
             for module in mimo_config.parallelism["module_parallelisms"].values()
         )
         last_node_workers = worker_count - sum(gpu_bundles_per_node[:-1])

@@ -1235,29 +1235,6 @@ def test_ordinary_loader_rpc_still_targets_replica_leaders() -> None:
     )
 
 
-def test_mimo_gtp2_rejected_before_worker_creation() -> None:
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
-
-    config = _valid_setup_config(
-        policy_overrides={
-            "megatron_cfg": {
-                "mimo": {"parallelism": {"module_parallelisms": {}}},
-                "model_overrides": {"gtp_weight_remat_size": 2},
-            }
-        }
-    )
-    config.data_plane = {"impl": "transfer_queue"}
-    config.data["energon"].topology_mapper = "default"
-    config.data["energon"].task_encoder.packing = object()
-    config.policy["train_micro_batch_size"] = 1
-    with patch("nemo_rl.algorithms.sft_v2.RayVirtualCluster") as cluster:
-        with pytest.raises(
-            NotImplementedError, match="requires Bridge MIMO GTP support"
-        ):
-            setup_sft_v2(config, MagicMock())
-        cluster.assert_not_called()
-
-
 def test_mimo_local_data_plane_needs_a_partition_for_the_next_batch() -> None:
     from nemo_rl.algorithms.sft_v2 import setup_sft_v2
 
@@ -1345,6 +1322,85 @@ def test_mimo_rank_spans_allow_one_vision_gpu_on_last_node(num_nodes, language_r
     assert cluster.call_args.kwargs["bundle_ct_per_node_list"] == [4] * (
         num_nodes - 1
     ) + [1]
+
+
+@pytest.mark.parametrize("gtp,egtp", [(1, 1), (2, 1), (1, 2)])
+def test_mimo_weight_shards_preserve_worker_count(gtp, egtp):
+    num_nodes, language_ranks = 5, 16
+    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
+
+    parallelism = {
+        "module_parallelisms": {
+            "language": {
+                "tensor_model_parallel_size": 1,
+                "context_parallel_size": language_ranks // 2,
+                "pipeline_model_parallel_size": 1,
+                "data_parallel_size": 2 // gtp,
+                "gtp_weight_remat_size": gtp,
+                "expert_gtp_weight_remat_size": egtp,
+                "rank_offset": 0,
+            },
+            "images": {
+                "tensor_model_parallel_size": 1,
+                "context_parallel_size": 1,
+                "pipeline_model_parallel_size": 1,
+                "data_parallel_size": 4,
+                "rank_offset": language_ranks,
+            },
+        }
+    }
+    config = _valid_setup_config(
+        sft_overrides={"max_num_steps": 1, "max_num_epochs": 1},
+        policy_overrides={
+            "megatron_cfg": {
+                "context_parallel_size": language_ranks // 2,
+                "mimo": {"parallelism": parallelism},
+                "model_overrides": {
+                    "gtp_weight_remat_size": gtp,
+                    "expert_gtp_weight_remat_size": egtp,
+                },
+            },
+            "sequence_packing": {"enabled": True, "fuse_loss": True},
+        },
+    )
+    config.data_plane = {"impl": "transfer_queue"}
+    config.data["energon"].topology_mapper = "default"
+    config.data["energon"].task_encoder.packing = SimpleNamespace(
+        name="greedy_knapsack",
+        options=SimpleNamespace(
+            max_sequence_length=128, sequence_length_pad_multiple=128
+        ),
+    )
+    config.data["train"] = {
+        "path": "/dataset",
+        "split": "train",
+        "virtual_epoch_length": 1,
+    }
+    config.policy.update(
+        {
+            "train_micro_batch_size": 1,
+            "max_total_sequence_length": 128,
+            "make_sequence_length_divisible_by": 128,
+            "tokenizer": {},
+        }
+    )
+    config.cluster = ClusterConfig(
+        num_nodes=num_nodes, gpus_per_node=4, segment_size=None
+    )
+    checkpointer = MagicMock()
+    checkpointer.get_resume_paths.return_value = (None, None)
+    with (
+        patch("nemo_rl.algorithms.sft_v2.get_node_block_counts", return_value=[]),
+        patch("nemo_rl.algorithms.sft_v2.CheckpointManager", return_value=checkpointer),
+        patch("nemo_rl.algorithms.sft_v2.RayVirtualCluster") as cluster,
+        patch(
+            "nemo_rl.algorithms.sft_v2.TQPolicy",
+            side_effect=RuntimeError("stop before weights"),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="stop before weights"):
+            setup_sft_v2(config, MagicMock())
+    assert cluster.call_args.kwargs["bundle_ct_per_node_list"] == [4] * num_nodes
 
 
 def test_max_steps_is_bounded_by_virtual_epochs() -> None:

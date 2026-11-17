@@ -66,6 +66,7 @@ from nemo_rl.data_plane.schema import (
 )
 from nemo_rl.distributed.named_sharding import GTP_WEIGHT_REMAT_AXIS
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.megatron.mimo import mimo_batch_parallel_size
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.flops_tracker import get_theoretical_tflops
@@ -1178,7 +1179,7 @@ class TQPolicy(TQDriverMixin, Policy):
         offset = language["rank_offset"]
         return [
             offset + lane * replica_width
-            for lane in range(language["data_parallel_size"])
+            for lane in range(mimo_batch_parallel_size(language))
         ]
 
     def finish_train_step(

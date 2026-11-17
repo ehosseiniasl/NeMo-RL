@@ -1,0 +1,25 @@
+# 12 encoder + 64 language GPUs: CP32, GTP2, DP1, EP32, EGTP1.
+# GBS4 / (DP1 * GTP2 * MBS1) = 2 accumulation steps.
+defaults: vlm_sft-mimo-nm4-19n4g-512k.yaml
+
+checkpointing:
+  checkpoint_dir: /data/nemorl-runs/vlm_sft-mimo-nm4-19n4g-512k-gtp2/${oc.env:NM4_CI_RUN_TAG,gtp2}
+
+policy:
+  megatron_cfg:
+    context_parallel_size: 32
+    model_overrides:
+      gtp_weight_remat_size: 2
+      # 524288 tokens / language CP 32.
+      moe_hybridep_max_num_tokens_per_rank: 16384
+    mimo:
+      parallelism:
+        module_parallelisms:
+          language:
+            context_parallel_size: 32
+            gtp_weight_remat_size: 2
+
+logger:
+  log_dir: logs/vlm_sft-mimo-nm4-19n4g-512k-gtp2/${oc.env:NM4_CI_RUN_TAG,gtp2}
+  wandb:
+    name: vlm_sft-mimo-nm4-19n4g-512k-gtp2-${oc.env:NM4_CI_RUN_TAG,gtp2}

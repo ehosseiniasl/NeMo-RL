@@ -4,6 +4,7 @@
 |---|---|---:|---|---|---:|---:|
 | [Smoke](vlm_sft-mimo-nm4-5n4g-2k-smoke.yaml) | `1,4` | 4 + 16 | 4 / 4 / 16 | 16 / 1 / 4 | 2,048 | 20 |
 | [19 nodes](vlm_sft-mimo-nm4-19n4g-512k.yaml) | `3,16` | 12 + 64 | 64 / 1 / 32 | 4 / 1 / 4 | 524,288 | 500 |
+| [19 nodes, GTP2](vlm_sft-mimo-nm4-19n4g-512k-gtp2.yaml) | `3,8,8` | 12 + 64 | 32 / 1 / 32 (GTP2) | 4 / 1 / 2 | 524,288 | 500 (inherited) |
 | [36 nodes](vlm_sft-mimo-nm4-36n4g-512k.yaml) | `4,8,8,8,8` | 16 + 128 | 64 / 2 / 32 | 8 / 1 / 4 | 524,288 | 500 |
 | [512 language GPUs](vlm_sft-mimo-nm4-144n4g-512llm-512k.yaml) | `16` + `8` x 16 | 64 + 512 | 64 / 8 / 32 | 32 / 1 / 4 | 524,288 | 12000 |
 | [Video T=2 smoke](vlm_sft-mimo-nm4-19n4g-512k-video-tc-smoke.yaml) | `3,16` | 12 + 64 | 64 / 1 / 32 | 4 / 1 / 4 | 524,288 | 30 |
@@ -183,3 +184,43 @@ The in-repo NM4 configs already set `temporal_patch_size: 1` (`nm4_generalist_*.
   Loading at 144 nodes has not been measured with these views.
 - Historical reference (AGA, rl-gym.73975125): smoke 20/20, about 9.2 s per update; the previous 18-node layout with `sft.max_num_steps=100`:
   10.12 s per update (mean of updates 11-100).
+
+## GTP2 production recipe
+
+[The GTP2 recipe](vlm_sft-mimo-nm4-19n4g-512k-gtp2.yaml) inherits the HF checkpoint,
+model, processor, dataset, MTP3, training schedule, and checkpoint settings from
+the base 19-node recipe. It overrides CP32/GTP2 and the corresponding per-rank
+token capacity, plus output names to keep runs separate. The inherited storage
+unit count remains `${mul:2, ${cluster.num_nodes}}`.
+It uses 12 encoder GPUs and 64 language GPUs (CP32, GTP2, DP1, EP32, EGTP1),
+with two independent language data lanes and two accumulation steps for GBS4.
+
+The [historical 200-step production run](https://wandb.ai/nvidia/rohit-nt4-posttraining/runs/ysbtk6av)
+used the embedding-reinitialized Megatron checkpoint and MTP2 with checkpoint
+saving disabled. It is a reference for the earlier setup, not GPU validation of
+this inherited HF/MTP3 recipe.
+
+The runtime needs Bridge [!50](https://gitlab-master.nvidia.com/dl/nemo/Megatron-Bridge/-/merge_requests/50),
+[!51](https://gitlab-master.nvidia.com/dl/nemo/Megatron-Bridge/-/merge_requests/51), and
+[!52](https://gitlab-master.nvidia.com/dl/nemo/Megatron-Bridge/-/merge_requests/52),
+in addition to the NeMo-RL GTP data-lane changes. Validation used
+`rl-nt4.78526129.sqsh`; keep the checkout and its submodules on the worker Python path.
+The recipe inherits `NVTE_USE_CUTLASS_GROUPED_GEMM=0`. In the inspected TE build
+`2.20.0.dev0+gd73cb8050d4a` from `rl-nt4.78526129.sqsh`, this flag's CUTLASS
+backend requires SM90 (Hopper), so setting it to `1` has no effect on GB300:
+both values select the cuBLAS fallback. This flag is separate from
+`NVTE_CUTEDSL_FUSED_GROUPED_MLP`, which remains inherited from the base recipe.
+
+Inside a running 19-node allocation with the repository mounted at `/opt/nemo-rl`:
+
+```bash
+export NM4_CI_RUN_TAG=gtp2-production-$(date -u +%Y%m%dT%H%M%SZ)
+uv run --no-sync examples/run_sft_v2.py \
+  --config examples/configs/sft_v2_tests/mimo/vlm_sft-mimo-nm4-19n4g-512k-gtp2.yaml
+```
+
+Logs and the W&B run name include `NM4_CI_RUN_TAG` (default: `gtp2`). Use a new
+tag for each run. For a matched GTP1 comparison, keep everything else fixed and
+set `policy.megatron_cfg.model_overrides.gtp_weight_remat_size=1`,
+`policy.megatron_cfg.mimo.parallelism.module_parallelisms.language.gtp_weight_remat_size=1`,
+and `policy.megatron_cfg.mimo.parallelism.module_parallelisms.language.data_parallel_size=2`.

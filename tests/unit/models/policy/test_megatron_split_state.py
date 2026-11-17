@@ -988,7 +988,9 @@ class TestFinish:
         group = object()
         w.mimo_runtime = SimpleNamespace(
             active_module_name=MIMO_LANGUAGE_MODULE_KEY,
-            local_pg_collection=SimpleNamespace(dp=group, dp_cp=group),
+            local_pg_collection=SimpleNamespace(
+                dp=object(), dp_gtp_remat=group, dp_cp=object()
+            ),
             schedulers={"language": w.scheduler},
         )
         w._assemble_step_metrics = MagicMock(return_value={})
@@ -1017,9 +1019,11 @@ class TestFinish:
             torch.tensor(0.5),
         )
 
-    def test_mimo_global_loss_sums_over_language_dp_not_cp(self, mock_module_symbols):
-        """Every CP rank of a lane holds the whole lane loss, so a sum over
-        DP x CP would report it CP times; the reduction must use the DP group."""
+    @pytest.mark.parametrize("gtp_size", [1, 2])
+    def test_mimo_global_loss_sums_over_language_data_lanes_not_cp(
+        self, mock_module_symbols, gtp_size
+    ):
+        """CP replicas share a lane loss; independent GTP lanes must be reduced."""
         from nemo_rl.algorithms.loss.interfaces import LossType
         from nemo_rl.models.policy.workers.megatron_policy_worker import (
             MIMO_LANGUAGE_MODULE_KEY,
@@ -1027,9 +1031,12 @@ class TestFinish:
 
         w = _make_worker(LossType.TOKEN_LEVEL)
         dp_group, dp_cp_group = object(), object()
+        dp_gtp_group = dp_group if gtp_size == 1 else object()
         w.mimo_runtime = SimpleNamespace(
             active_module_name=MIMO_LANGUAGE_MODULE_KEY,
-            local_pg_collection=SimpleNamespace(dp=dp_group, dp_cp=dp_cp_group),
+            local_pg_collection=SimpleNamespace(
+                dp=dp_group, dp_gtp_remat=dp_gtp_group, dp_cp=dp_cp_group
+            ),
             schedulers={MIMO_LANGUAGE_MODULE_KEY: w.scheduler},
         )
         w._assemble_step_metrics = MagicMock(return_value={})
@@ -1047,7 +1054,7 @@ class TestFinish:
 
         agg = mock_module_symbols["agg"]
         agg.assert_called_once()
-        assert agg.call_args.kwargs["data_parallel_group"] is dp_group
+        assert agg.call_args.kwargs["data_parallel_group"] is dp_gtp_group
 
     def test_mimo_sft_reports_the_in_model_loss_over_language_dp_cp(
         self, mock_module_symbols
@@ -1105,7 +1112,7 @@ class TestFinish:
         w.mimo_runtime = SimpleNamespace(
             active_module_name=MIMO_LANGUAGE_MODULE_KEY,
             local_pg_collection=SimpleNamespace(
-                dp=language_group, dp_cp=language_group
+                dp=object(), dp_gtp_remat=language_group, dp_cp=object()
             ),
             schedulers={MIMO_LANGUAGE_MODULE_KEY: w.scheduler},
         )
@@ -1164,7 +1171,10 @@ class TestFinish:
         w.mimo_runtime = SimpleNamespace(
             active_module_name=role,
             local_pg_collection=SimpleNamespace(
-                dp=language_group, dp_cp=language_group, pp=language_pp_group
+                dp=object(),
+                dp_gtp_remat=language_group,
+                dp_cp=object(),
+                pp=language_pp_group,
             ),
             schedulers={role: w.scheduler},
         )
@@ -2826,7 +2836,7 @@ class TestManualGC:
             active_module_name=module_name,
             module_to_grid_tuple={},
             local_pg_collection=SimpleNamespace(
-                dp=language_group, dp_cp=language_group
+                dp=object(), dp_gtp_remat=language_group, dp_cp=object()
             ),
             schedulers={module_name: w.scheduler},
         )
