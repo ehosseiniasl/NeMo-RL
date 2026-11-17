@@ -136,6 +136,9 @@ policy:
         NCCL_NET_PLUGIN: none
         VLLM_SDSA_CONFIG: '{"debug_full_attention": true}'
     vllm_kwargs:
+      mm_processor_kwargs:
+        size:
+          longest_edge: 2048
       kernel_config:
         enable_jit_warmup: false
         enable_cutedsl_warmup: false
