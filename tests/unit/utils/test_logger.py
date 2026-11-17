@@ -189,19 +189,63 @@ class TestTensorboardLogger:
             (2, 48.0),
         ]
 
+    @pytest.mark.parametrize("max_queue", [32, 128])
+    def test_process_exit_flushes_queued_histograms(
+        self, tmp_path: Path, max_queue: int
+    ) -> None:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, time\n"
+                "from nemo_rl.utils.logger import TensorboardConfig, TensorboardLogger\n"
+                "logger = TensorboardLogger(TensorboardConfig(max_queue=int(sys.argv[2])), log_dir=sys.argv[1])\n"
+                "async_writer = logger.writer._get_file_writer().event_writer._async_writer\n"
+                "write = async_writer._writer.write\n"
+                "def slow_write(data):\n"
+                "    time.sleep(0.01)\n"
+                "    return write(data)\n"
+                "async_writer._writer.write = slow_write\n"
+                "for step in range(150):\n"
+                "    logger.log_histogram([1.0, 2.0, 3.0], step, 'reward')\n"
+                "assert async_writer._byte_queue.qsize() > 0\n",
+                str(tmp_path),
+                str(max_queue),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        events = EventAccumulator(
+            str(tmp_path), size_guidance={"histograms": 0}
+        ).Reload()
+        histograms = events.Histograms("reward")
+        assert [event.step for event in histograms] == list(range(150))
+        assert all(event.histogram_value.num == 3 for event in histograms)
+        assert all(event.histogram_value.sum == 6.0 for event in histograms)
+
+    @pytest.mark.parametrize("max_queue", [None, 1, 32, 512])
+    @patch("nemo_rl.utils.logger.atexit.register")
     @patch("nemo_rl.utils.logger.SummaryWriter")
-    def test_init(self, mock_summary_writer, temp_dir):
+    def test_init(self, mock_summary_writer, mock_register, temp_dir, max_queue):
         """Test initialization of TensorboardLogger."""
-        cfg = {"log_dir": temp_dir}
+        cfg = (
+            TensorboardConfig(log_dir=temp_dir)
+            if max_queue is None
+            else TensorboardConfig(log_dir=temp_dir, max_queue=max_queue)
+        )
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         # The log_dir is passed to SummaryWriter but not stored as an attribute
-        mock_summary_writer.assert_called_once_with(log_dir=temp_dir)
+        mock_summary_writer.assert_called_once_with(
+            log_dir=temp_dir, max_queue=128 if max_queue is None else max_queue
+        )
+        mock_register.assert_called_once_with(logger.finish)
 
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_log_metrics(self, mock_summary_writer, temp_dir):
         """Test logging metrics to TensorboardLogger."""
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         metrics = {"loss": 0.5, "accuracy": 0.8}
@@ -262,7 +306,10 @@ class TestTensorboardLogger:
         assert records["single"] == 1 + 8
         assert records["batched"] == 1 + 2
 
-    def test_log_metrics_write_error_prints_a_warning(self, tmp_path, capsys):
+    @patch("nemo_rl.utils.logger.atexit.register")
+    def test_log_metrics_write_error_prints_a_warning(
+        self, mock_register, tmp_path, capsys
+    ):
         """A failed event write warns, as for single scalars, and does not stop training."""
         logger = TensorboardLogger(TensorboardConfig(), log_dir=str(tmp_path))
         async_writer = logger.writer._get_file_writer().event_writer._async_writer
@@ -287,7 +334,9 @@ class TestTensorboardLogger:
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_log_histogram(self, mock_summary_writer, temp_dir):
         """TensorBoard receives numeric histogram observations."""
-        logger = TensorboardLogger({"log_dir": temp_dir}, log_dir=temp_dir)
+        logger = TensorboardLogger(
+            TensorboardConfig(log_dir=temp_dir), log_dir=temp_dir
+        )
 
         logger.log_histogram([1.0, 2.0, 3.0], step=10, name="train/reward")
 
@@ -303,7 +352,9 @@ class TestTensorboardLogger:
         self, mock_summary_writer, temp_dir
     ):
         """An empty distribution does not fail TensorBoard logging."""
-        logger = TensorboardLogger({"log_dir": temp_dir}, log_dir=temp_dir)
+        logger = TensorboardLogger(
+            TensorboardConfig(log_dir=temp_dir), log_dir=temp_dir
+        )
 
         logger.log_histogram([], step=10, name="train/reward")
 
@@ -355,7 +406,7 @@ class TestTensorboardLogger:
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_log_metrics_with_prefix(self, mock_summary_writer, temp_dir):
         """Test logging metrics with a prefix to TensorboardLogger."""
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         metrics = {"loss": 0.5, "accuracy": 0.8}
@@ -374,7 +425,7 @@ class TestTensorboardLogger:
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_log_hyperparams(self, mock_summary_writer, temp_dir):
         """Test logging hyperparameters to TensorboardLogger."""
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         params = {"lr": 0.001, "batch_size": 32, "model": {"hidden_size": 128}}
@@ -394,7 +445,7 @@ class TestTensorboardLogger:
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_coerce_to_scalar_python_primitives(self, mock_summary_writer, temp_dir):
         """Test that Python primitives pass through unchanged."""
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         assert logger._coerce_to_scalar(42) == 42
@@ -407,7 +458,7 @@ class TestTensorboardLogger:
         """Test that numpy scalar types are coerced to Python primitives."""
         import numpy as np
 
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         # numpy scalar types
@@ -428,7 +479,7 @@ class TestTensorboardLogger:
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_coerce_to_scalar_torch_tensors(self, mock_summary_writer, temp_dir):
         """Test that torch scalar tensors are coerced to Python primitives."""
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         # 0-d tensors
@@ -444,7 +495,7 @@ class TestTensorboardLogger:
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_coerce_to_scalar_incompatible_types(self, mock_summary_writer, temp_dir):
         """Test that incompatible types return None."""
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         assert logger._coerce_to_scalar({"key": "value"}) is None
@@ -457,7 +508,7 @@ class TestTensorboardLogger:
         """Test that log_metrics correctly logs numpy/torch scalars."""
         import numpy as np
 
-        cfg = {"log_dir": temp_dir}
+        cfg = TensorboardConfig(log_dir=temp_dir)
         logger = TensorboardLogger(cfg, log_dir=temp_dir)
 
         metrics = {

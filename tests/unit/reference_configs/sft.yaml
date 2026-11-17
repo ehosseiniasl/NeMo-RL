@@ -321,6 +321,7 @@ logger:
     project: "sft-dev"
     name: "sft-dev-${data.train.dataset_name}"
   tensorboard:
+    max_queue: 128
     log_dir: "tb_logs-sft-dev-${data.train.dataset_name}"
   mlflow:
     experiment_name: "sft-dev"

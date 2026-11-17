@@ -241,6 +241,7 @@ logger:
     project: "rm-dev"
     name: "rm-dev-${data.train.dataset_name}"
   tensorboard:
+    max_queue: 128
     log_dir: "tb_logs-rm-dev-${data.train.dataset_name}"
   mlflow:
     experiment_name: "rm-dev"

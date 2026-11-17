@@ -333,6 +333,7 @@ logger:
     project: "dpo-dev"
     name: "dpo"
   tensorboard:
+    max_queue: 128
     log_dir: "tb_logs-dpo-dev"
   mlflow:
     experiment_name: "dpo-dev"
