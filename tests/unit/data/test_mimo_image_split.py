@@ -150,8 +150,8 @@ def test_image_token_placement_lists_images_in_encoder_row_order() -> None:
     # Images of 2, 3 and 4 rows; encoder rank 0 encodes image 1, encoder rank 1
     # encodes images 0 and 2.
     placement = image_token_placement([2, 3, 4], [[1], [0, 2]])
-    assert placement.tolist() == [[2, 3], [0, 2], [5, 4]]
-    assert image_token_placement([], [[], []]).tolist() == [[0, 0]]
+    assert placement.tolist() == [[2, 3, 0], [0, 2, 1], [5, 4, 1]]
+    assert image_token_placement([], [[], []]).tolist() == [[0, 0, 0]]
 
 
 def _replica_costs(assignment: list[list[tuple[int, int]]], costs) -> list[int]:

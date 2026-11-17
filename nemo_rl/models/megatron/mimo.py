@@ -31,6 +31,9 @@ class MIMOSFTConfig(BaseModel):
     parallelism: dict[str, Any]
     # True shares the encoder batch via TransferQueue; False uses local role loaders.
     single_owner_loader: bool = True
+    # Derive bridge receive shapes from host media metadata. Requires single-owner
+    # loading; multiple encoder sources also require own-image decode.
+    bridge_shapes_from_batch: bool = False
     # When encoder DP > language DP, the encoder ranks of a lane split each pack's
     # images and video tubelets into contiguous ranges of equal cost. Cost of one
     # unit = its patches per frame + this weight per frame.

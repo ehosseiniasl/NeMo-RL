@@ -58,6 +58,7 @@ from nemo_rl.data.multimodal_utils import (
     IMAGE_TOKEN_PLACEMENT_KEY,
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
     PackedTensor,
+    mimo_bridge_shapes,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -783,7 +784,7 @@ def test_own_tubelet_decode_assigns_whole_tubelets(count: int) -> None:
         assert sorted(frames) == list(range(len(plan.patch_sizes)))
 
     placement = parts[0][IMAGE_TOKEN_PLACEMENT_KEY].as_tensor()
-    assert placement.shape == (14, 2)
+    assert placement.shape == (14, 3)
     order = placement[:, 0].argsort()
     starts, rows = placement[order, 0], placement[order, 1]
     assert starts[0] == 0
@@ -805,6 +806,18 @@ def test_own_tubelet_decode_assigns_whole_tubelets(count: int) -> None:
         assert len(_output_counts(part)) == len(units)
     counts_in_rank_order = [n for part in parts for n in _output_counts(part)]
     assert counts_in_rank_order == placement[:, 1].tolist()
+    owners_in_rank_order = [
+        rank for rank, part in enumerate(parts) for _ in _output_counts(part)
+    ]
+    assert owners_in_rank_order == placement[:, 2].tolist()
+    wire, shapes = parts[0][IMAGE_TOKEN_PLACEMENT_KEY].to_wire()
+    restored = PackedTensor.from_wire(wire, shapes)
+    receive_shapes = mimo_bridge_shapes(
+        SimpleNamespace(data_dict={IMAGE_TOKEN_PLACEMENT_KEY: restored}),
+        num_encoder_ranks=count,
+        hidden_size=8,
+    )
+    assert receive_shapes == [(sum(_output_counts(part)), 8) for part in parts]
     # The units of all ranks, put in media order by the placement, are the
     # units of the full decode.
     units_in_rank_order = [unit for part in parts for unit in _units(part, temporal)]

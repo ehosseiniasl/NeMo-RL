@@ -250,18 +250,28 @@ def assign_images_to_encoder_ranks(
 def image_token_placement(
     image_rows: Sequence[int], images_per_encoder_rank: Sequence[Sequence[int]]
 ) -> torch.Tensor:
-    """Return (first image token slot, rows) per image, in encoder row order.
+    """Return (first image token slot, rows, encoder rank) per image, in encoder row order.
 
     A slot indexes the image tokens of the micro-batch. The LLM gets the rows by
-    encoder rank, then in media order. No images gives ``[[0, 0]]``: the data
+    encoder rank, then in media order. No images gives ``[[0, 0, 0]]``: the data
     plane drops a field that is empty in every micro-batch.
     """
     if not image_rows:
-        return torch.zeros((1, 2), dtype=torch.long)
+        return torch.zeros((1, 3), dtype=torch.long)
     rows = torch.tensor(image_rows, dtype=torch.long)
     first_slots = rows.cumsum(0) - rows
     row_order = [image for images in images_per_encoder_rank for image in images]
-    return torch.stack((first_slots[row_order], rows[row_order]), dim=1)
+    ranks = [
+        rank for rank, images in enumerate(images_per_encoder_rank) for _ in images
+    ]
+    return torch.stack(
+        (
+            first_slots[row_order],
+            rows[row_order],
+            torch.tensor(ranks, dtype=torch.long),
+        ),
+        dim=1,
+    )
 
 
 def assign_microbatches_to_replicas(
