@@ -25,6 +25,7 @@ replace-imports-with-any = [
   "zstandard.*",
 ]
 project-includes = [
+  "nemo_rl/data/energon/startup_optimizations/__init__.py",
   "docker/prune_uv_cache.py",
   "nemo_rl/experience/dynamic_sampling.py",
   "nemo_rl/environments/call_selection.py",
@@ -172,6 +173,8 @@ project-includes = [
   "nemo_rl/data/energon/multimodal/nemotron4_diagnostics.py",
   "nemo_rl/data/energon/multimodal/task_encoders/nemotron4_multimodal.py",
   "nemo_rl/data/energon/multimodal/task_encoders/nemotron4_tokenization.py",
+  "nemo_rl/data/energon/startup_optimizations/raw_tokenization.py",
+  "nemo_rl/data/energon/startup_optimizations/raw_boundaries.py",
   "nemo_rl/data/energon/multimodal/task_encoders/nemotron4_visual.py",
   "nemo_rl/data/energon/multimodal/types.py",
   "nemo_rl/data/energon/scripts/prepare_energon_dataset.py",

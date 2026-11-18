@@ -22,6 +22,7 @@ from typing import Any
 import torch
 
 from nemo_rl.data.energon.multimodal.types import CanonicalSFTSample
+from nemo_rl.data.energon.startup_optimizations.raw_boundaries import ByteBoundaries
 from nemo_rl.data.multimodal_utils import resolve_image_token_id
 
 # Unicode Private Use Area. Tokenizing prose never produces it, and text parts
@@ -686,6 +687,7 @@ def tokenize_nemotron_conversation(
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
     image_token_id: int | None = None,
+    raw_tokenizer: ByteBoundaries | None = None,
 ) -> list[dict[str, Any]]:
     """Tokenize once and return the exact reference target as a binary mask."""
     tokenizer = processor.tokenizer
@@ -756,7 +758,10 @@ def tokenize_nemotron_conversation(
                 "placeholders; found the multimodal marker in the conversation."
             )
         placeholder_positions = []
-        tokens, token_loss_mask = _raw_tokens_and_mask(rendered_messages, tokenizer)
+        tokenize_raw = (
+            raw_tokenizer if raw_tokenizer is not None else _raw_tokens_and_mask
+        )
+        tokens, token_loss_mask = tokenize_raw(rendered_messages, tokenizer)
     else:
         template = (
             _NEMOTRON_H_5P5_TEMPLATE
