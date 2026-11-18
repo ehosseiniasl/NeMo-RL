@@ -41,12 +41,14 @@ if TYPE_CHECKING:
 # expand image placeholders in __call__), so the two lists are kept apart.
 #   "omni":    Nemotron VL / Omni (vLLM's dynamic-resolution tiler)
 #   "pixtral": Mistral3 (vLLM's Mistral3 / Pixtral processor)
+#   "nemotron4": remote-code nemotron4 SSA processor (vLLM's native Nemotron4 processor)
 _MEDIA_CAPTURE_FAMILY_BY_PROCESSOR: dict[str, str] = {
     "NemotronNanoVLV2Processor": "omni",
     "NemotronH_Nano_Omni_Reasoning_V3Processor": "omni",
     "NemotronH_Omni_Reasoning_V3Processor": "omni",
     "NemotronH_Super_Omni_Reasoning_V3Processor": "omni",
     "PixtralProcessor": "pixtral",
+    "Nemotron4Processor": "nemotron4",
 }
 MEDIA_CAPTURE_FAMILIES = frozenset(_MEDIA_CAPTURE_FAMILY_BY_PROCESSOR.values())
 
@@ -58,7 +60,7 @@ def media_capture_family(processor: Any) -> str | None:
         processor: The run's HF processor.
 
     Returns:
-        ``"omni"`` or ``"pixtral"``, or ``None`` when token capture cannot stage
+        ``"omni"``, ``"pixtral"`` or ``"nemotron4"``, or ``None`` when token capture cannot stage
         this processor's media.
     """
     return _MEDIA_CAPTURE_FAMILY_BY_PROCESSOR.get(type(processor).__name__)
@@ -341,6 +343,86 @@ class MediaColumnSpec:
         return 3 * self.patch_size**2
 
 
+@dataclass(frozen=True, kw_only=True)
+class Nemotron4CaptureSpec:
+    """Checkpoint metadata for row-separated, spatially merged image tokens."""
+
+    spatial_merge_size: int
+    image_break_token_id: int
+    image_end_token_id: int
+
+    def __post_init__(self) -> None:
+        if type(self.spatial_merge_size) is not int or self.spatial_merge_size <= 0:
+            raise ValueError("Nemotron4 capture requires a positive spatial merge size")
+        ids = (self.image_break_token_id, self.image_end_token_id)
+        if (
+            any(type(value) is not int or value < 0 for value in ids)
+            or ids[0] == ids[1]
+        ):
+            raise ValueError("Nemotron4 capture requires distinct break/end token IDs")
+
+
+def _processed_nemotron4_tensors(
+    data: dict[str, Any], modality: str, *, patch_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if modality != "image":
+        raise MediaCaptureRejected("Nemotron4 capture currently supports images only")
+    pixels = data.get("pixel_values")
+    if (
+        not isinstance(pixels, torch.Tensor)
+        or pixels.ndim != 3
+        or pixels.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+    ):
+        raise MediaCaptureRejected(
+            "Nemotron4 capture requires processed floating CHW pixels"
+        )
+    sizes = _geometry_tensor(list(pixels.shape[-2:])).reshape(1, 2)
+    return pack_images(pixels.unsqueeze(0), sizes, patch_size=patch_size), sizes
+
+
+def _nemotron4_embedding_positions(
+    tokens: list[int],
+    span: Any,
+    sizes: torch.Tensor,
+    *,
+    image_token_id: int | None,
+    patch_size: int,
+    spec: Nemotron4CaptureSpec,
+) -> list[int]:
+    if image_token_id is None or image_token_id in (
+        spec.image_break_token_id,
+        spec.image_end_token_id,
+    ):
+        raise MediaCaptureRejected(
+            "Nemotron4 capture requires distinct image token IDs"
+        )
+    height, width = sizes[0].tolist()
+    spacing = patch_size * spec.spatial_merge_size
+    if height % spacing or width % spacing:
+        raise MediaCaptureRejected(
+            "Nemotron4 image geometry does not match the merged grid"
+        )
+    rows, columns = height // spacing, width // spacing
+    expected = ([image_token_id] * columns + [spec.image_break_token_id]) * rows
+    expected[-1] = spec.image_end_token_id
+    if tokens != expected:
+        raise MediaCaptureRejected(
+            "Nemotron4 placeholder tokens disagree with the merged image grid"
+        )
+    mask = span.is_embed
+    expected_mask = torch.tensor([token == image_token_id for token in expected])
+    if (
+        not isinstance(mask, torch.Tensor)
+        or mask.dtype != torch.bool
+        or tuple(mask.shape) != (len(expected),)
+        or not torch.equal(mask.cpu(), expected_mask)
+    ):
+        raise MediaCaptureRejected(
+            "Nemotron4 image embedding mask disagrees with the merged grid"
+        )
+    return expected_mask.nonzero().flatten().tolist()
+
+
 def _geometry_tensor(value: Any) -> torch.Tensor:
     tensor = torch.as_tensor(value)
     if (
@@ -348,7 +430,7 @@ def _geometry_tensor(value: Any) -> torch.Tensor:
         or bool((tensor <= 0).any())
         or bool((tensor > torch.iinfo(torch.int32).max).any())
     ):
-        raise MediaCaptureRejected("Omni media geometry requires positive int32 values")
+        raise MediaCaptureRejected("Media geometry requires positive int32 values")
     return tensor.to(dtype=torch.int32)
 
 
@@ -464,6 +546,7 @@ def capture_processed_media(
     media_family: str = "omni",
     cast_pixel_dtype: torch.dtype | None = None,
     spatial_merge_size: int | None = None,
+    nemotron4: Nemotron4CaptureSpec | None = None,
 ) -> CapturedMedia:
     """Validate retained media and capture only newly appended occurrences.
 
@@ -476,7 +559,9 @@ def capture_processed_media(
     end token, so an image has one embedding run per row;
     ``spatial_merge_size`` lets the embedding count be checked against the
     image geometry. ``cast_pixel_dtype`` (Pixtral only) is the staging
-    column's pinned pixel dtype.
+    column's pinned pixel dtype. ``"nemotron4"`` (vLLM's native Nemotron4
+    processor) is selected by passing ``nemotron4``, which takes precedence
+    over the other families.
     """
     if media_family not in MEDIA_CAPTURE_FAMILIES:
         raise MediaCaptureRejected(f"Unsupported media family {media_family!r}")
@@ -485,7 +570,7 @@ def capture_processed_media(
     kwargs = engine_prompt.get("mm_kwargs") or {}
     if (set(placeholders) | set(kwargs)) - {"image", "video"}:
         raise MediaCaptureRejected(
-            "Omni token capture supports images and native video only"
+            "Token capture supports images and native video only"
         )
     occurrences: list[tuple[int, Literal["image", "video"], Any, Any]] = []
     modalities: tuple[Literal["image"], Literal["video"]] = ("image", "video")
@@ -527,7 +612,11 @@ def capture_processed_media(
         previous_end = span.offset + span.length
         data = item.get_data()
         assert patch_size is not None
-        if media_family == "pixtral":
+        if nemotron4 is not None:
+            patches, sizes = _processed_nemotron4_tensors(
+                data, modality, patch_size=patch_size
+            )
+        elif media_family == "pixtral":
             patches, sizes = _processed_pixtral_tensors(
                 data, modality, patch_size=patch_size, pixel_dtype=cast_pixel_dtype
             )
@@ -542,7 +631,18 @@ def capture_processed_media(
         sizes_parts.append(sizes)
         frame_counts.append(sizes.shape[0])
         local_tokens = tokens[span.offset : previous_end]
-        if modality == "video":
+        if nemotron4 is not None:
+            positions = _nemotron4_embedding_positions(
+                local_tokens,
+                span,
+                sizes,
+                image_token_id=image_token_id,
+                patch_size=patch_size,
+                spec=nemotron4,
+            )
+            assert image_token_id is not None
+            token_id = image_token_id
+        elif modality == "video":
             if image_token_id is None:
                 raise MediaCaptureRejected(
                     "Native video capture requires the image-context token ID"

@@ -39,6 +39,7 @@ from nemo_rl.data.captured_media import (
     CapturedMediaItem,
     MediaCaptureRejected,
     MediaColumnSpec,
+    Nemotron4CaptureSpec,
     capture_processed_media,
     media_tensor_digests,
     verified_media_items,
@@ -464,13 +465,15 @@ class VllmAsyncGenerationWorkerImpl(
         self._cut_routes_dtype: torch.dtype | None = None
         self._capture_patch_size: int | None = None
         self._capture_image_token_id: int | None = None
-        # "omni" (Nemotron Omni dynamic tiler) or "pixtral" (vLLM Mistral3): the
+        # "omni" (Nemotron Omni dynamic tiler), "pixtral" (vLLM Mistral3) or
+        # "nemotron4" (native Nemotron4 images): the
         # family the driver picked, set by setup_token_capture with media.
         self._capture_media_family: str = "omni"
         self._capture_spatial_merge_size: int | None = None
         # Pixtral: the staging column's pinned dtype, which captured pixels are
         # cast to. None for Omni, whose pixels already arrive in it.
         self._capture_cast_pixel_dtype: torch.dtype | None = None
+        self._capture_nemotron4: Nemotron4CaptureSpec | None = None
         # TQTokenSource installed by setup_token_capture. The media path reads
         # parent-chain rows through it directly; prefix resolution goes through
         # the shared ChainPrefixCache below.
@@ -932,7 +935,7 @@ class VllmAsyncGenerationWorkerImpl(
         # loop is busy serving rollouts. Capture writes land in other segments.
         dp_client = build_data_plane_client(dp_cfg, bootstrap=False, segment_size=0)
         self._capture_dp_client = dp_client
-        # The Omni processor emits pixels in the engine's model dtype; the
+        # Supported native processors emit pixels in the engine's model dtype; the
         # sink pins its media column to it so text-call sentinels never
         # introduce a second dtype (TQ keeps one dtype per field).
         pixel_dtype = self.llm.model_config.dtype if capture_media else None
@@ -950,7 +953,7 @@ class VllmAsyncGenerationWorkerImpl(
         if capture_media:
             # The driver picks the family from the run's processor
             # (captured_media.media_capture_family); this only checks that vLLM
-            # built the matching processor. Both families stage the same packed
+            # built the matching processor. All families stage the same packed
             # imgs / imgs_sizes columns, so tq_token_sink.py and
             # rollout_reassembler.py are shared. The driver rejects Pixtral
             # until a learner reads that layout, so the Pixtral branch below is
@@ -962,7 +965,38 @@ class VllmAsyncGenerationWorkerImpl(
             )
 
             info = self.llm.renderer.get_mm_processor().info
-            if media_family == "pixtral":
+            self._capture_nemotron4 = None
+            if media_family == "nemotron4":
+                from vllm.model_executor.models.nemotron4_vl import (
+                    Nemotron4ProcessingInfo,
+                )
+
+                if not isinstance(info, Nemotron4ProcessingInfo):
+                    raise ValueError(
+                        "Nemotron4 capture requires the native vLLM processor"
+                    )
+                processor = info.get_hf_processor()
+
+                def token_id(value: int) -> int:
+                    if (
+                        type(value) is not int
+                        or value < 0
+                        or value == processor.tokenizer.unk_token_id
+                    ):
+                        raise ValueError(
+                            "Nemotron4 capture requires known nonnegative image marker IDs"
+                        )
+                    return value
+
+                self._capture_media_family = "nemotron4"
+                self._capture_image_token_id = token_id(processor.image_token_id)
+                self._capture_patch_size = int(processor.patch_size)
+                self._capture_nemotron4 = Nemotron4CaptureSpec(
+                    spatial_merge_size=processor.spatial_merge_size,
+                    image_break_token_id=token_id(processor.image_break_token_id),
+                    image_end_token_id=token_id(processor.image_end_token_id),
+                )
+            elif media_family == "pixtral":
                 if not isinstance(info, Mistral3ProcessingInfo):
                     raise ValueError(
                         "Pixtral media capture requires vLLM's Mistral3 processor; "
@@ -1321,6 +1355,7 @@ class VllmAsyncGenerationWorkerImpl(
             # Pinned at setup to the staging column's dtype (None for Omni).
             cast_pixel_dtype=self._capture_cast_pixel_dtype,
             spatial_merge_size=self._capture_spatial_merge_size,
+            nemotron4=self._capture_nemotron4,
         )
         if self._hash_captured_media:
             # Hash once per call here, off the event loop, so a prefix cut can
