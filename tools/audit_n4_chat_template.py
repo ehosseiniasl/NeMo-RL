@@ -28,9 +28,46 @@ import struct
 from copy import deepcopy
 from pathlib import Path
 
+# Forge N4 chat-template layouts with known whitespace. The encoder accepts both.
+# !6136 ends every turn with "<|im_end|>\n" and keeps assistant text as is.
+# !5223 omits the newline after the last turn, strips trailing whitespace from
+# assistant text, and adds a newline before the tool calls and after each call.
+TEMPLATE_LAYOUTS = ("!6136", "!5223")
 
-def example_cases(thinking):
-    """Small, readable fixtures with independently written supervised text."""
+
+def template_layout(processor):
+    """Return the Forge layout of the processor's N4 chat template."""
+    rendered = processor.apply_chat_template(
+        [
+            {"role": "user", "content": "N4 layout check"},
+            {"role": "assistant", "content": "OK"},
+        ],
+        tokenize=False,
+        add_generation_prompt=False,
+        truncate_history_thinking=False,
+        enable_thinking=False,
+    )
+    if isinstance(rendered, list) and len(rendered) == 1:
+        rendered = rendered[0]
+    if rendered.endswith("OK<|im_end|>\n"):
+        return "!6136"
+    if rendered.endswith("OK<|im_end|>"):
+        return "!5223"
+    raise ValueError(
+        "Unknown N4 chat-template layout: the last assistant turn does not end "
+        "with 'OK<|im_end|>' or 'OK<|im_end|>\\n'. This tool supports the Forge "
+        f"layouts {TEMPLATE_LAYOUTS} only."
+    )
+
+
+def example_cases(thinking, layout="!6136"):
+    """Small, readable fixtures with independently written supervised text.
+
+    The expected text depends on the template layout (see TEMPLATE_LAYOUTS).
+    """
+    if layout not in TEMPLATE_LAYOUTS:
+        raise ValueError(f"Unknown N4 chat-template layout {layout!r}.")
+    trims = layout == "!5223"
     close = "</think>" if thinking else ""
     stop = "<|im_end|>"
     system = {"role": "system", "content": "You are a helpful assistant."}
@@ -112,7 +149,7 @@ def example_cases(thinking):
     add(
         "response-whitespace",
         [system, user, {"role": "assistant", "content": "\n\n Hola. \n"}],
-        close + "\n\n Hola." + stop,
+        close + ("\n\n Hola." if trims else "\n\n Hola. \n") + stop,
     )
     reasoning = "I should translate the word." if thinking else ""
     reason_prefix = reasoning + close
@@ -191,7 +228,11 @@ def example_cases(thinking):
         "id": "lookup-call",
         "function": {"name": "lookup", "arguments": {"key": "hello"}},
     }
-    call_text = "<tool_call>\n<function=lookup>\n<parameter=key>\nhello\n</parameter>\n</function>\n</tool_call>\n"
+    call_text = "<tool_call>\n<function=lookup>\n<parameter=key>\nhello\n</parameter>\n</function>\n</tool_call>"
+    calls_open = ""
+    if trims:
+        call_text += "\n"
+        calls_open = "\n"
     for with_reasoning in [False, True] if thinking else [False]:
         first = {"role": "assistant", "content": "", "tool_calls": [call]}
         final = {"role": "assistant", "content": "Hola."}
@@ -201,7 +242,7 @@ def example_cases(thinking):
         expected = (
             ("LOOKUP" if with_reasoning else "")
             + close
-            + "\n"
+            + calls_open
             + call_text
             + stop
             + ("ANSWER" if with_reasoning else "")
@@ -231,7 +272,7 @@ def example_cases(thinking):
             {"role": "tool", "tool_call_id": "lookup-call", "content": "second"},
             {"role": "assistant", "content": "Hola."},
         ],
-        close + "\n" + call_text * 2 + stop + close + "Hola." + stop,
+        close + calls_open + call_text * 2 + stop + close + "Hola." + stop,
         tools,
     )
     add(
@@ -289,9 +330,22 @@ def example_cases(thinking):
 
 
 def inspect_log(
-    processor, messages, tools, thinking, log, expected=None, *, reasoning_effort=None
+    processor,
+    messages,
+    tools,
+    thinking,
+    log,
+    expected=None,
+    *,
+    reasoning_effort=None,
+    layout=None,
 ):
-    """Oracle uses literal N4 role/think boundaries, not encoder mask helpers."""
+    """Oracle uses literal N4 role/think boundaries, not encoder mask helpers.
+
+    layout is the Forge layout from template_layout(); it is detected when None.
+    """
+    if layout is None:
+        layout = template_layout(processor)
     tokenizer = processor.tokenizer
     kwargs = dict(
         tokenize=False,
@@ -313,6 +367,8 @@ def inspect_log(
     decode = lambda values: tokenizer.decode(values, clean_up_tokenization_spaces=False)
     assert decode(ids) == whole, "Whole token sequence does not round-trip"
     assert len(ids) == len(mask) and set(mask) <= {0, 1}
+    # Both Forge layouts put "\n" between turns; only the end of the render differs.
+    assert "<|im_end|><|im_start|>" not in whole, "Turns are not separated by a newline"
     spans = []
     prefix = "<think>" if thinking else "<think></think>"
     for header in re.finditer(re.escape("<|im_start|>assistant\n"), whole):
@@ -357,7 +413,8 @@ def inspect_log(
         completed = processor.apply_chat_template(
             messages[: index + 1], add_generation_prompt=False, **kwargs
         )
-        assert completed == whole[:end]
+        # A render that ends at this turn: !6136 adds "\n" after it, !5223 does not.
+        assert completed == whole[:end] + ("\n" if layout == "!6136" else "")
         boundaries.append(
             {
                 "message_index": index,
@@ -398,7 +455,7 @@ def inspect_log(
 
 
 def audit_payload(
-    processor, encoder, payload, expected=None, *, source_subflavors=None
+    processor, encoder, payload, expected=None, *, source_subflavors=None, layout=None
 ):
     from nemo_rl.data.energon.multimodal.cookers.generic import cook_conversation
 
@@ -470,6 +527,7 @@ def audit_payload(
         log,
         expected,
         reasoning_effort=reasoning_effort,
+        layout=layout,
     )
     result["thinking"] = thinking
     result["reasoning_effort"] = reasoning_effort
@@ -572,10 +630,12 @@ def main():
             only_unmask_final=False,
             mimo_role="language",
         )
-        for case in example_cases(thinking):
+        layout = template_layout(processor)
+        print("TEMPLATE LAYOUT", layout, flush=True)
+        for case in example_cases(thinking, layout):
             expected = case["expected"]
             payload = {**case["payload"], "enable_thinking": thinking}
-            result = audit_payload(processor, encoder, payload, expected)
+            result = audit_payload(processor, encoder, payload, expected, layout=layout)
             records.append(
                 {
                     "name": case["name"],
@@ -617,6 +677,7 @@ def main():
                             "reasoning_effort": effort,
                             "enable_thinking": source_mode,
                         },
+                        layout=layout,
                     )
                 except ValueError as error:
                     rejections.append(

@@ -59,7 +59,7 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import
     n4_sample_thinking_options,
     tokenize_nemotron_conversation,
     validate_n4_processor_template,
-    validate_text_content,
+    validate_source_media_tags,
 )
 from nemo_rl.data.energon.multimodal.types import (
     CanonicalSFTSample,
@@ -75,8 +75,8 @@ from nemo_rl.data.multimodal_utils import (
     resolve_to_image,
 )
 
-# The marker sits between two special tokens, so encoding segment-by-segment
-# cannot merge across the splice boundary.
+# Internal wrapper retained for legacy prompt formats. The processor-template
+# path replaces it with the processor's configured image and end tokens.
 COMPACT_IMAGE_PLACEHOLDER = f"<img>{MM_MARKER}</img>"
 
 # Serializes the temporary av_open rebind below. Loader workers are separate
@@ -380,6 +380,12 @@ def _render_compact_messages(
 ) -> tuple[list[dict[str, Any]], list[tuple[int, MediaRef]]]:
     # materialize=False; see _render_omni_messages. This renderer discards the
     # payload the same way.
+    validate_source_media_tags(
+        sample.messages, sample_key=sample.__key__, prompt_format=prompt_format
+    )
+    validate_source_media_tags(
+        sample.tools, sample_key=sample.__key__, prompt_format=prompt_format
+    )
     messages = _normalize_messages(sample, materialize=False)
     if patch_conversation_enabled(sample.__subflavors__, prompt_format=prompt_format):
         patch_conversation_messages(messages, tools=sample.tools)
@@ -400,7 +406,6 @@ def _render_compact_messages(
             part_type = part["type"]
             if part_type == "text":
                 text = str(part.get("text", ""))
-                validate_text_content(text, sample_key=sample.__key__)
                 rendered_content.append({"type": "text", "text": text})
                 continue
             if part_type not in {"image", "video", "video_frame"}:
@@ -786,6 +791,11 @@ class _NemotronVisualProcessorAdapter:
             self._image_break_token_id = _token_id(
                 processor.tokenizer, processor.image_break_token
             )
+            if not isinstance(getattr(processor, "image_end_token", None), str):
+                raise ValueError(
+                    "HF NM4 visual path requires a processor image_end_token."
+                )
+            _token_id(processor.tokenizer, processor.image_end_token)
             self._hf_resize_shape = importlib.import_module(
                 type(processor.image_processor).__module__
             ).get_resize_output_image_size
@@ -1456,7 +1466,13 @@ class _NemotronVisualProcessorAdapter:
         return tuple(plans)
 
     def preencode(self, sample: CanonicalSFTSample) -> EncodedSFTSample:
-        """Tokenize compact placeholders and retain the exact visual plan."""
+        """Tokenize compact placeholders and retain the exact visual plan.
+
+        Only synthetic placeholders count against the visual plan. Namespaced
+        control tags are rejected before rendering. On the processor
+        chat-template path, legacy image spellings are ordinary prose; legacy
+        prompt formats still reject them before rendering.
+        """
         video_selections = self._video_selections(sample)
         messages, occurrences = _render_compact_messages(
             sample,
@@ -1495,10 +1511,6 @@ class _NemotronVisualProcessorAdapter:
         )
         # Separate the two ways the placeholder count can disagree with the plan.
         # Conflating them blames truncation for samples that were never truncated.
-        #
-        # A literal "<image>" in prose no longer reaches here: placeholders are
-        # counted by splice position, and validate_text_content rejects the row
-        # at render time. So this fires only on a renderer/planner disagreement.
         if image_tokens_before_truncation != compact_placeholders:
             raise ValueError(
                 f"Nemotron sample {sample.__key__!r} rendered "

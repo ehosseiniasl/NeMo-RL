@@ -24,7 +24,7 @@
                 {%- set text_ns.val = text_ns.val + (part['text'] | default('', true)) -%}
             {%- endif -%}
         {%- endfor -%}
-        {%- if '<image>' in text_ns.val -%}
+        {%- if '<nemo:img>' in text_ns.val -%}
             {%- set counters.images = 0 -%}
         {%- endif -%}
         {%- if '<video>' in text_ns.val -%}
@@ -39,9 +39,9 @@
                 {%- if counters.images > 0 -%}
                     {%- if counters.images > 1 -%}
                         {%- set content_ns.val = content_ns.val + sep
-                            + '<image ' + render_ns.image_index|string + '><image>' -%}
+                            + '<image ' + render_ns.image_index|string + '><nemo:img>' -%}
                     {%- else -%}
-                        {%- set content_ns.val = content_ns.val + sep + '<image>' -%}
+                        {%- set content_ns.val = content_ns.val + sep + '<nemo:img>' -%}
                     {%- endif -%}
                     {%- set render_ns.after_text = false -%}
                 {%- endif -%}
@@ -79,15 +79,16 @@
     {%- set ns.last_user_idx = loop.index0 %}
   {%- endif %}
 {%- endfor %}
-{{- "<|im_start|>system\n" ~ render_content(system_message) -}}
+{%- set system_content = render_content(system_message) -%}
+{{- "<|im_start|>system\n" ~ system_content -}}
 {%- if enable_thinking -%}
-    {%- if system_message | length > 0 -%}
+    {%- if system_content | length > 0 -%}
         {{- "\n\n" -}}
     {%- endif -%}
     {{- 'The system is called with `reasoning_effort=' + reasoning_effort + '`, where `reasoning_effort` indicates how thorough to reason in your thinking trace (excluding the response) and possible values are `medium`, `high`, and `max`.' -}}
 {%- endif -%}
 {%- if tools is defined and tools is iterable and tools | length > 0 -%}
-    {%- if (system_message | length > 0) or enable_thinking %}
+    {%- if (system_content | length > 0) or enable_thinking %}
         {{- "\n\n" -}}
     {%- endif -%}
     {{- "# Tools\n\nYou have access to the following functions:\n\n" -}}
@@ -128,9 +129,9 @@
     {%- endfor -%}
     {{- "\n</tools>" -}}
 {%- endif -%}
-{{- '<|im_end|>' ~ ('\n' if loop_messages or add_generation_prompt else '') -}}
+{{- '<|im_end|>\n' -}}
 {%- for message in loop_messages -%}
-    {%- set turn_separator = '\n' if not loop.last or add_generation_prompt else '' -%}
+    {%- set turn_separator = '\n' -%}
     {%- set content = render_content(message.content | default('', true)) -%}
     {%- if message.role == "assistant" -%}
         {%- if message.reasoning_content is string -%}
@@ -146,7 +147,7 @@
                 {%- set include_content = not (truncate_history_thinking and loop.index0 < ns.last_user_idx) -%}
                 {%- if content is string and content | trim | length > 0 -%}
                     {%- if include_content -%}
-                        {{- (content | trim) ~ '\n' -}}
+                        {{- content -}}
                     {%- else -%}
                         {%- set c = (content | string) -%}
                         {%- if '</think>' in c -%}
@@ -156,7 +157,7 @@
                         {%- endif -%}
                         {%- set c = "<think></think>" ~ c -%}
                         {%- if c | length > 0 -%}
-                            {{- c ~ '\n' -}}
+                            {{- c -}}
                         {%- endif -%}
                     {%- endif -%}
                 {%- else -%}
@@ -174,18 +175,17 @@
                                 {{- args_value ~ '\n</parameter>\n' -}}
                             {%- endfor -%}
                         {%- endif -%}
-                    {{- '</function>\n</tool_call>\n' -}}
+                    {{- '</function>\n</tool_call>' -}}
                 {%- endfor -%}
                 {{- '<|im_end|>' ~ turn_separator -}}
         {%- else -%}
             {%- if not (truncate_history_thinking and loop.index0 < ns.last_user_idx) -%}
-                {{- '<|im_start|>assistant\n' ~ (content | default('', true) | string | trim) ~ '<|im_end|>' ~ turn_separator -}}
+                {{- '<|im_start|>assistant\n' ~ (content | default('', true) | string) ~ '<|im_end|>' ~ turn_separator -}}
             {%- else -%}
                 {%- set c = (content | default('', true) | string) -%}
                 {%- if '<think>' in c and '</think>' in c -%}
                     {%- set c = "<think></think>" ~ c.split('</think>')[-1] -%}
                 {%- endif -%}
-                {%- set c = c | trim -%}
                 {%- if c | length > 0 -%}
                     {{- '<|im_start|>assistant\n' ~ c ~ '<|im_end|>' ~ turn_separator -}}
                 {%- else -%}

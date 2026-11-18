@@ -47,8 +47,9 @@ def processor() -> PixtralProcessor:
     assets = Path(__file__).parent / "assets" / "n4_forge_v7"
     config = json.loads((assets / "tokenizer.json").read_text())
     # Exercise a checkpoint's alternate image spellings with the same N4 IDs.
-    aliases = {"<image>": "<img>", "<image_break>": "<img_break>"}
     vocab = config["model"]["vocab"]
+    by_id = {index: spelling for spelling, index in vocab.items()}
+    aliases = {by_id[18]: "<img>", by_id[19]: "</img>", by_id[20]: "<img_break>"}
     for original, alias in aliases.items():
         vocab[alias] = vocab.pop(original)
     for token in config["added_tokens"]:
