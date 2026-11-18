@@ -532,6 +532,7 @@ def test_context_parallel_overrides_preserve_provider_defaults(monkeypatch, conf
         ("linear_cp_mode", "chunkwise"),
         ("linear_cp_layout", "contiguous"),
         ("attention_cp_layout", "zigzag"),
+        ("tensor_parallel_num_sequence_shards", 2),
     ],
 )
 def test_context_parallel_overrides_reject_unsupported_provider(
