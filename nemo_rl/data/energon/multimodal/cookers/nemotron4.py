@@ -19,6 +19,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -1409,6 +1410,149 @@ def cook_omcat_legacy_conversation_monolithic(
     return _canonical_sample(sample, messages=messages, media=media)
 
 
+def _openai_image_path(part: Mapping[str, Any]) -> str:
+    source = part.get("image_url")
+    path = source.get("url") if isinstance(source, Mapping) else source
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        raise ValueError(
+            f"OpenAI image_url parts must name an absolute local path; got {path!r}."
+        )
+    return path
+
+
+def _parse_openai_tool_arguments(message: dict[str, Any]) -> None:
+    """Parse JSON-string tool-call arguments into objects, in place."""
+    calls = message.get("tool_calls")
+    if calls is None:
+        return
+    if not isinstance(calls, list):
+        raise ValueError("OpenAI local-image tool_calls must be a list.")
+    for call in calls:
+        if not isinstance(call, dict):
+            raise ValueError("OpenAI local-image tool calls must be objects.")
+        function = call.get("function", call)
+        if not isinstance(function, dict):
+            raise ValueError("OpenAI local-image tool calls require a function object.")
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+            function["arguments"] = arguments
+        if arguments is None and "arguments" in function:
+            # The V7 template checks only `is defined`, so an explicit null
+            # reaches `arguments|items` and raises. {} renders like a missing key.
+            function["arguments"] = {}
+        elif arguments is not None and not isinstance(arguments, dict):
+            raise ValueError("OpenAI local-image function arguments must be an object.")
+
+
+@supports_model_families("nemotron")
+@stateless
+@cooker(need_cache=True)
+def cook_openai_local_images(
+    sample: CrudeSample,
+    cache: CachePool | None = None,
+) -> CanonicalSFTSample:
+    """Cook OpenAI messages whose image_url parts name absolute local files.
+
+    Content parts must be text or image_url. The url is a string or {url: ...}.
+    Each image_url part becomes {type: image, media_index}, numbered in message
+    order. Messages with string content stay unchanged. Tool-call arguments
+    stored as a JSON string are parsed into an object, because the V7 chat
+    template iterates them as a mapping; null arguments become {}, which renders
+    like a call without arguments. Every row has an image, so the cooker
+    rejects the skip_chat_template subflavor. Other message fields (for example
+    reasoning_content), tools, and the row enable_thinking and reasoning_effort
+    labels stay unchanged.
+
+    The cooker keeps the stored image mode (for example RGBA, or a palette with
+    transparency). For processor_chat_template, the N4 encoder flattens
+    transparency onto white, as the NM4 export processor does. Legacy prompt
+    formats convert to RGB in the encoder. Under the single-owner MIMO loader
+    (NoCachePool), the cooker reads the file bytes and the image header only;
+    only the encoder rank that owns the image decodes it. So, under NoCachePool,
+    a file with a valid header but corrupt image data (for example a truncated
+    PNG) does not fail at cook time, and the loader does not replace the row.
+    The owner rank fails to decode it, encodes black placeholder frames and
+    masks the loss of the document, as for the other nemotron4_* local-media
+    cookers. A cooker that decodes at cook time (convert('RGB')) raises instead,
+    and the loader draws a replacement row.
+
+    Every worker that cooks a row reads its image files, at every epoch; a path
+    used twice in one row is read once. These are random small-file reads, so on
+    Lustre stage the images on node-local disk or pack them into shards. A cache
+    pool that writes to disk (FileStoreCachePool) stores each decoded image under
+    its parent_cache_dir, which should then be node-local.
+    """
+    payload = _decode_payload(sample)
+    if payload.get("media"):
+        raise ValueError("OpenAI local-image rows must not have a media manifest.")
+    messages = deepcopy(payload.get("messages"))
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("OpenAI local-image rows require a non-empty messages list.")
+    tools = deepcopy(payload.get("tools"))
+    if tools is not None and not isinstance(tools, list):
+        raise ValueError("OpenAI local-image tools must be a list when present.")
+    if (sample.get("__subflavors__") or {}).get("skip_chat_template"):
+        # Checked before any file is read: no encoder can skip the template for media.
+        raise ValueError(
+            "OpenAI local-image rows have images, so they do not support skip_chat_template."
+        )
+
+    media: list[MediaRef] = []
+    source_info: list[SourceInfo] = []
+    # A path used twice in one row is read once.
+    loaded: dict[str, tuple[Any, FrozenMediaMetadata, SourceInfo | None]] = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("OpenAI local-image messages must be objects.")
+        _parse_openai_tool_arguments(message)
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                raise ValueError("OpenAI local-image content parts must be objects.")
+            part_type = part.get("type")
+            if part_type == "text":
+                continue
+            if part_type != "image_url":
+                raise ValueError(
+                    f"Unsupported OpenAI local-image content part {part_type!r}."
+                )
+            path = _openai_image_path(part)
+            if path not in loaded:
+                # No aux sources: the path always resolves to the local file.
+                loaded[path] = _aux_media(
+                    sample,
+                    path,
+                    modality="image",
+                    cache=cache,
+                    media_source=None,
+                    media_sources={},
+                    strip_matched_prefix=False,
+                    basename_missing_absolute=False,
+                    allow_local=True,
+                    derive_missing_metadata=True,
+                    missing_aux_source_is_error=False,
+                )
+            value, metadata, source = loaded[path]
+            media.append(MediaRef(modality="image", value=value, metadata=metadata))
+            if source is not None:
+                source_info.append(source)
+            part.clear()
+            part.update(type="image", media_index=len(media) - 1)
+    if not media:
+        raise ValueError("OpenAI local-image rows require at least one image_url part.")
+    return CanonicalSFTSample(
+        **_sample_keys_with_dataset(sample, tuple(source_info)),
+        messages=messages,
+        media=media,
+        tools=tools,
+        enable_thinking=payload.get("enable_thinking"),
+        reasoning_effort=payload.get("reasoning_effort"),
+    )
+
+
 __all__ = [
     "EMPTY_SYSTEM_CONTENT",
     "GRANARY_ENGLISH_PROMPT",
@@ -1424,4 +1568,5 @@ __all__ = [
     "cook_nano_openai_messages_offline_packed_jsonl",
     "cook_nemotron_conversation",
     "cook_omcat_legacy_conversation_monolithic",
+    "cook_openai_local_images",
 ]
