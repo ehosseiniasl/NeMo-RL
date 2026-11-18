@@ -218,7 +218,12 @@ def _apply_context_parallel_overrides(
     overrides = megatron_config.get("model_overrides")
     if not overrides:
         return
-    for key in ("linear_cp_mode", "linear_cp_layout", "attention_cp_layout"):
+    for key in (
+        "linear_cp_mode",
+        "linear_cp_layout",
+        "attention_cp_layout",
+        "tensor_parallel_num_sequence_shards",
+    ):
         if key not in overrides:
             continue
         if not hasattr(model_provider, key):
@@ -286,6 +291,9 @@ def import_model_from_hf_name(
     orig_tensor_model_parallel_size = model_provider.tensor_model_parallel_size
     orig_pipeline_model_parallel_size = model_provider.pipeline_model_parallel_size
     orig_context_parallel_size = model_provider.context_parallel_size
+    orig_sequence_shards = getattr(
+        model_provider, "tensor_parallel_num_sequence_shards", None
+    )
     orig_expert_model_parallel_size = model_provider.expert_model_parallel_size
     orig_expert_tensor_parallel_size = model_provider.expert_tensor_parallel_size
     orig_num_layers_in_first_pipeline_stage = (
@@ -358,6 +366,8 @@ def import_model_from_hf_name(
     config.tensor_model_parallel_size = orig_tensor_model_parallel_size
     config.pipeline_model_parallel_size = orig_pipeline_model_parallel_size
     config.context_parallel_size = orig_context_parallel_size
+    if hasattr(config, "tensor_parallel_num_sequence_shards"):
+        config.tensor_parallel_num_sequence_shards = orig_sequence_shards
     config.expert_model_parallel_size = orig_expert_model_parallel_size
     config.expert_tensor_parallel_size = orig_expert_tensor_parallel_size
     config.num_layers_in_first_pipeline_stage = orig_num_layers_in_first_pipeline_stage
