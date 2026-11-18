@@ -873,6 +873,83 @@ def test_quantize_mxfp8_weight_realigns_packed_buffer_views(fp8_module, monkeypa
     assert scale.shape == (4, 2)
 
 
+def _record_reference_mxfp8_quantize(monkeypatch, calls: list[tuple[int, ...]]):
+    """Route vLLM's quantizer to the torch reference and record each input shape."""
+    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
+
+    from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+        _mxfp8_e4m3_quantize_torch,
+    )
+
+    def quantize(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append(tuple(tensor.shape))
+        return _mxfp8_e4m3_quantize_torch(tensor)
+
+    monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize", quantize)
+
+
+def test_quantize_mxfp8_weight_into_slices_large_slabs_by_expert(
+    fp8_module, monkeypatch
+):
+    fp8 = fp8_module
+    calls: list[tuple[int, ...]] = []
+    _record_reference_mxfp8_quantize(monkeypatch, calls)
+    weight = torch.randn(5, 4, 64, dtype=torch.bfloat16)
+    expected_value, expected_scale = fp8.quantize_mxfp8_weight(weight)
+    calls.clear()
+    # Room for two experts per quantizer call.
+    monkeypatch.setattr(fp8, "_MXFP8_QUANTIZE_MAX_NUMEL", 2 * 4 * 64)
+    w13 = torch.zeros(5, 8, 64, dtype=torch.float8_e4m3fn)
+    w13_scale = torch.zeros(5, 8, 2, dtype=torch.uint8)
+
+    # The up half of a gated w13 is a non-contiguous destination.
+    fp8.quantize_mxfp8_weight_into(
+        weight, value_out=w13[:, 4:], scale_out=w13_scale[:, 4:]
+    )
+
+    assert calls == [(2, 4, 64), (2, 4, 64), (1, 4, 64)]
+    assert torch.equal(w13[:, 4:].view(torch.uint8), expected_value.view(torch.uint8))
+    assert torch.equal(w13_scale[:, 4:], expected_scale)
+    assert not w13[:, :4].view(torch.uint8).any()
+    assert not w13_scale[:, :4].any()
+
+
+def test_quantize_mxfp8_weight_into_rejects_slices_over_the_limit(
+    fp8_module, monkeypatch
+):
+    fp8 = fp8_module
+    monkeypatch.setattr(fp8, "_MXFP8_QUANTIZE_MAX_NUMEL", 4 * 64 - 1)
+
+    with pytest.raises(ValueError, match="dim-0 slices"):
+        fp8.quantize_mxfp8_weight_into(
+            torch.zeros(2, 4, 64, dtype=torch.bfloat16),
+            value_out=torch.empty(2, 4, 64, dtype=torch.float8_e4m3fn),
+            scale_out=torch.empty(2, 4, 2, dtype=torch.uint8),
+        )
+
+
+def test_nt4_fused_expert_slab_quantizes_in_int32_safe_slices(fp8_module, monkeypatch):
+    fp8 = fp8_module
+    name = "model.language_model.layers.1.moe.experts.up_proj"
+    weight = torch.randn(3, 32, 64, dtype=torch.bfloat16)
+    calls: list[tuple[int, ...]] = []
+    _record_reference_mxfp8_quantize(monkeypatch, calls)
+    expected_value, expected_scale = fp8.quantize_mxfp8_weight(weight.reshape(-1, 64))
+    calls.clear()
+    monkeypatch.setattr(fp8, "_MXFP8_QUANTIZE_MAX_NUMEL", 40 * 64)
+
+    result = dict(fp8._quantize_nt4_fused_expert_slab(name, weight))
+
+    assert calls == [(40, 64), (40, 64), (16, 64)]
+    assert result[name].shape == weight.shape
+    assert torch.equal(
+        result[name].view(torch.uint8).reshape(-1, 64),
+        expected_value.view(torch.uint8),
+    )
+    assert result[name + "_scale"].shape == (3, 32, 2)
+    assert torch.equal(result[name + "_scale"].reshape(-1, 2), expected_scale)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     ("is_gated", "intermediate_size", "hidden_size"),

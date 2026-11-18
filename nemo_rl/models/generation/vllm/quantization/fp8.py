@@ -42,7 +42,10 @@ from nemo_rl.models.generation.vllm.config import (
     resolve_vllm_kv_cache_dtype,
 )
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+    MXFP8_BLOCK_SIZE,
+    MXFP8_SCALE_DTYPE,
     MXFP8_SCALE_SUFFIX,
+    MXFP8_VALUE_DTYPE,
     canonicalize_mxfp8_refit_output,
 )
 from nemo_rl.models.generation.vllm.quantization.mxfp8_utils import (
@@ -753,9 +756,50 @@ def _quantize_nt4_fused_expert_slab(
     NT4 slabs are loaded by vLLM's own model loader, not by this module's
     ``create_weights_mxfp8_moe`` params.
     """
-    value, scale = quantize_mxfp8_weight(weight.reshape(-1, weight.shape[-1]))
+    flat = weight.reshape(-1, weight.shape[-1])
+    value = torch.empty(flat.shape, dtype=MXFP8_VALUE_DTYPE, device=weight.device)
+    scale = torch.empty(
+        (flat.shape[0], flat.shape[1] // MXFP8_BLOCK_SIZE),
+        dtype=MXFP8_SCALE_DTYPE,
+        device=weight.device,
+    )
+    quantize_mxfp8_weight_into(flat, value_out=value, scale_out=scale)
     yield name, value.reshape(weight.shape)
-    yield name + "_scale", scale.reshape(*weight.shape[:-1], weight.shape[-1] // 32)
+    yield name + "_scale", scale.reshape(*weight.shape[:-1], -1)
+
+
+# FlashInfer's CuTe-DSL MXFP8 quantizer indexes rows with an int32 element offset
+# (``row_idx * K``), so cap each call at half that range, in elements.
+_MXFP8_QUANTIZE_MAX_NUMEL = 2**30
+
+
+def quantize_mxfp8_weight_into(
+    weight: torch.Tensor, *, value_out: torch.Tensor, scale_out: torch.Tensor
+) -> None:
+    """Quantize ``weight`` into MXFP8 value and scale storage.
+
+    A weight over ``_MXFP8_QUANTIZE_MAX_NUMEL`` elements, such as one vLLM
+    rank's grouped expert slab, is quantized in slices along dim 0 (whole
+    experts for ``[E, rows, K]``) so every call stays inside FlashInfer's int32
+    offsets. Scale blocks run along the last dimension, so the slices write the
+    same bytes as a single call would.
+
+    Args:
+        weight: Checkpoint-layout weight, ``[rows, K]`` or ``[E, rows, K]``.
+        value_out: E4M3 storage with ``weight``'s shape.
+        scale_out: E8M0 storage of shape ``(*weight.shape[:-1], K // 32)``.
+    """
+    rows_per_call = _MXFP8_QUANTIZE_MAX_NUMEL // max(1, weight.shape[1:].numel())
+    if rows_per_call == 0:
+        raise ValueError(
+            f"MXFP8 quantization of shape {tuple(weight.shape)} needs dim-0 slices "
+            f"of at most {_MXFP8_QUANTIZE_MAX_NUMEL} elements."
+        )
+    for start in range(0, weight.shape[0], rows_per_call):
+        rows = slice(start, start + rows_per_call)
+        value, scale = quantize_mxfp8_weight(weight[rows])
+        value_out[rows].copy_(value)
+        scale_out[rows].copy_(scale)
 
 
 def quantize_mxfp8_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

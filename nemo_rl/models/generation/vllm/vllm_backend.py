@@ -239,6 +239,38 @@ def _model_uses_unquantized_flashinfer_trtllm(model: torch.nn.Module) -> bool:
     return bool(_unquantized_flashinfer_trtllm_modules(model))
 
 
+def _check_experts_divide_across_ep(param_info: dict[str, Any]) -> None:
+    """Reject a grouped expert tensor whose experts split unevenly across EP.
+
+    The reshard plan splits the expert dimension with ``torch.chunk`` semantics
+    while vLLM places experts with a balanced split. The two agree only when the
+    expert count divides evenly, so reject the uneven case instead of loading
+    experts onto the wrong ranks.
+    """
+    dst_mesh = param_info["dst_mesh_info"]
+    mesh_tensor = getattr(dst_mesh, "mesh", None)
+    if mesh_tensor is None:
+        mesh_tensor = getattr(dst_mesh, "_mesh", None)
+    if mesh_tensor is None:
+        raise ValueError(
+            "Destination DeviceMesh does not expose mesh ranks for "
+            f"{param_info['name']!r}"
+        )
+    ep_size = 1
+    for mesh_dim, placement in enumerate(param_info["dst_placements"]):
+        if isinstance(placement, Shard) and placement.dim == 0:
+            ep_size *= int(mesh_tensor.shape[mesh_dim])
+    num_global_experts = int(param_info["global_shape"][0])
+    if num_global_experts % ep_size != 0:
+        raise ValueError(
+            "nccl_reshard refit requires the global expert count to divide "
+            f"evenly across vLLM EP ranks; got {num_global_experts} experts over "
+            f"{ep_size} ranks for {param_info['name']!r}. Set "
+            "policy.generation.vllm_cfg.expert_parallel_size to a divisor of "
+            f"{num_global_experts}."
+        )
+
+
 class _IPCWeightManifest:
     """Validate an IPC stream against its prepared state-dict manifest."""
 
@@ -511,32 +543,7 @@ class VllmReshardParamSpecCollection:
                 "expert-parallel destination shards; unsupported tensor shard "
                 f"dimensions {unsupported_shards} for {param_info['name']!r}"
             )
-
-        dst_mesh = param_info["dst_mesh_info"]
-        mesh_tensor = getattr(dst_mesh, "mesh", None)
-        if mesh_tensor is None:
-            mesh_tensor = getattr(dst_mesh, "_mesh", None)
-        if mesh_tensor is None:
-            raise ValueError(
-                "Destination DeviceMesh does not expose mesh ranks for "
-                f"{param_info['name']!r}"
-            )
-        ep_size = 1
-        for mesh_dim, placement in enumerate(param_info["dst_placements"]):
-            if isinstance(placement, Shard) and placement.dim == 0:
-                ep_size *= int(mesh_tensor.shape[mesh_dim])
-        num_global_experts = int(param_info["global_shape"][0])
-        # The staged expert range uses torch.chunk semantics while vLLM
-        # places experts with a balanced split; the two agree only when
-        # the expert count divides evenly, so reject the uneven case
-        # instead of silently loading experts onto the wrong ranks.
-        if ep_size > 0 and num_global_experts % ep_size != 0:
-            raise ValueError(
-                "BF16 FlashInfer TRTLLM nccl_reshard refit requires "
-                "the global expert count to divide evenly across EP ranks; "
-                f"got {num_global_experts} experts over {ep_size} ranks for "
-                f"{param_info['name']!r}"
-            )
+        _check_experts_divide_across_ep(param_info)
 
         # prepare defers this factory until refit communicators are initialized.
         assert refit_comm_groups is not None
@@ -621,12 +628,14 @@ class VllmReshardParamSpecCollection:
         def post(ctx: RefitCtx) -> None:
             # Load the optional vLLM quantizer only for MXFP8 storage.
             from nemo_rl.models.generation.vllm.quantization.fp8 import (
-                quantize_mxfp8_weight,
+                quantize_mxfp8_weight_into,
             )
 
-            value, scale = quantize_mxfp8_weight(ctx.buf)
-            ctx.extra["value_region"].copy_(value)
-            ctx.extra["scale_region"].copy_(scale)
+            quantize_mxfp8_weight_into(
+                ctx.buf,
+                value_out=ctx.extra["value_region"],
+                scale_out=ctx.extra["scale_region"],
+            )
 
         return LocalParamSpec(
             base=value_param.data, pre=pre, post=post, wire_dtype=wire_dtype
@@ -2510,7 +2519,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         """Restore per-layer param metadata and build the HF→vLLM mapping.
 
         Done once ahead of refit; the cached mapping is reused by every
-        ``nccl_reshard_refit`` call.
+        ``nccl_reshard_refit`` call. Grouped experts must split evenly across
+        vLLM's EP ranks.
         """
         self._validate_native_layerwise_refit("nccl_reshard")
 
@@ -2521,6 +2531,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         self.nccl_reshard_refit_info = (  # pyrefly: ignore[implicitly-defined-attribute]
             restore_refit_info_placements(refit_info)
         )
+        for layer_name in self.nccl_reshard_refit_info["layer_names"]:
+            for param_info in self.nccl_reshard_refit_info["per_layer_params"][
+                layer_name
+            ]:
+                if param_info.get("grouped_expert_proj"):
+                    _check_experts_divide_across_ep(param_info)
         if self._uses_unquantized_flashinfer_trtllm() and not self.pp_comm_groups:
             # The TRTLLM expert map needs the per-PP-stage communicator ranks,
             # which init_nccl_reshard_comm_group establishes after prepare.
