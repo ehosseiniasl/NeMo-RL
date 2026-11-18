@@ -355,6 +355,11 @@ COOKER_REGISTRY.register(
     import_path="nemo_rl.data.energon.multimodal.cookers.nemotron4:cook_nano_openai_messages_jsonl",
     version="1",
 )
+COOKER_REGISTRY.register(
+    "nemotron4_openai_local_images",
+    import_path="nemo_rl.data.energon.multimodal.cookers.nemotron4:cook_openai_local_images",
+    version="1",
+)
 
 TASK_ENCODER_REGISTRY = LazyRegistry("task_encoder")
 TASK_ENCODER_REGISTRY.register(
