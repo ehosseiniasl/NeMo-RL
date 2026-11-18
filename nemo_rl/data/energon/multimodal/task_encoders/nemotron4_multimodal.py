@@ -60,7 +60,7 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_patch_conversation 
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import (
     _token_id,
-    validate_text_content,
+    validate_source_media_tags,
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
     COMPACT_IMAGE_PLACEHOLDER,
@@ -300,6 +300,12 @@ def _render_omni_messages(
     # materialize=False: every media part below is replaced by text built from
     # metadata, and message["content"] is overwritten wholesale, so decoding
     # the payload here would be discarded immediately.
+    validate_source_media_tags(
+        sample.messages, sample_key=sample.__key__, prompt_format=prompt_format
+    )
+    validate_source_media_tags(
+        sample.tools, sample_key=sample.__key__, prompt_format=prompt_format
+    )
     messages = _normalize_messages(
         sample,
         materialize=False,
@@ -327,7 +333,6 @@ def _render_omni_messages(
             part_type = part["type"]
             if part_type == "text":
                 text = str(part.get("text", ""))
-                validate_text_content(text, sample_key=sample.__key__)
                 rendered_content.append({"type": "text", "text": text})
                 continue
             if part_type not in {"audio", "image", "video", "video_frame"}:
@@ -580,7 +585,13 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         )
 
     def preencode(self, sample: CanonicalSFTSample) -> EncodedSFTSample:
-        """Expand sound placeholders and retain exact media transform plans."""
+        """Expand sound placeholders and retain exact media transform plans.
+
+        Only synthetic placeholders count against the visual plan. Namespaced
+        controls are rejected before rendering. Legacy image text is prose on the
+        processor chat-template path and is rejected before rendering on legacy
+        prompt formats.
+        """
         video_selections = self._video_selections(sample)
         messages, occurrences = _render_omni_messages(
             sample,
@@ -642,9 +653,6 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         )
         # Separate the two ways the placeholder count can disagree with the plan.
         # Conflating them blames truncation for samples that were never truncated.
-        #
-        # See the sibling check in nemotron_visual: a literal "<image>" in prose
-        # is rejected at render time and cannot reach this comparison.
         if image_tokens_before_truncation != visual_placeholders:
             raise ValueError(
                 f"Nemotron Omni sample {sample.__key__!r} rendered "

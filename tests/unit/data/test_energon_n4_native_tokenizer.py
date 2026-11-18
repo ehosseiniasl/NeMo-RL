@@ -44,6 +44,7 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import
     validate_n4_processor_template,
 )
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
+    COMPACT_IMAGE_PLACEHOLDER,
     _tokenize_nemotron_sample,
 )
 from tools.audit_n4_chat_template import example_cases, inspect_log
@@ -62,6 +63,8 @@ class TemplateProcessor(ProcessorMixin):
         super().__init__(tokenizer=tokenizer, chat_template=tokenizer.chat_template)
         self.tokenizer = tokenizer
         self.image_token_id = IMAGE_TOKEN_ID
+        self.image_end_token = tokenizer.convert_ids_to_tokens(19)
+        self.image_break_token = tokenizer.convert_ids_to_tokens(20)
 
 
 @pytest.fixture(scope="module")
@@ -103,7 +106,8 @@ def test_native_generation_prefix_has_no_inserted_newline(
     expected = "<|im_start|>assistant\n<think>"
     if not enable_thinking:
         expected += "</think>"
-    assert prompt == context + "\n" + expected
+    assert context.endswith("\n")
+    assert prompt == context + expected
 
 
 def encode(
@@ -164,7 +168,7 @@ def encode(
     "field",
     ["reasoning_content", "tool_arguments", "tool_description", "tool_parameter"],
 )
-def test_native_rejects_unattached_image_tokens(
+def test_native_rejects_reserved_media_markers(
     tokenizer: PreTrainedTokenizerBase, enable_thinking: bool, field: str
 ) -> None:
     """Metadata rendered by the template must not forge a visual placeholder."""
@@ -178,30 +182,24 @@ def test_native_rejects_unattached_image_tokens(
         "messages": [{"role": "user", "content": "Inspect the HTML."}, assistant],
         "tools": [{"type": "function", "function": function}],
     }
-    image_token = tokenizer.convert_ids_to_tokens(IMAGE_TOKEN_ID)
     if field == "reasoning_content":
-        assistant["reasoning_content"] = f"The HTML contains an {image_token} tag."
+        assistant["reasoning_content"] = f"The HTML contains an {MM_MARKER} tag."
     elif field == "tool_arguments":
         assistant["tool_calls"] = [
             {
                 "id": "lookup-call",
                 "type": "function",
-                "function": {"name": "inspect", "arguments": {"text": image_token}},
+                "function": {"name": "inspect", "arguments": {"text": MM_MARKER}},
             }
         ]
     elif field == "tool_description":
-        function["description"] = f"Inspect the {image_token} tag."
+        function["description"] = f"Inspect the {MM_MARKER} tag."
     else:
         function["parameters"]["properties"]["text"] = {
             "type": "string",
-            "description": f"The {image_token} tag.",
+            "description": f"The {MM_MARKER} tag.",
         }
-    expected_error = (
-        "generation prefix"
-        if field == "reasoning_content" and not enable_thinking
-        else "reserved image tokens"
-    )
-    with pytest.raises(ValueError, match=expected_error):
+    with pytest.raises(ValueError, match="literal"):
         encode(payload, tokenizer, enable_thinking=enable_thinking)
 
 
@@ -270,7 +268,7 @@ def test_generation_prefix_is_context(
         )
         expected.append(
             prefix
-            + "\n<tool_call>\n<function=lookup>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call>\n<|im_end|>"
+            + "<tool_call>\n<function=lookup>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call><|im_end|>"
         )
     messages.append({"role": "assistant", "content": "Hola."})
     expected.append(prefix + "Hola.<|im_end|>")
@@ -321,7 +319,7 @@ def test_reasoning_and_its_close_tag_remain_targets(tokenizer, with_tool, with_h
             ]
         )
         expected.append(
-            "TOOL_REASONING</think>\n<tool_call>\n<function=lookup>\n</function>\n</tool_call>\n<|im_end|>"
+            "TOOL_REASONING</think><tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>"
         )
     messages.append(
         {
@@ -373,7 +371,7 @@ def test_mixed_row_modes_reach_all_renders_on_one_loader(
     processor = TemplateProcessor(tokenizer)
     processor.patch_size = 16
     processor.spatial_merge_size = 2
-    processor.image_break_token = "<image_break>"
+    processor.image_break_token = tokenizer.convert_ids_to_tokens(20)
     processor.image_processor = PixtralImageProcessor(
         size={"longest_edge": 1024}, patch_size={"height": 16, "width": 16}
     )
@@ -570,7 +568,7 @@ def test_text_parts_and_consecutive_assistants_preserve_loss(
         prefix
         + "PLAN<|im_end|>"
         + prefix
-        + "\n<tool_call>\n<function=lookup>\n</function>\n</tool_call>\n<|im_end|>"
+        + "<tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>"
         + prefix
         + "ANSWER<|im_end|>"
     )
@@ -602,7 +600,8 @@ def test_processor_path_masks_image_context_and_preserves_expansion_positions(
     processor = TemplateProcessor(tokenizer)
     messages = [
         {"role": "system", "content": "Describe the image."},
-        {"role": "user", "content": f"Look: {MM_MARKER}"},
+        # The renderer's placeholder: the processor image and end tokens.
+        {"role": "user", "content": f"Look: {COMPACT_IMAGE_PLACEHOLDER}"},
         {"role": "assistant", "content": "A cat."},
     ]
     log = tokenize_nemotron_conversation(
@@ -618,6 +617,9 @@ def test_processor_path_masks_image_context_and_preserves_expansion_positions(
     positions = log["visual_placeholder_positions"]
     assert len(positions) == 1
     assert log["token_ids"][positions[0]] == processor.image_token_id
+    assert log["token_ids"][positions[0] + 1] == tokenizer.convert_tokens_to_ids(
+        processor.image_end_token
+    )
     assert log["token_loss_mask"][positions[0]] == 0
     supervised = tokenizer.decode(
         log["token_ids"][log["token_loss_mask"].bool()].tolist()
@@ -757,7 +759,10 @@ def test_visual_expansion_preserves_exact_text_loss_and_prefix_boundary(
     logs = tokenize_nemotron_conversation(
         [
             {"role": "system", "content": "Describe."},
-            {"role": "user", "content": "Look: " + " ".join([MM_MARKER] * images)},
+            {
+                "role": "user",
+                "content": "Look: " + " ".join([COMPACT_IMAGE_PLACEHOLDER] * images),
+            },
             {"role": "assistant", "content": "A cat."},
         ],
         processor=processor,
@@ -907,7 +912,7 @@ def test_forge_effort_system_prompt_and_loss_boundaries(
         rendered
         == "<|im_start|>system\n"
         + expected_system
-        + "<|im_end|>\n<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think></think>A<|im_end|>"
+        + "<|im_end|>\n<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think></think>A<|im_end|>\n"
     )
     inspect_log(
         processor,
@@ -949,7 +954,7 @@ def test_forge_default_effort_and_tool_definitions(tokenizer):
     assert "`reasoning_effort=high`" in default
     assert "<tools>\n<function>\n<name>lookup</name>" in default
     assert "If you choose to call a function ONLY reply" not in default
-    assert default.endswith("<|im_end|>")
+    assert default.endswith("<|im_end|>\n")
 
 
 @pytest.mark.parametrize(
@@ -1057,7 +1062,7 @@ def test_image_token_rename_preserves_full_tokens_and_loss(
             [{"role": "user", "content": "Describe: "}],
             tokenize=False,
             enable_thinking=thinking,
-        ).removesuffix("<|im_end|>")
+        ).removesuffix("<|im_end|>\n")
         assert log[0]["token_ids"][:position].tolist() == active_tokenizer.encode(
             expected_prefix, add_special_tokens=False
         )
@@ -1073,9 +1078,7 @@ def test_image_token_rename_preserves_full_tokens_and_loss(
             log,
             [plan],
             image_token_id=18,
-            image_break_token_id=active_tokenizer.convert_tokens_to_ids(
-                "<image_break>"
-            ),
+            image_break_token_id=20,
         )
         ids = log[0]["token_ids"].tolist()
         mask = log[0]["token_loss_mask"].tolist()
@@ -1207,7 +1210,7 @@ def auto_thinking_cases():
             ],
             False,
             [
-                "\n<tool_call>\n<function=lookup>\n</function>\n</tool_call>\n<|im_end|>",
+                "<tool_call>\n<function=lookup>\n</function>\n</tool_call><|im_end|>",
                 "A<|im_end|>",
             ],
         ),

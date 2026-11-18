@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left
 from collections.abc import Callable
 from typing import Any
@@ -26,39 +27,23 @@ from nemo_rl.data.energon.multimodal.types import CanonicalSFTSample
 from nemo_rl.data.energon.startup_optimizations.raw_boundaries import ByteBoundaries
 from nemo_rl.data.multimodal_utils import resolve_image_token_id
 
-# Unicode Private Use Area. Tokenizing prose never produces it, and text parts
-# containing it are rejected, so a media placeholder cannot be forged by source
-# text. Mirrors the reference's _MM_MARKER (multimodal_tokenizer.py:514).
-# Defined here rather than in nemotron_visual because that module imports this
-# one.
-MM_MARKER = "\ue000"
+# SFT's markers also match the published Forge v7 visual token spellings.
+# Only attached media may introduce them; encoding splices the processor-owned
+# IDs without editing its vocabulary. On the processor_chat_template path,
+# legacy image strings and U+E000 are prose.
+MM_MARKER = "<nemo:img>"
+MM_END_MARKER = "<nemo:/img>"
+MM_BREAK_MARKER = "<nemo:img_break>"
+RESERVED_MEDIA_TAGS = (MM_MARKER, MM_END_MARKER, MM_BREAK_MARKER, "<so_embedding>")
 
-# Media tags that must never appear verbatim in source text.
-#
-# The rule is "tags that tokenize to a single positive vocabulary id", because
-# only those can forge a placeholder. Measured on the Nemotron tokenizer:
-# "<image>" -> [18] and "<so_embedding>" -> [27], but "<video>" -> [1060,
-# 24073, 1062].
-#
-# "<image>" is a real vocabulary token, so prose containing it tokenizes to
-# exactly the id visual expansion emits. The row then reaches the model
-# carrying a visual placeholder with no pixels behind it, and packing
-# concatenates it into a sequence whose image-token count no longer matches its
-# image features. "<so_embedding>" is the same hazard on the audio side:
-# _expand_audio_placeholders locates sound slots by scanning for its positive
-# vocabulary id. "<video>" is deliberately absent: three ordinary tokens cannot
-# collide with a placeholder scan, so rejecting it would only discard rows that
-# mention the HTML tag in prose.
-#
-# The Megatron reference guards exactly the tag that maps to a positive id and
-# no others, which is the same rule stated the other way round. It asserts
-# SOUND_TOKEN == "<so_embedding>" is absent from every text fragment
-# (task_encoder.py:848, llava_model.py:63), but never checks "<image>",
-# because images splice DEFAULT_IMAGE_TOKEN_INDEX = -200 (llava_model.py:59) --
-# a negative sentinel that tokenizing prose cannot produce, so its value scans
-# cannot collide. NeMo-RL splices the positive vocabulary id for images too,
-# so it must reject where the reference is immune by construction.
-RESERVED_MEDIA_TAGS = ("<image>", "<so_embedding>")
+# Legacy prompt formats (nemotron6-moe, nemotron-h-5p5-reasoning) encode prose
+# with tokenizer.encode in _encode_with_marker_splices. That call recognizes
+# special tokens, so with a legacy N4 vocabulary a literal "<image>" becomes the
+# image token (ID 18) with no attached media. U+E000 was the legacy splice
+# marker. These formats keep the rejection they had before the rename. The ID
+# count check at the end of tokenize_nemotron_conversation would also drop a
+# forged ID 18; this check drops the row earlier and names the tag.
+LEGACY_RESERVED_MEDIA_TAGS = ("<image>", "\ue000")
 
 IGNORE_INDEX = -100
 
@@ -284,28 +269,69 @@ def _validate_nemotron6_tokenizer(tokenizer: Any) -> None:
             )
 
 
-def validate_text_content(text: str, *, sample_key: Any) -> None:
+def reserved_media_tags(prompt_format: str) -> tuple[str, ...]:
+    """Return the literal tags that source text may not contain.
+
+    Only processor_chat_template encodes prose with special-token matching
+    disabled for visual tags (_encode_processor_text). The legacy formats do
+    not, so they also reserve LEGACY_RESERVED_MEDIA_TAGS.
+    """
+    if prompt_format == "processor_chat_template":
+        return RESERVED_MEDIA_TAGS
+    return RESERVED_MEDIA_TAGS + LEGACY_RESERVED_MEDIA_TAGS
+
+
+def validate_text_content(
+    text: str,
+    *,
+    sample_key: Any,
+    reserved_tags: tuple[str, ...] = RESERVED_MEDIA_TAGS,
+) -> None:
     """Reject source text that would be mistaken for a media placeholder.
 
-    Called on every text content part before rendering, so it sees what the
-    conversation actually said rather than the placeholders the renderer
-    substitutes for attached media.
+    Called on source text before rendering, so it sees what the conversation
+    actually said rather than the placeholders the renderer substitutes for
+    attached media.
 
     Raises:
-        ValueError: The text carries the reserved marker or a literal media tag.
+        ValueError: The text carries a reserved marker or a literal media tag.
     """
-    if MM_MARKER in text:
-        raise ValueError(
-            f"Nemotron sample {sample_key!r} contains the reserved multimodal "
-            "marker in text content."
-        )
-    for tag in RESERVED_MEDIA_TAGS:
+    for tag in reserved_tags:
         if tag in text:
             raise ValueError(
                 f"Nemotron sample {sample_key!r} contains a literal {tag!r} in "
                 "text content. Media placeholders may only come from attached "
                 "media, because packing cannot reconcile a placeholder that "
                 "has no media behind it."
+            )
+
+
+def validate_source_media_tags(
+    value: Any, *, sample_key: Any, prompt_format: str
+) -> None:
+    """Check source messages and tool metadata before inserting media markers."""
+    _validate_source_tags(
+        value, sample_key=sample_key, reserved_tags=reserved_media_tags(prompt_format)
+    )
+
+
+def _validate_source_tags(
+    value: Any, *, sample_key: Any, reserved_tags: tuple[str, ...]
+) -> None:
+    if isinstance(value, str):
+        validate_text_content(value, sample_key=sample_key, reserved_tags=reserved_tags)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _validate_source_tags(
+                key, sample_key=sample_key, reserved_tags=reserved_tags
+            )
+            _validate_source_tags(
+                item, sample_key=sample_key, reserved_tags=reserved_tags
+            )
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_source_tags(
+                item, sample_key=sample_key, reserved_tags=reserved_tags
             )
 
 
@@ -419,6 +445,43 @@ def _processor_image_token_id(processor: Any) -> int:
     return resolve_image_token_id(processor, processor.tokenizer)
 
 
+def _encode_processor_text(
+    text: str, tokenizer: Any, *, media_token_ids: set[int]
+) -> tuple[list[int], list[tuple[int, int]]]:
+    """Encode prose without letting literal visual tags forge media tokens.
+
+    Keep ordinary whole-segment BPE tokenization. Only recognized visual special
+    tokens are re-encoded with HF's special-token matching disabled, on that
+    literal span alone. Chat/reasoning/tool delimiters retain normal recognition.
+    The tokenizer vocabulary and saved assets are never changed.
+    """
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    if media_token_ids.isdisjoint(encoded["input_ids"]):
+        return encoded["input_ids"], encoded["offset_mapping"]
+    ids: list[int] = []
+    offsets: list[tuple[int, int]] = []
+    for token_id, (start, end) in zip(
+        encoded["input_ids"], encoded["offset_mapping"], strict=True
+    ):
+        if token_id not in media_token_ids:
+            ids.append(token_id)
+            offsets.append((start, end))
+            continue
+        ordinary = tokenizer(
+            text[start:end],
+            add_special_tokens=False,
+            return_offsets_mapping=True,
+            split_special_tokens=True,
+        )
+        if any(value in media_token_ids for value in ordinary["input_ids"]):
+            raise ValueError(
+                "N4 tokenizer cannot encode a literal visual tag as prose."
+            )
+        ids.extend(ordinary["input_ids"])
+        offsets.extend((start + a, start + b) for a, b in ordinary["offset_mapping"])
+    return ids, offsets
+
+
 def _processor_template_tokens_and_mask(
     messages: list[dict[str, Any]],
     processor: Any,
@@ -437,6 +500,11 @@ def _processor_template_tokens_and_mask(
     Both character spans and token offsets must agree: template history rewrites and
     BPE merges across a loss boundary are rejected instead of corrupting masks.
     Media are still represented by markers until the existing expansion stage.
+    Each image marker must come from a complete synthetic placeholder: the image
+    token, then the processor's image_end_token. Expansion keeps this end token
+    after the last row, so it never comes from the "</img>" text of
+    COMPACT_IMAGE_PLACEHOLDER. A template that rewrites the placeholder leaves a
+    bare image token, which is rejected. Break tokens come only from expansion.
     patch_system (set by the patch_conversation subflavor) rewrites the system
     turn of a render. Every render gets it, so the checks below hold for the
     patched text.
@@ -444,6 +512,14 @@ def _processor_template_tokens_and_mask(
     tokenizer = processor.tokenizer
     if image_token_id is None:
         image_token_id = _processor_image_token_id(processor)
+    marker_ids = {MM_MARKER: image_token_id}
+    for marker, attribute in (
+        (MM_END_MARKER, "image_end_token"),
+        (MM_BREAK_MARKER, "image_break_token"),
+    ):
+        spelling = getattr(processor, attribute, None)
+        if isinstance(spelling, str):
+            marker_ids[marker] = _token_id(tokenizer, spelling)
     kwargs: dict[str, Any] = {"truncate_history_thinking": False}
     if tools is not None:
         kwargs["tools"] = tools
@@ -461,8 +537,15 @@ def _processor_template_tokens_and_mask(
             formatted = formatted[0]
         if not isinstance(formatted, str):
             raise ValueError("Processor chat template must return one conversation.")
-        # The processor's visual expansion supplies this opening delimiter.
-        formatted = formatted.replace(f"<img>{MM_MARKER}", MM_MARKER)
+        # Lower only synthetic placeholders to internal markers. The encoder
+        # inserts their existing processor-owned IDs directly below.
+        placeholder = f"<img>{MM_MARKER}</img>"
+        if placeholder in formatted:
+            if MM_END_MARKER not in marker_ids:
+                raise ValueError(
+                    "N4 image placeholders require a processor image_end_token."
+                )
+            formatted = formatted.replace(placeholder, f"{MM_MARKER}{MM_END_MARKER}")
         # Every render, with or without media, gets the same system-turn
         # rewrite, so the prefix and loss-boundary checks below see one text.
         return formatted if patch_system is None else patch_system(formatted)
@@ -473,24 +556,42 @@ def _processor_template_tokens_and_mask(
     ids: list[int] = []
     offsets: list[tuple[int, int]] = []
     positions: list[int] = []
-    character_offset = 0
-    segments = formatted.split(MM_MARKER)
-    for index, segment in enumerate(segments):
+
+    def append_text(start: int, end: int) -> None:
+        segment = formatted[start:end]
         if segment:
-            encoded = tokenizer(
-                segment, add_special_tokens=False, return_offsets_mapping=True
+            segment_ids, segment_offsets = _encode_processor_text(
+                segment, tokenizer, media_token_ids=set(marker_ids.values())
             )
-            ids.extend(encoded["input_ids"])
-            offsets.extend(
-                (start + character_offset, end + character_offset)
-                for start, end in encoded["offset_mapping"]
-            )
-        character_offset += len(segment)
-        if index < len(segments) - 1:
+            ids.extend(segment_ids)
+            offsets.extend((a + start, b + start) for a, b in segment_offsets)
+
+    character_offset = 0
+    pattern = "|".join(re.escape(marker) for marker in marker_ids)
+    for match in re.finditer(pattern, formatted):
+        append_text(character_offset, match.start())
+        if match.group() == MM_MARKER:
             positions.append(len(ids))
-            ids.append(image_token_id)
-            offsets.append((character_offset, character_offset + 1))
-            character_offset += 1
+        ids.append(marker_ids[match.group()])
+        offsets.append(match.span())
+        character_offset = match.end()
+    append_text(character_offset, len(formatted))
+    # Every image token needs its image_end_token right after it (see docstring).
+    end_id = marker_ids.get(MM_END_MARKER)
+    if end_id is not None and (
+        ids.count(end_id) != len(positions)
+        or any(p + 1 == len(ids) or ids[p + 1] != end_id for p in positions)
+    ):
+        raise ValueError(
+            "N4 rendered image tokens must each be followed by the processor "
+            "image_end_token. A template that rewrites the image placeholder, or a "
+            "reserved <nemo:*> tag split across text parts, causes this."
+        )
+    break_id = marker_ids.get(MM_BREAK_MARKER)
+    if break_id is not None and break_id in ids:
+        raise ValueError(
+            "N4 rendered text contains an image_break_token before expansion."
+        )
     tokens = torch.tensor(ids, dtype=torch.long)
     starts = [start for start, _ in offsets]
     mask = torch.zeros_like(tokens)
@@ -944,5 +1045,8 @@ __all__ = [
     "RESERVED_MEDIA_TAGS",
     "NoTrainableTokensError",
     "tokenize_nemotron_conversation",
+    "LEGACY_RESERVED_MEDIA_TAGS",
+    "reserved_media_tags",
     "validate_text_content",
+    "validate_source_media_tags",
 ]
