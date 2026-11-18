@@ -15,6 +15,7 @@
 # ruff: noqa: E402
 
 import copy
+import inspect
 from io import BytesIO
 
 import numpy as np
@@ -33,12 +34,22 @@ from transformers.models.pixtral.image_processing_pixtral import PixtralImagePro
 from transformers.models.pixtral.processing_pixtral import PixtralProcessor
 
 from nemo_rl.data.energon import sft_dataloader
-from nemo_rl.data.energon.config import EnergonLoaderConfig, EnergonTaskEncoderOptions
+from nemo_rl.data.energon.config import (
+    EnergonLoaderConfig,
+    EnergonTaskEncoderOptions,
+    NemotronMultimodalTaskEncoderOptions,
+)
 from nemo_rl.data.energon.multimodal.task_encoders import nemotron4_visual
+from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_multimodal import (
+    Nemotron4MultiModalTaskEncoder,
+)
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_visual import (
     _expand_visual_placeholders,
     _NemotronVisualProcessorAdapter,
     _VideoSelection,
+)
+from nemo_rl.data.energon.multimodal.task_encoders.nemotron_multimodal import (
+    NemotronMultiModalTaskEncoder,
 )
 from nemo_rl.data.energon.multimodal.types import MediaRef
 
@@ -402,12 +413,13 @@ def test_loader_keeps_legacy_encoder_kwargs_unchanged(
     )
     assert "visual_geometry" not in kwargs
     assert "dynamic_image_budget" not in kwargs
+    inspect.signature(NemotronMultiModalTaskEncoder.__init__).bind_partial(**kwargs)
 
 
 def test_loader_rejects_dynamic_geometry_for_legacy_encoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(ValueError, match="require the nemotron4_multimodal"):
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         _loader_encoder_kwargs(
             monkeypatch,
             "nemotron_multimodal",
@@ -651,3 +663,36 @@ def test_loader_builds_an_encoder_without_packing(
     kwargs = _loader_encoder_kwargs(monkeypatch, "generic_sft", {}, packing=False)
     assert kwargs["sequence_length_pad_multiple"] == 128
     assert kwargs["packer"] is None
+
+
+@pytest.mark.parametrize(
+    "model, encoder",
+    [
+        (NemotronMultimodalTaskEncoderOptions, NemotronMultiModalTaskEncoder),
+        (EnergonTaskEncoderOptions, Nemotron4MultiModalTaskEncoder),
+    ],
+)
+def test_options_fields_are_encoder_parameters(model, encoder) -> None:
+    assert set(model.model_fields) <= set(
+        inspect.signature(encoder.__init__).parameters
+    )
+
+
+@pytest.mark.parametrize("value", [None, 4])
+def test_loader_rejects_media_thread_option_for_other_encoder(
+    monkeypatch, value
+) -> None:
+    with pytest.raises(ValidationError, match="media_preprocessing_num_threads"):
+        _loader_encoder_kwargs(
+            monkeypatch,
+            "nemotron_multimodal",
+            {"media_preprocessing_num_threads": value},
+        )
+
+
+def test_loader_forwards_media_thread_option_to_nm4(monkeypatch) -> None:
+    kwargs = _loader_encoder_kwargs(
+        monkeypatch, "nemotron4_multimodal", {"media_preprocessing_num_threads": 4}
+    )
+    inspect.signature(Nemotron4MultiModalTaskEncoder.__init__).bind_partial(**kwargs)
+    assert kwargs["media_preprocessing_num_threads"] == 4

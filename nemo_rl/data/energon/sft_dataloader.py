@@ -43,6 +43,7 @@ from nemo_rl.data.energon.config import (
     EnergonLoaderConfig,
     EnergonSourceConfig,
     EnergonTaskEncoderOptions,
+    NemotronMultimodalTaskEncoderOptions,
 )
 from nemo_rl.data.energon.mimo_image_split import EncoderShard
 from nemo_rl.data.energon.multimodal.registry import (
@@ -421,23 +422,14 @@ def _task_encoder(
         ),
     )
     encoder_options = dict(loader_config.task_encoder.options)
-    if loader_config.task_encoder.name in (
-        "nemotron_multimodal",
-        "nemotron4_multimodal",
-    ):
+    if loader_config.task_encoder.name == "nemotron_multimodal":
+        encoder_options = NemotronMultimodalTaskEncoderOptions.model_validate(
+            encoder_options
+        ).model_dump()
+    elif loader_config.task_encoder.name == "nemotron4_multimodal":
         encoder_options = EnergonTaskEncoderOptions.model_validate(
             encoder_options
         ).model_dump()
-    if loader_config.task_encoder.name == "nemotron_multimodal":
-        n4_only = [
-            name
-            for name in ("visual_geometry", "dynamic_image_budget")
-            if encoder_options.pop(name) is not None
-        ]
-        if n4_only:
-            raise ValueError(
-                f"{', '.join(n4_only)} require the nemotron4_multimodal task encoder."
-            )
     if loader_config.task_encoder.name == "nemotron4_multimodal":
         encoder_options["mimo_role"] = mimo_role
         encoder_options["pixel_transport_dtype"] = pixel_transport_dtype

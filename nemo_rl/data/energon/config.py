@@ -81,33 +81,14 @@ class EnergonDynamicImageBudget(BaseModel, extra="forbid"):
         return self
 
 
-class EnergonTaskEncoderOptions(BaseModel, extra="forbid"):
-    """Typed settings used by the Nemotron multimodal task encoder."""
+class NemotronMultimodalTaskEncoderOptions(BaseModel, extra="forbid"):
+    """Settings shared by the Nemotron multimodal task encoders."""
 
     patch_dim: Annotated[int, Field(ge=1)] = 16
     temporal_patch_size: Annotated[int, Field(ge=1)] = 2
     prompt_format: Literal[
         "nemotron-h-5p5-reasoning", "nemotron6-moe", "processor_chat_template"
     ] = "nemotron-h-5p5-reasoning"
-    # Image and video-frame geometry. None means "dynamic" (patch budget) for every
-    # prompt format; "hf" (processor longest_edge resize) needs processor_chat_template.
-    # dynamic_image_budget overrides the budget; without it, processor_chat_template
-    # uses the processor's budget or, if it has none (the NM4 HF exports), the
-    # nemotron4_processor budget.
-    visual_geometry: Literal["hf", "dynamic"] | None = None
-    dynamic_image_budget: EnergonDynamicImageBudget | None = None
-
-    @model_validator(mode="after")
-    def _validate_geometry(self) -> "EnergonTaskEncoderOptions":
-        if (
-            self.visual_geometry == "hf"
-            and self.prompt_format != "processor_chat_template"
-        ):
-            raise ValueError("visual_geometry 'hf' requires processor_chat_template.")
-        if self.visual_geometry == "hf" and self.dynamic_image_budget is not None:
-            raise ValueError("dynamic_image_budget requires visual_geometry 'dynamic'.")
-        return self
-
     thinking_trace_format: Literal["default", "normalized", "ultra"] = "normalized"
     relax_thinking_trace_check: bool = False
     packing_sequence_length: Annotated[int, Field(ge=1)] | None = None
@@ -128,7 +109,7 @@ class EnergonTaskEncoderOptions(BaseModel, extra="forbid"):
     max_audio_duration_seconds: Annotated[float, Field(gt=0)] = 1800.0
 
     @model_validator(mode="after")
-    def _validate_audio_settings(self) -> "EnergonTaskEncoderOptions":
+    def _validate_audio_settings(self) -> "NemotronMultimodalTaskEncoderOptions":
         if (
             self.audio_subsampling_factor is not None
             and self.audio_subsampling_factor & (self.audio_subsampling_factor - 1)
@@ -145,6 +126,34 @@ class EnergonTaskEncoderOptions(BaseModel, extra="forbid"):
                 "audio_clip_duration_seconds."
             )
         return self
+
+
+class EnergonTaskEncoderOptions(NemotronMultimodalTaskEncoderOptions):
+    """Settings specific to the Nemotron4 multimodal task encoder."""
+
+    # Image and video-frame geometry. None means "dynamic" (patch budget) for every
+    # prompt format; "hf" (processor longest_edge resize) needs processor_chat_template.
+    # dynamic_image_budget overrides the budget; without it, processor_chat_template
+    # uses the processor's budget or, if it has none (the NM4 HF exports), the
+    # nemotron4_processor budget.
+    visual_geometry: Literal["hf", "dynamic"] | None = None
+    dynamic_image_budget: EnergonDynamicImageBudget | None = None
+
+    @model_validator(mode="after")
+    def _validate_geometry(self) -> "EnergonTaskEncoderOptions":
+        if (
+            self.visual_geometry == "hf"
+            and self.prompt_format != "processor_chat_template"
+        ):
+            raise ValueError("visual_geometry 'hf' requires processor_chat_template.")
+        if self.visual_geometry == "hf" and self.dynamic_image_budget is not None:
+            raise ValueError("dynamic_image_budget requires visual_geometry 'dynamic'.")
+        return self
+
+    media_preprocessing_num_threads: Annotated[int, Field(ge=1)] | None = Field(
+        default=None,
+        description="Torch CPU threads in SFT v2 MIMO encoder loader workers only; None preserves the worker setting. No effect with num_workers=0.",
+    )
 
 
 class _EnergonComponentConfig(BaseModel, extra="allow"):
