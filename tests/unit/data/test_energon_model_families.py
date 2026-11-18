@@ -25,6 +25,7 @@ pytest.importorskip("megatron.energon")
 
 pytestmark = pytest.mark.mcore
 
+from nemo_rl.data.energon.multimodal.cookers import nemotron4  # noqa: E402
 from nemo_rl.data.energon.multimodal.model_families import (  # noqa: E402
     ALL_MODEL_FAMILIES,
     get_supported_model_families,
@@ -72,6 +73,15 @@ def test_builtin_generic_components_support_all_model_families() -> None:
     assert get_supported_model_families(GenericSFTTaskEncoder) == frozenset(
         {ALL_MODEL_FAMILIES}
     )
+
+
+def test_nemotron4_explicit_loss_cooker_is_registered_for_nemotron() -> None:
+    cooker = COOKER_REGISTRY.resolve_for_model_family(
+        "nemotron4_general_conversations_jsonl_explicit_loss_v1",
+        model_family="nemotron",
+    )
+
+    assert cooker is nemotron4.cook_general_conversations_jsonl_explicit_loss_v1
 
 
 def test_model_family_metadata_rejects_missing_and_invalid_declarations() -> None:

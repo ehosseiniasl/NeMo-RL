@@ -354,6 +354,11 @@ COOKER_REGISTRY.register(
     version="1",
 )
 COOKER_REGISTRY.register(
+    "nemotron4_general_conversations_jsonl_explicit_loss_v1",
+    import_path="nemo_rl.data.energon.multimodal.cookers.nemotron4:cook_general_conversations_jsonl_explicit_loss_v1",
+    version="1",
+)
+COOKER_REGISTRY.register(
     "nemotron4_general_conversations_webdataset",
     import_path="nemo_rl.data.energon.multimodal.cookers.nemotron4:cook_general_conversations_webdataset",
     version="1",
