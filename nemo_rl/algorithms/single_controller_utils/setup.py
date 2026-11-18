@@ -1471,8 +1471,8 @@ def setup_single_controller(
     if capture_media:
         if media_family is None:
             raise ValueError(
-                "VLM token capture supports the Nemotron Omni and Pixtral (Mistral3) "
-                f"processors; got {type(processor).__name__}"
+                "VLM token capture supports the Nemotron Omni, Nemotron4 and Pixtral "
+                f"(Mistral3) processors; got {type(processor).__name__}"
             )
         if media_family == "pixtral":
             # The vLLM worker captures Pixtral images, but no learner reads that
@@ -1480,7 +1480,7 @@ def setup_single_controller(
             raise ValueError("Pixtral (Mistral3) media capture has no learner yet")
         if not policy_config["megatron_cfg"]["enabled"]:
             raise ValueError(
-                "Omni media token capture currently requires the Megatron learner"
+                "Media token capture currently requires the Megatron learner"
             )
         if token_capture_cfg.defer_routed_experts_to_policy:
             raise ValueError("VLM token capture requires direct router replay assembly")

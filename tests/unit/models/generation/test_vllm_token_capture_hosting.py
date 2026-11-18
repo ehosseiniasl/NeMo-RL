@@ -67,6 +67,7 @@ from nemo_rl.data.captured_media import (  # noqa: E402
     CapturedMediaItem,
     MediaCaptureRejected,
     MediaColumnSpec,
+    Nemotron4CaptureSpec,
     media_tensor_digests,
 )
 from nemo_rl.data_plane.schema import (  # noqa: E402
@@ -4060,6 +4061,119 @@ def test_request_capture_abort_fails_the_call_and_drains_state():
     assert "ng_commit_coords" not in out
 
 
+@pytest.fixture
+def nemotron4_capture_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[VllmAsyncGenerationWorkerImpl, SimpleNamespace]:
+    # Native vLLM is optional outside this test lane.
+    from vllm.model_executor.models.nemotron4_vl import Nemotron4ProcessingInfo
+
+    processor = SimpleNamespace(
+        tokenizer=SimpleNamespace(
+            unk_token_id=0,
+            encode=MagicMock(
+                side_effect=AssertionError("marker strings must not be encoded")
+            ),
+        ),
+        image_token_id=101,
+        image_break_token_id=102,
+        image_end_token_id=103,
+        patch_size=14,
+        spatial_merge_size=2,
+    )
+    info = object.__new__(Nemotron4ProcessingInfo)
+    monkeypatch.setattr(
+        Nemotron4ProcessingInfo,
+        "get_hf_config",
+        lambda self: SimpleNamespace(model_type="nemotron4"),
+    )
+    monkeypatch.setattr(
+        Nemotron4ProcessingInfo, "get_hf_processor", lambda self: processor
+    )
+    worker = _fake_worker()
+    worker.llm = SimpleNamespace(
+        renderer=SimpleNamespace(get_mm_processor=lambda: SimpleNamespace(info=info)),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.build_data_plane_client",
+        lambda dp_cfg, bootstrap, segment_size=None: MagicMock(),
+    )
+    return worker, processor
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("patch_size,merge_size", [(14, 2), (16, 1), (8, 4)])
+def test_nemotron4_capture_setup_uses_processor_ids_and_geometry(
+    nemotron4_capture_worker: tuple[VllmAsyncGenerationWorkerImpl, SimpleNamespace],
+    patch_size: int,
+    merge_size: int,
+) -> None:
+    worker, processor = nemotron4_capture_worker
+    processor.patch_size = patch_size
+    processor.spatial_merge_size = merge_size
+    spec = asyncio.run(
+        worker.setup_token_capture(
+            {},
+            staging_partition="staging",
+            capture_media=True,
+            media_family="nemotron4",
+        )
+    )
+    assert spec == MediaColumnSpec(pixel_dtype=torch.bfloat16, patch_size=patch_size)
+    assert worker._capture_image_token_id == 101
+    assert worker._capture_patch_size == patch_size
+    assert worker._capture_nemotron4 == Nemotron4CaptureSpec(
+        spatial_merge_size=merge_size,
+        image_break_token_id=102,
+        image_end_token_id=103,
+    )
+    processor.tokenizer.encode.assert_not_called()
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    "marker", ["image_token_id", "image_break_token_id", "image_end_token_id"]
+)
+@pytest.mark.parametrize("invalid_id", [0, -1, None])
+def test_nemotron4_capture_setup_rejects_invalid_marker_ids(
+    nemotron4_capture_worker: tuple[VllmAsyncGenerationWorkerImpl, SimpleNamespace],
+    marker: str,
+    invalid_id: int | None,
+) -> None:
+    worker, processor = nemotron4_capture_worker
+    setattr(processor, marker, invalid_id)
+    with pytest.raises(ValueError, match="known nonnegative image marker IDs"):
+        asyncio.run(
+            worker.setup_token_capture(
+                {},
+                staging_partition="staging",
+                capture_media=True,
+                media_family="nemotron4",
+            )
+        )
+
+
+@pytest.mark.vllm
+def test_nemotron4_capture_setup_requires_native_processor(
+    nemotron4_capture_worker: tuple[VllmAsyncGenerationWorkerImpl, SimpleNamespace],
+) -> None:
+    worker, _ = nemotron4_capture_worker
+    info = SimpleNamespace(
+        get_hf_config=lambda: SimpleNamespace(model_type="nemotron4")
+    )
+    worker.llm.renderer.get_mm_processor = lambda: SimpleNamespace(info=info)
+    with pytest.raises(ValueError, match="requires the native vLLM processor"):
+        asyncio.run(
+            worker.setup_token_capture(
+                {},
+                staging_partition="staging",
+                capture_media=True,
+                media_family="nemotron4",
+            )
+        )
+
+
 @pytest.mark.vllm
 @pytest.mark.parametrize("prefix_cuts", [False, True])
 @pytest.mark.parametrize("pruning_rate", [0.0, 0.5])
@@ -4085,7 +4199,7 @@ def test_omni_capture_setup_rejects_video_pruning(
     monkeypatch.setattr(
         NanoNemotronVLProcessingInfo,
         "get_hf_config",
-        lambda self: SimpleNamespace(patch_size=2),
+        lambda self: SimpleNamespace(model_type="nano_nemotron_vl", patch_size=2),
     )
     worker = _fake_worker()
     worker.llm = SimpleNamespace(

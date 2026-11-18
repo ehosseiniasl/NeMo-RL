@@ -41,6 +41,7 @@ from nemo_rl.data.captured_media import (
     MediaCaptureRejected,
     MediaColumnSpec,
     media_tensor_digests,
+    Nemotron4CaptureSpec,
     pack_images,
     verify_restored_media,
 )
@@ -66,7 +67,10 @@ from nemo_rl.data_plane.tq_token_sink import (
     TQTokenSource,
 )
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler
-from nemo_rl.experience.route_assembly import verify_route_fragment_integrity
+from nemo_rl.experience.route_assembly import (
+    boundary_route_rows,
+    verify_route_fragment_integrity,
+)
 from nemo_rl.models.generation.openai_server_utils import splice_prefix_tokens
 from nemo_rl.models.generation.prefix_recovery import PrefixRecovery
 from nemo_rl.models.generation.prefix_recovery.recovery import _ResolvedGenerationCut
@@ -145,6 +149,7 @@ def stage(
     partition="staging",
     sink=None,
     expect="staged",
+    capture_kwargs=None,
 ):
     sink = sink or TQTokenSink(
         dp,
@@ -156,7 +161,9 @@ def stage(
         sink=sink, weight_version_fn=lambda: 3, adapter=VLLMCaptureAdapter()
     )
     prev_len = parent.cum_len if parent is not None else 0
-    media = capture_processed_media(prompt, prev_len=prev_len, retained=retained)
+    media = capture_processed_media(
+        prompt, prev_len=prev_len, retained=retained, **(capture_kwargs or {})
+    )
     admission = CaptureAdmission(
         capture_key=rollout_id,
         model_call_id=call_id,
@@ -168,8 +175,15 @@ def stage(
     )
     message = {"generation_token_ids": [31, 2], "generation_log_probs": [-0.25, -0.5]}
     if routes:
+        # Engine routes include the uncached suffix and its boundary row.
         message["routed_experts"] = torch.zeros(
-            len(prompt["prompt_token_ids"]) + 2, 1, 1, dtype=torch.int16
+            len(prompt["prompt_token_ids"])
+            - prev_len
+            + boundary_route_rows(prev_len)
+            + 2,
+            1,
+            1,
+            dtype=torch.int16,
         )
     payload = {
         "prompt_token_ids": prompt["prompt_token_ids"],
@@ -741,6 +755,7 @@ def test_worker_restart_validates_retained_media(
         _capture_media=True,
         _hash_captured_media=False,
         _capture_image_token_id=18,
+        _capture_nemotron4=None,
         _capture_patch_size=1,
         _capture_media_family="omni",
         _capture_spatial_merge_size=None,
@@ -1333,6 +1348,7 @@ def retained_call(dp):
         _capture_media=True,
         _hash_captured_media=False,
         _capture_image_token_id=18,
+        _capture_nemotron4=None,
         _capture_patch_size=1,
         _capture_media_family="omni",
         _capture_spatial_merge_size=None,
@@ -1546,11 +1562,11 @@ def real_image_processor():
             get_multimodal_config=lambda: mm_config,
         )
         info = NanoNemotronVLProcessingInfo(InputProcessingContext(config, tokenizer))
-        return NanoNemotronVLMultiModalProcessor(
-            info,
-            NanoNemotronVLDummyInputsBuilder(info),
-            cache=MultiModalProcessorOnlyCache(config) if cached else None,
+        processor = NanoNemotronVLMultiModalProcessor(
+            info, NanoNemotronVLDummyInputsBuilder(info)
         )
+        cache = MultiModalProcessorOnlyCache(config) if cached else None
+        return processor, cache
 
     return make
 
@@ -1570,14 +1586,18 @@ def test_real_vllm_retained_image_budget_and_cache(
     b = Image.fromarray(np.full((128, 128, 3), 47, dtype=np.uint8))
     max_len = 256 if budget == "ample" else 80
     cached = cache_state != "disabled"
-    processor = real_image_processor(max_len, cached)
-    first = processor("<image>", processor.info.parse_mm_data({"image": [a]}))
+    processor, cache = real_image_processor(max_len, cached)
+    first = processor(
+        "<image>", processor.info.parse_mm_data({"image": [a]}), cache=cache
+    )
     retained = capture_processed_media(first, prev_len=0, patch_size=8)
     if cache_state == "restart":
-        processor = real_image_processor(max_len, cached)
+        processor, cache = real_image_processor(max_len, cached)
     images = [a, b] if continuation == "image" else [a]
     text = "<image>" * len(images) + " t" * 32
-    second = processor(text, processor.info.parse_mm_data({"image": images}))
+    second = processor(
+        text, processor.info.parse_mm_data({"image": images}), cache=cache
+    )
     first_pixels = first["mm_kwargs"]["image"][0].get_data()["pixel_values_flat"]
     second_pixels = second["mm_kwargs"]["image"][0].get_data()["pixel_values_flat"]
 
@@ -2136,6 +2156,7 @@ def test_worker_rejects_uncommitted_retained_offsets_before_splice(dp, reseal_me
         _capture_media_family="omni",
         _capture_spatial_merge_size=None,
         _capture_cast_pixel_dtype=None,
+        _capture_nemotron4=None,
         _staging_source=TQTokenSource(
             dp, staging_partition="staging", capture_media=True
         ),
@@ -2298,3 +2319,198 @@ def test_text_only_forest_keeps_pinned_media_columns_on_padding(dp):
     assert fields["pixel_values"].dtype == torch.float32
     assert fields["sample_mask"].tolist() == [1.0, 0.0, 0.0, 0.0]
     assert dp.list_sample_ids("staging") == []
+
+
+# Native Nemotron4 pixels are CHW; image tokens form rows separated by break/end.
+_N4_SPEC = Nemotron4CaptureSpec(
+    spatial_merge_size=2, image_break_token_id=20, image_end_token_id=19
+)
+_N4_KWARGS = dict(nemotron4=_N4_SPEC, patch_size=2, image_token_id=18)
+
+
+@pytest.mark.parametrize("merge_size", [0, -1, 1.5, True])
+def test_nemotron4_spec_rejects_invalid_merge_size(merge_size: object) -> None:
+    with pytest.raises(ValueError, match="positive spatial merge size"):
+        Nemotron4CaptureSpec(
+            spatial_merge_size=merge_size,
+            image_break_token_id=20,
+            image_end_token_id=19,
+        )
+
+
+@pytest.mark.parametrize(
+    "break_id,end_id",
+    [(-1, 19), (20, -1), (19, 19), (None, 19), (20, None), (True, 19), (20, False)],
+)
+def test_nemotron4_spec_rejects_invalid_marker_ids(
+    break_id: object, end_id: object
+) -> None:
+    with pytest.raises(ValueError, match="distinct break/end token IDs"):
+        Nemotron4CaptureSpec(
+            spatial_merge_size=2,
+            image_break_token_id=break_id,
+            image_end_token_id=end_id,
+        )
+
+
+def n4_prompt(images, prefix=()):
+    tokens, spans, items = list(prefix), [], []
+    for pixels in images:
+        height, width = pixels.shape[-2:]
+        local = ([18] * (width // 4) + [20]) * (height // 4)
+        local[-1] = 19
+        spans.append(
+            Span(len(tokens), len(local), torch.tensor([t == 18 for t in local]))
+        )
+        tokens.extend(local)
+        items.append(
+            SimpleNamespace(get_data=lambda pixels=pixels: {"pixel_values": pixels})
+        )
+    return dict(
+        prompt_token_ids=tokens,
+        mm_placeholders={"image": spans},
+        mm_kwargs={"image": items},
+    )
+
+
+def test_nemotron4_pack_and_row_embedding_spans():
+    pixels = torch.arange(3 * 8 * 12, dtype=torch.float32).reshape(3, 8, 12)
+    prompt = n4_prompt([pixels], prefix=[7])
+    captured = capture_processed_media(prompt, prev_len=0, **_N4_KWARGS)
+    assert captured.items[0].embedding_spans == ((1, 3), (5, 3))
+    assert captured.items[0].imgs_sizes == ((8, 12),)
+    expected = torch.stack(
+        [
+            pixels[:, y : y + 2, x : x + 2].reshape(-1)
+            for y in range(0, 8, 2)
+            for x in range(0, 12, 2)
+        ]
+    )
+    assert torch.equal(captured.tensors["imgs"][0], expected)
+    pixels.zero_()
+    assert torch.equal(captured.tensors["imgs"][0], expected)
+
+
+@pytest.mark.parametrize(
+    "corruption,message",
+    [
+        ("break", "placeholder tokens disagree with the merged image grid"),
+        ("end", "placeholder tokens disagree with the merged image grid"),
+        ("mask", "image embedding mask disagrees with the merged grid"),
+        ("mask_missing", "image embedding mask disagrees with the merged grid"),
+        ("geometry", "geometry does not match the merged grid"),
+        ("dtype", "processed floating CHW pixels"),
+        ("video", "currently supports images only"),
+    ],
+)
+def test_nemotron4_rejects_mismatched_media(corruption: str, message: str) -> None:
+    prompt = n4_prompt([torch.ones(3, 8, 12)])
+    span = prompt["mm_placeholders"]["image"][0]
+    if corruption in ("break", "end"):
+        prompt["prompt_token_ids"][3 if corruption == "break" else -1] = 18
+    elif corruption == "mask":
+        span.is_embed[3] = True
+    elif corruption == "mask_missing":
+        prompt["mm_placeholders"]["image"][0] = replace(span, is_embed=None)
+    elif corruption in ("geometry", "dtype"):
+        pixels = (
+            torch.ones(3, 6, 12)
+            if corruption == "geometry"
+            else torch.ones(3, 8, 12, dtype=torch.int32)
+        )
+        prompt["mm_kwargs"]["image"][0] = SimpleNamespace(
+            get_data=lambda: {"pixel_values": pixels}
+        )
+    else:
+        prompt["mm_placeholders"]["video"] = prompt["mm_placeholders"].pop("image")
+        prompt["mm_kwargs"]["video"] = prompt["mm_kwargs"].pop("image")
+    with pytest.raises(MediaCaptureRejected, match=message):
+        capture_processed_media(prompt, prev_len=0, **_N4_KWARGS)
+
+
+def test_nemotron4_retained_image_crop_and_text_reassemble(dp):
+    a = torch.arange(3 * 8 * 12, dtype=torch.float32).reshape(3, 8, 12)
+    b = torch.arange(3 * 4 * 8, dtype=torch.float32).reshape(3, 4, 8) + 1000
+    first = n4_prompt([a], prefix=[7])
+    root, media = stage(dp, first, capture_kwargs=_N4_KWARGS)
+    prefix = first["prompt_token_ids"] + [31, 2]
+    second = n4_prompt([b], prefix=prefix + [9])
+    second["mm_placeholders"]["image"].insert(0, first["mm_placeholders"]["image"][0])
+    second["mm_kwargs"]["image"].insert(0, first["mm_kwargs"]["image"][0])
+    child, delta = stage(
+        dp,
+        second,
+        parent=root,
+        retained=media.items,
+        call_id="c2",
+        capture_kwargs=_N4_KWARGS,
+    )
+    assert len(delta.items) == 1
+    assert delta.tensors["imgs_sizes"].tolist() == [[4, 8]]
+    third = dict(second, prompt_token_ids=second["prompt_token_ids"] + [31, 2, 10])
+    tail, empty = stage(
+        dp,
+        third,
+        parent=child,
+        retained=media.items + delta.items,
+        call_id="c3",
+        capture_kwargs=_N4_KWARGS,
+    )
+    assert empty.tensors is None
+    row = finalizer(
+        dp, media_columns=MediaColumnSpec(torch.float32, 2)
+    ).finalize_rollout("r0", receipt(root, child, tail), reward=1.0)
+    assert row.valid, row.rejection_reason
+    assert row.token_ids == third["prompt_token_ids"] + [31, 2]
+    assert sum(row.token_mask) == 6
+    assert [lp for lp, mask in zip(row.logprobs, row.token_mask) if mask] == [
+        -0.25,
+        -0.5,
+    ] * 3
+    assert row.media["imgs_sizes"].as_tensor().tolist() == [[8, 12], [4, 8]]
+    expected = torch.cat(
+        [
+            pack_images(image[None], torch.tensor([image.shape[-2:]]), patch_size=2)[0]
+            for image in (a, b)
+        ]
+    )
+    assert torch.equal(row.media["pixel_values"].as_tensor(), expected)
+
+
+def test_nemotron4_retained_geometry_change_is_rejected():
+    original = n4_prompt([torch.ones(3, 8, 12)])
+    media = capture_processed_media(original, prev_len=0, **_N4_KWARGS)
+    changed = n4_prompt([torch.ones(3, 12, 8)])
+    with pytest.raises(MediaCaptureRejected) as error:
+        capture_processed_media(
+            changed, prev_len=100, retained=media.items, **_N4_KWARGS
+        )
+    assert error.value.code == "retained_media_changed"
+
+
+def test_nemotron4_splice_preserves_row_spans_after_reasoning_shift():
+    a, b = torch.ones(3, 8, 12), torch.ones(3, 8, 8)
+    first = n4_prompt([a], prefix=[10])
+    original = first["prompt_token_ids"] + [77, 78, 31, 2]
+    retained = capture_processed_media(first, prev_len=0, **_N4_KWARGS)
+    template_prefix = first["prompt_token_ids"] + [31, 2]
+    prompt = n4_prompt([b], prefix=template_prefix + [12])
+    prompt["mm_placeholders"]["image"].insert(0, first["mm_placeholders"]["image"][0])
+    prompt["mm_kwargs"]["image"].insert(0, first["mm_kwargs"]["image"][0])
+    splice = splice_prefix_tokens(
+        tokenizer=SimpleNamespace(eos_token_id=2),
+        model_prefix_token_ids=original,
+        template_prefix_token_ids=template_prefix,
+        template_token_ids=prompt["prompt_token_ids"],
+    )
+    captured = capture_processed_media(
+        prompt,
+        prev_len=len(original),
+        retained=retained.items,
+        splice=splice,
+        **_N4_KWARGS,
+    )
+    offset = len(original) + 1
+    assert captured.items[0].embedding_spans == ((offset, 2), (offset + 3, 2))
+    assert prompt["mm_placeholders"]["image"][1].offset == offset
+    captured.items[0].verify_tokens(splice.token_ids, origin=0)
