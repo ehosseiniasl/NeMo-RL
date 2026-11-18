@@ -188,11 +188,14 @@ FFN_PROJ_WEIGHT_SUFFIXES = (
     "up_proj.weight",
     "down_proj.weight",
 )
-# Grouped-GEMM MoE experts (e.g. Qwen3.5-VL) exported as pre-stacked 3D tensors
-# with gate+up fused: ``experts.gate_up_proj`` [E, 2*inter, hidden] and
-# ``experts.down_proj`` [E, hidden, inter] — no per-expert index, no ``.weight``.
+# Grouped-GEMM MoE experts exported as pre-stacked 3D tensors, with no
+# per-expert index and no ``.weight``: gated (e.g. Qwen3.5-VL) fuses gate+up as
+# ``experts.gate_up_proj`` [E, 2*inter, hidden]; non-gated ReLU^2 (NT4) has
+# ``experts.up_proj`` [E, inter, hidden]; both have ``experts.down_proj``
+# [E, hidden, inter].
 FFN_GROUPED_EXPERT_SUFFIXES = (
     "experts.gate_up_proj",
+    "experts.up_proj",
     "experts.down_proj",
 )
 
@@ -201,8 +204,9 @@ def is_nccl_reshard_param(param_name: str) -> bool:
     """Return True iff the param takes the xferdtensor bulk reshard path.
 
     FFN projection weights take the bulk path: the split ``gate_proj`` /
-    ``up_proj`` / ``down_proj`` (dense MLP + per-expert MoE) and the grouped
-    gate-up-fused MoE experts (``experts.gate_up_proj`` / ``experts.down_proj``).
+    ``up_proj`` / ``down_proj`` (dense MLP + per-expert MoE) and the stacked
+    MoE experts, gated (``experts.gate_up_proj``) or non-gated
+    (``experts.up_proj``), each with ``experts.down_proj``.
     Everything else falls back to the misc packed_broadcast + vLLM
     ``load_weights`` path.
 
@@ -465,7 +469,8 @@ def group_expert_params_in_metadata(
       - up_proj   : [E, intermediate, hidden]
       - down_proj : [E, hidden, intermediate]
     Each grouped entry is tagged ``grouped_expert_proj`` ("gate_proj" /
-    "up_proj" / "down_proj").
+    "up_proj" / "down_proj"). Pre-stacked exports (``experts.gate_up_proj``,
+    ``experts.up_proj``, ``experts.down_proj``) become the same entries.
 
     The input ``state_dict_metadata`` has a global view of the parameters.
     Non-expert params are passed through unchanged.
@@ -498,13 +503,12 @@ def group_expert_params_in_metadata(
                     "grouped_expert_proj": role,
                 }
             pre_grouped_experts = True
-        elif name.endswith("experts.down_proj"):
-            # Already-grouped down ``[E, hidden, inter]``: canonicalize the name
-            # (add ``.weight``) and tag it — indistinguishable from an ordinary
-            # grouped down_proj from here on.
+        elif name.endswith(("experts.up_proj", "experts.down_proj")):
+            # Stacked down [E, hidden, inter] or non-gated up [E, inter, hidden]:
+            # add ``.weight`` and tag it like an ordinary grouped projection.
             grouped_metadata[f"{name}.weight"] = {
                 **meta,
-                "grouped_expert_proj": "down_proj",
+                "grouped_expert_proj": name.rsplit(".", 1)[1],
             }
             pre_grouped_experts = True
         else:
@@ -658,11 +662,14 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
     additional constraint cannot be checked from config and is enforced at
     runtime by the MoE fusion regex:
 
-      - MoE experts must use the ``...experts.N.{up_proj,down_proj}.weight``
-        naming, optionally with a ``gate_proj`` sibling.  Both gated SwiGLU
-        (gate_proj + up_proj) and non-gated ReLU^2 (up_proj only) are fused;
-        an expert naming the fusion regex doesn't recognize falls through and
-        vLLM's ``w13_weight`` / ``w2_weight`` consumers will then reject it.
+      - MoE experts must use the indexed ``...experts.N.{up_proj,down_proj}.weight``
+        naming, optionally with a ``gate_proj`` sibling, or the pre-stacked
+        ``...experts.{gate_up_proj,up_proj,down_proj}`` form (no index, no
+        ``.weight``).  The fusion regex matches the indexed form and fuses gated
+        SwiGLU (gate_proj + up_proj) and non-gated ReLU^2 (up_proj only) alike;
+        ``group_expert_params_in_metadata`` matches the stacked form by suffix.
+        An expert name matching neither falls through, and vLLM's
+        ``w13_weight`` / ``w2_weight`` consumers will then reject it.
 
     Raises:
         ValueError: if any precondition is violated.

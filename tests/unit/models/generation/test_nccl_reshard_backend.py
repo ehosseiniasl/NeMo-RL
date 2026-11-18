@@ -194,6 +194,127 @@ def test_build_mapping_non_gated_expert_up_is_direct():
             torch.testing.assert_close(param, torch.full_like(param, value))
 
 
+_NT4_HF_EXPERTS = "model.language_model.layers.1.moe.experts"
+_NT4_VLLM_EXPERTS = "model.layers.1.moe.experts.routed_experts"
+
+
+def _nt4_expert_refit_info(num_experts=4, inter=64, hidden=32, **param_fields):
+    """Refit metadata for one NT4 layer's stacked non-gated experts."""
+    layer = "model.language_model.layers.1"
+    shapes = {
+        "up_proj": [num_experts, inter, hidden],
+        "down_proj": [num_experts, hidden, inter],
+    }
+    return {
+        "gen_tp_size": 1,
+        "layer_names": [layer],
+        "per_layer_params": {
+            layer: [
+                {
+                    "name": f"{_NT4_HF_EXPERTS}.{proj}.weight",
+                    "global_shape": shape,
+                    "dtype": "torch.bfloat16",
+                    "grouped_expert_proj": proj,
+                    **param_fields,
+                }
+                for proj, shape in shapes.items()
+            ]
+        },
+    }
+
+
+def test_build_mapping_resolves_nt4_stacked_experts():
+    # HF ``model.language_model.`` names land on vLLM's ``model.`` routed experts;
+    # the non-gated up projection is all of w13.
+    E, inter, hidden = 4, 64, 32
+    w13 = torch.empty(E, inter, hidden, dtype=torch.bfloat16)
+    w2 = torch.empty(E, hidden, inter, dtype=torch.bfloat16)
+    ext = _make_ext(
+        {f"{_NT4_VLLM_EXPERTS}.w13_weight": w13, f"{_NT4_VLLM_EXPERTS}.w2_weight": w2}
+    )
+    refit_info = _nt4_expert_refit_info(E, inter, hidden)
+
+    mapping = ext._build_hf_to_gen_backend_mapping(refit_info)
+
+    assert mapping[f"{_NT4_HF_EXPERTS}.up_proj.weight"] == (w13, None)
+    assert mapping[f"{_NT4_HF_EXPERTS}.down_proj.weight"] == (w2, None)
+    specs = ext.build_hf_to_local_param_map(refit_info)
+    for proj, param in (("up_proj", w13), ("down_proj", w2)):
+        ctx = specs.get(f"{_NT4_HF_EXPERTS}.{proj}.weight").materialize()
+        assert ctx.buf.data_ptr() == param.data_ptr()
+
+
+def test_mxfp8_receiver_quantizes_nt4_expert_slabs_in_slices(monkeypatch):
+    from nemo_rl.models.generation.vllm.quantization import fp8
+
+    E, inter, hidden = 3, 64, 32
+    w13 = torch.zeros(E, inter, hidden, dtype=torch.float8_e4m3fn)
+    w13_scale = torch.zeros(E, inter, hidden // 32, dtype=torch.uint8)
+    w2 = torch.zeros(E, hidden, inter, dtype=torch.float8_e4m3fn)
+    w2_scale = torch.zeros(E, hidden, inter // 32, dtype=torch.uint8)
+    ext = _make_ext(
+        {
+            f"{_NT4_VLLM_EXPERTS}.w13_weight": w13,
+            f"{_NT4_VLLM_EXPERTS}.w13_weight_scale": w13_scale,
+            f"{_NT4_VLLM_EXPERTS}.w2_weight": w2,
+            f"{_NT4_VLLM_EXPERTS}.w2_weight_scale": w2_scale,
+        }
+    )
+    experts_per_call = []
+
+    def fake_quantize(weight):
+        experts_per_call.append(weight.shape[0])
+        scale_shape = (*weight.shape[:-1], weight.shape[-1] // 32)
+        return weight.to(torch.float8_e4m3fn), torch.full(
+            scale_shape, len(experts_per_call), dtype=torch.uint8
+        )
+
+    monkeypatch.setattr(fp8, "quantize_mxfp8_weight", fake_quantize)
+    # Room for two experts per quantizer call.
+    monkeypatch.setattr(fp8, "_MXFP8_QUANTIZE_MAX_NUMEL", 2 * inter * hidden)
+    specs = ext.build_hf_to_local_param_map(_nt4_expert_refit_info(E, inter, hidden))
+
+    spec = specs.get(f"{_NT4_HF_EXPERTS}.up_proj.weight")
+    ctx = spec.materialize()
+    ctx.buf.copy_(torch.randn(E, inter, hidden))
+    spec.post(ctx)
+
+    assert experts_per_call == [2, 1]
+    assert torch.equal(
+        w13.view(torch.uint8), ctx.buf.to(torch.float8_e4m3fn).view(torch.uint8)
+    )
+    assert torch.all(w13_scale[:2] == 1) and torch.all(w13_scale[2:] == 2)
+    assert not w2.view(torch.uint8).any() and not w2_scale.any()
+
+
+@pytest.mark.parametrize("num_experts", [8, 10])
+def test_prepare_nccl_reshard_refit_info_requires_experts_to_divide_across_ep(
+    num_experts,
+):
+    ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
+    ext._validate_native_layerwise_refit = MagicMock()
+    ext._uses_unquantized_flashinfer_trtllm = lambda: False
+    ext.build_hf_to_local_param_map = MagicMock(return_value=HFToLocalParamMap())
+    # Four vLLM ranks, each holding whole experts.
+    refit_info = _nt4_expert_refit_info(
+        num_experts,
+        src_placements=[Shard(0)],
+        dst_placements=[Shard(0)],
+        dst_mesh_info=MeshInfo(torch.arange(4, 8)),
+    )
+
+    if num_experts % 4:
+        with pytest.raises(
+            ValueError,
+            match=r"10 experts over 4 ranks.*vllm_cfg\.expert_parallel_size",
+        ):
+            ext.prepare_nccl_reshard_refit_info(refit_info)
+        ext.build_hf_to_local_param_map.assert_not_called()
+    else:
+        ext.prepare_nccl_reshard_refit_info(refit_info)
+        ext.build_hf_to_local_param_map.assert_called_once_with(refit_info)
+
+
 def test_build_mapping_resolves_routed_experts_submodule():
     # vLLM 0.25 hangs the fused-MoE expert weights off a nested
     # ``routed_experts`` submodule (RoutedExperts is an nn.Module assigned as

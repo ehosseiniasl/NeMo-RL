@@ -58,12 +58,19 @@ The table describes supported storage combinations, subject to the backend and s
 * `NRL_REFIT_NUM_STREAMS` (default `2`) — number of CUDA streams the generation side uses to overlap per-PP-stage bulk reshards. Having higher number can increase concurrency of the transportation when PP-size is large, but will have higher memory overhead.
 * `NRL_TRTLLM_REFIT_RELOAD_BATCH_BYTES` (default 2 GiB) — TensorRT-LLM only: converted expert bytes collected before one batched reload; `0` reloads each received stack on its own.
 * `NRL_TRTLLM_REFIT_DIRECT_EXPERT_LOAD` (default `1`) — TensorRT-LLM only: load received expert stacks straight into their MoE modules; `0` uses `model_loader.reload` instead.
+* `NCCL_RESHARD_PACK_BUFFSIZES` (read by `nccl.m2n`; default `2147483648:4`, one 2 GiB
+  bucket with 4 slots) — the staging buckets of m2n's PACK copy path, as
+  `<bytes>:<slots>`. A bulk weight whose per-rank staging request is larger than every
+  bucket fails the refit with `PACK staging request <N> B exceeds the <M>-B bucket`, a
+  message that names the bucket size to configure. Set the variable on the trainer and
+  the vLLM workers. For example, one vLLM EP4 rank's NT4 Super expert slab is
+  128 x 7168 x 1536 x 2 B = 2818572288 B, above the default bucket.
 
 ## Design Overview
 
 FFN layers are the dominant payload in the weight transfer. Our profiling shows that the MoE FFN layers account for 97%-98% of the model weights. To balance performance and software sustainability, we chose a dual-path strategy for the nccl-reshard-refit implementation:
 
-* **Bulk path** — the FFN projection weights (`gate_proj` / `up_proj` / `down_proj` `.weight`, dense MLP and MoE experts alike; see `is_nccl_reshard_param()`). These are resharded shard-to-shard with `xferdtensor` over dedicated NCCL communicators. For large models this covers the vast majority of the refit bytes. For the current version of implementation, it only detects `(experts).N.{gate_proj|up_proj|down_proj}` as the subject of this performant transportation path. The coverage will be expanded via future updates.
+* **Bulk path** — the FFN projection weights (`gate_proj` / `up_proj` / `down_proj` `.weight`, dense MLP and MoE experts alike; see `is_nccl_reshard_param()`). These are resharded shard-to-shard with `xferdtensor` over dedicated NCCL communicators. For large models this covers the vast majority of the refit bytes. MoE experts qualify in two forms: the indexed `(experts).N.{gate_proj|up_proj|down_proj}.weight` weights and the pre-stacked `experts.{gate_up_proj|up_proj|down_proj}` slabs, matched by suffix.
   Two FFN-named groups are explicitly excluded and ride the misc path instead: shared-expert weights (`*.shared_expert.*`, which fuse differently on the vLLM side) and co-trained MTP drafter weights (which vLLM keeps in a separate drafter module updated through `load_weights`). Co-trained MTP is not supported with BF16 FlashInfer TRTLLM; this routing applies to other supported backend combinations. MTP weights are recognized two ways: bare-`mtp.`-prefix HF names (NemotronH, Qwen3.5) via `is_nccl_reshard_param()`, and DeepSeek-style MTP exported as trailing `model.layers.N` indices via provenance — the Megatron-side name carries an `mtp.` module segment (bare for LM bridges, `language_model.mtp.*` for the VL and EXAONE bridges), so the worker excludes those HF layers when building the metadata (`_collect_mtp_hf_layer_names()`).
 * **Misc path** — everything else (embeddings, attention projections, layernorms, the MoE router, `lm_head`, scales belonging to misc weights, FP8 KV-cache scales, …). FP8 KV-cache scales are supported only by backend combinations that allow an FP8 KV cache; BF16 FlashInfer TRTLLM rejects that configuration at setup. These tensors ride a packed broadcast (conventional `packed_tensor.py` implementation) over the shared `model_update_group` and are loaded on the generation side through the backend's regular `load_weights` machinery.
 

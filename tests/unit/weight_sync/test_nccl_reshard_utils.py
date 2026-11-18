@@ -641,6 +641,12 @@ def test_get_tp_shard_dim(name, expected):
         ("model.layers.0.mlp.experts.3.gate_proj.weight", True),
         ("model.language_model.layers.7.mlp.experts.3.up_proj.weight", True),
         ("model.layers.0.mlp.experts.3.up_proj.weight_scale_inv", False),
+        # stacked experts: gated (Qwen3.5) and non-gated (NT4) -> bulk
+        ("model.language_model.layers.0.mlp.experts.gate_up_proj", True),
+        ("model.language_model.layers.1.moe.experts.up_proj", True),
+        ("model.language_model.layers.1.moe.experts.down_proj", True),
+        ("model.language_model.layers.1.moe.experts.up_proj_scale", False),
+        ("model.language_model.layers.1.moe.shared_experts.up_proj.weight", False),
         # shared experts are FFN-named but fuse differently -> misc
         ("model.layers.0.mlp.shared_expert.gate_proj.weight", False),
         ("model.language_model.layers.1.mlp.shared_expert.down_proj.weight", False),
@@ -833,6 +839,47 @@ def test_group_expert_params_canonicalizes_qwen35_grouped_slabs():
     assert grouped["model.visual.proj.weight"] == metadata["model.visual.proj.weight"]
 
 
+_NT4_EXPERTS = "model.language_model.layers.1.moe.experts"
+
+
+def _nt4_expert_metadata() -> dict[str, dict]:
+    """NT4 Super's stacked non-gated routed experts as Bridge exports them."""
+    return {
+        f"{_NT4_EXPERTS}.up_proj": {
+            "shape": [512, 7168, 1536],
+            "dtype": "torch.bfloat16",
+        },
+        f"{_NT4_EXPERTS}.down_proj": {
+            "shape": [512, 1536, 7168],
+            "dtype": "torch.bfloat16",
+        },
+    }
+
+
+def test_group_expert_params_canonicalizes_nt4_nongated_slabs():
+    dense_up = "model.language_model.layers.4.mlp.up_proj.weight"
+    metadata = {
+        **_nt4_expert_metadata(),
+        dense_up: {"shape": [22528, 5632], "dtype": "torch.bfloat16"},
+    }
+
+    grouped = group_expert_params_in_metadata(metadata)
+
+    assert grouped == {
+        f"{_NT4_EXPERTS}.up_proj.weight": {
+            "shape": [512, 7168, 1536],
+            "dtype": "torch.bfloat16",
+            "grouped_expert_proj": "up_proj",
+        },
+        f"{_NT4_EXPERTS}.down_proj.weight": {
+            "shape": [512, 1536, 7168],
+            "dtype": "torch.bfloat16",
+            "grouped_expert_proj": "down_proj",
+        },
+        dense_up: metadata[dense_up],
+    }
+
+
 def test_group_expert_params_no_experts_is_identity():
     md = {
         "model.layers.0.self_attn.q_proj.weight": {
@@ -976,6 +1023,35 @@ def test_build_refit_info_groups_experts_and_tags_them():
         for layer in info["layer_names"]
         for p in info["per_layer_params"][layer]
     )
+
+
+@pytest.mark.parametrize(
+    ("gen_parallelism", "up_dst_dims", "down_dst_dims"),
+    [
+        # vLLM without EP splits each expert's intermediate dim across TP.
+        pytest.param({"tp_size": 2, "ep_size": 1, "pp_size": 1}, {1}, {2}, id="tp2"),
+        pytest.param({"tp_size": 1, "ep_size": 2, "pp_size": 1}, {0}, {0}, id="ep2"),
+    ],
+)
+def test_build_refit_info_places_nt4_stacked_experts(
+    gen_parallelism, up_dst_dims, down_dst_dims
+):
+    info = build_nccl_reshard_refit_info(
+        _nt4_expert_metadata(),
+        train_parallelism={"tp_size": 1, "ep_size": 4, "pp_size": 1},
+        gen_parallelism=gen_parallelism,
+        train_world_size=4,
+        gen_world_size=2,
+    )
+
+    assert info["layer_names"] == ["model.language_model.layers.1"]
+    for proj, dst_dims in (("up_proj", up_dst_dims), ("down_proj", down_dst_dims)):
+        param = _find(info, f"{_NT4_EXPERTS}.{proj}.weight")
+        assert param["grouped_expert_proj"] == proj
+        assert {p.dim for p in param["src_placements"] if isinstance(p, Shard)} == {0}
+        assert {
+            p.dim for p in param["dst_placements"] if isinstance(p, Shard)
+        } == dst_dims
 
 
 @pytest.mark.parametrize(
