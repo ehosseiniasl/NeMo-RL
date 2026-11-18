@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import random
 import re
 import threading
@@ -687,6 +688,7 @@ class _NemotronVisualProcessorAdapter:
         tiling_augment_prob: float = 0.4,
         video_decode_thread_count: int = 8,
         mimo_role: str | None = None,
+        media_preprocessing_num_threads: int | None = None,
         add_bos: bool = False,
         add_eos: bool = False,
         add_generation_prompt: bool = False,
@@ -872,6 +874,13 @@ class _NemotronVisualProcessorAdapter:
         # so it is deliberately left out of the fingerprint below to avoid
         # splitting otherwise compatible encoder groups. Loader config owns resume checks.
         self.video_decode_thread_count = video_decode_thread_count
+        if (
+            media_preprocessing_num_threads is not None
+            and media_preprocessing_num_threads < 1
+        ):
+            raise ValueError("media_preprocessing_num_threads must be positive.")
+        self.media_preprocessing_num_threads = media_preprocessing_num_threads
+        self._media_preprocessing_pid: int | None = None
         self.mimo_role = mimo_role
         self.add_bos = add_bos
         self.add_eos = add_eos
@@ -1632,7 +1641,26 @@ class _NemotronVisualProcessorAdapter:
         ref: MediaRef,
         plan: NemotronVisualPlan,
         sample: CanonicalSFTSample,
+        *,
+        owned_frames: list[int] | None = None,
     ) -> tuple[dict[str, PackedTensor], int]:
+        # Keep the decode schedule fixed; select frames only for preprocessing.
+        images: list[Image.Image | torch.Tensor] = []
+        patch_sizes = (
+            plan.patch_sizes
+            if owned_frames is None
+            else tuple(plan.patch_sizes[index] for index in owned_frames)
+        )
+        unit_frames = _visual_unit_frames(plan, self.temporal_patch_size)
+        embedding_widths = (
+            plan.embedding_widths
+            if owned_frames is None
+            else tuple(
+                plan.embedding_widths[index // unit_frames]
+                for index in owned_frames[::unit_frames]
+            )
+        )
+        num_frames = plan.num_frames if owned_frames is None else len(owned_frames)
         if ref.modality != plan.modality:
             raise ValueError(
                 f"Nemotron visual plan expected {plan.modality!r}, got "
@@ -1649,7 +1677,7 @@ class _NemotronVisualProcessorAdapter:
             # preserve the selected shapes without touching the video payload.
             sizes = [
                 (patch_height * self.patch_dim, patch_width * self.patch_dim)
-                for patch_width, patch_height in plan.patch_sizes
+                for patch_width, patch_height in patch_sizes
             ]
             first_height, first_width = sizes[0]
             if any(
@@ -1676,14 +1704,14 @@ class _NemotronVisualProcessorAdapter:
                     torch.tensor(sizes, dtype=torch.int32), dim_to_pack=0
                 ),
                 "num_frames": PackedTensor(
-                    torch.tensor([plan.num_frames], dtype=torch.long), dim_to_pack=0
+                    torch.tensor([num_frames], dtype=torch.long), dim_to_pack=0
                 ),
                 MIMO_MEDIA_OUTPUT_COUNTS_KEY: PackedTensor(
-                    torch.tensor(plan.embedding_widths, dtype=torch.int32),
+                    torch.tensor(embedding_widths, dtype=torch.int32),
                     dim_to_pack=0,
                 ),
             }
-            return packed_inputs, plan.num_embeddings
+            return packed_inputs, sum(embedding_widths)
 
         if ref.modality == "image":
             value = (
@@ -1773,28 +1801,43 @@ class _NemotronVisualProcessorAdapter:
                         for index in indexes
                     ]
             if not isinstance(value, Image.Image):
-                images = []
+                if len(raw_frames) != len(plan.patch_sizes):
+                    raise ValueError(
+                        f"Nemotron {ref.modality} plan has {len(plan.patch_sizes)} "
+                        f"frames but decoding produced {len(raw_frames)}."
+                    )
+                if owned_frames is not None:
+                    raw_frames = [raw_frames[index] for index in owned_frames]
                 for frame in raw_frames:
                     frame = torch.as_tensor(frame).detach().cpu()
                     if frame.ndim != 3:
                         raise ValueError(
                             "Nemotron decoded video frames must be three-dimensional."
                         )
-                    images.append(_TO_PIL_IMAGE(frame).convert("RGB"))
+                    if (
+                        owned_frames is not None
+                        and self.visual_geometry == "hf"
+                        and frame.dtype == torch.uint8
+                        and frame.shape[0] == 3
+                    ):
+                        images.append(frame)
+                    else:
+                        images.append(_TO_PIL_IMAGE(frame).convert("RGB"))
 
-        if len(images) != len(plan.patch_sizes):
-            raise ValueError(
-                f"Nemotron {ref.modality} plan has {len(plan.patch_sizes)} frames "
-                f"but decoding produced {len(images)}."
-            )
+        if ref.modality == "image" or isinstance(value, Image.Image):
+            if len(images) != len(plan.patch_sizes):
+                raise ValueError(
+                    f"Nemotron {ref.modality} plan has {len(plan.patch_sizes)} "
+                    f"frames but decoding produced {len(images)}."
+                )
+            if owned_frames is not None:
+                images = [images[index] for index in owned_frames]
 
         mean = torch.tensor(_CLIP_PIXEL_MEAN, dtype=torch.float32)[:, None, None]
         std = torch.tensor(_CLIP_PIXEL_STD, dtype=torch.float32)[:, None, None]
         pixels: list[torch.Tensor] = []
         sizes: list[tuple[int, int]] = []
-        for image, (patch_width, patch_height) in zip(
-            images, plan.patch_sizes, strict=True
-        ):
+        for image, (patch_width, patch_height) in zip(images, patch_sizes, strict=True):
             width = patch_width * self.patch_dim
             height = patch_height * self.patch_dim
             if self.visual_geometry == "hf":
@@ -1812,6 +1855,7 @@ class _NemotronVisualProcessorAdapter:
                 pixels.append(tensor)
                 sizes.append((height, width))
                 continue
+            assert isinstance(image, Image.Image)
             if self.prompt_format == "processor_chat_template":
                 # Same pixels as the NM4 export processor at eval (vLLM), on the
                 # dynamic grid.
@@ -1846,16 +1890,16 @@ class _NemotronVisualProcessorAdapter:
                 dim_to_pack=0,
             ),
             "num_frames": PackedTensor(
-                torch.tensor([plan.num_frames], dtype=torch.long),
+                torch.tensor([num_frames], dtype=torch.long),
                 dim_to_pack=0,
             ),
         }
         if self.mimo_role is not None:
             packed_inputs[MIMO_MEDIA_OUTPUT_COUNTS_KEY] = PackedTensor(
-                torch.tensor(plan.embedding_widths, dtype=torch.int32),
+                torch.tensor(embedding_widths, dtype=torch.int32),
                 dim_to_pack=0,
             )
-        return packed_inputs, plan.num_embeddings
+        return packed_inputs, sum(embedding_widths)
 
     def _process_owned_frames(
         self,
@@ -1864,7 +1908,7 @@ class _NemotronVisualProcessorAdapter:
         sample: CanonicalSFTSample,
         owned_frames: list[int],
     ) -> tuple[dict[str, PackedTensor], bool]:
-        """Decode the whole media item and keep ``owned_frames``.
+        """Decode the whole media item and preprocess only the owned frames.
 
         ``owned_frames`` are the sorted frames of whole units (an image or a
         video tubelet, see :func:`_visual_unit_frames`), so the frames of each
@@ -1881,7 +1925,8 @@ class _NemotronVisualProcessorAdapter:
         unit_frames = _visual_unit_frames(plan, self.temporal_patch_size)
         unit_starts = owned_frames[::unit_frames]
         if (
-            any(start % unit_frames for start in unit_starts)
+            any(index < 0 or index >= plan.num_frames for index in owned_frames)
+            or any(start % unit_frames for start in unit_starts)
             or unit_starts != sorted(set(unit_starts))
             or owned_frames
             != [
@@ -1895,15 +1940,18 @@ class _NemotronVisualProcessorAdapter:
                 f"{unit_frames} frames."
             )
         owned_units = [start // unit_frames for start in unit_starts]
-        frame_sizes = torch.tensor(
-            [
-                (height * self.patch_dim, width * self.patch_dim)
-                for width, height in plan.patch_sizes
-            ],
-            dtype=torch.int32,
-        )
+        if (
+            self.media_preprocessing_num_threads is not None
+            and torch.utils.data.get_worker_info() is not None
+            and self._media_preprocessing_pid != os.getpid()
+        ):
+            torch.set_num_threads(self.media_preprocessing_num_threads)
+            self._media_preprocessing_pid = os.getpid()
         try:
-            media_inputs, _ = self._process_media(ref, plan, sample)
+            media_inputs, _ = self._process_media(
+                ref, plan, sample, owned_frames=owned_frames
+            )
+            return media_inputs, True
         except SYSTEM_EXCEPTIONS:
             raise
         except Exception as error:
@@ -1915,24 +1963,29 @@ class _NemotronVisualProcessorAdapter:
                 error,
             )
             record_sample_drop("own_image_decode", sample, error)
+            frame_sizes = torch.tensor(
+                [
+                    (
+                        plan.patch_sizes[index][1] * self.patch_dim,
+                        plan.patch_sizes[index][0] * self.patch_dim,
+                    )
+                    for index in owned_frames
+                ],
+                dtype=torch.int32,
+            )
             mean = torch.tensor(_CLIP_PIXEL_MEAN, dtype=torch.float32)[:, None, None]
             std = torch.tensor(_CLIP_PIXEL_STD, dtype=torch.float32)[:, None, None]
             pixels = torch.stack(
                 [(torch.zeros(3, *size) - mean) / std for size in frame_sizes.tolist()]
             )
-            decoded = False
-        else:
-            pixels = media_inputs["pixel_values"].tensors[0]
-            assert pixels is not None
-            decoded = True
         return {
             "pixel_values": PackedTensor(
-                pixels[owned_frames],
+                pixels,
                 dim_to_pack=0,
                 preprocess_mode="patchify",
                 preprocess_kwargs={"patch_dim": self.patch_dim},
             ),
-            "imgs_sizes": PackedTensor(frame_sizes[owned_frames], dim_to_pack=0),
+            "imgs_sizes": PackedTensor(frame_sizes, dim_to_pack=0),
             "num_frames": PackedTensor(
                 torch.tensor([len(owned_frames)], dtype=torch.long), dim_to_pack=0
             ),
@@ -1940,7 +1993,7 @@ class _NemotronVisualProcessorAdapter:
                 torch.tensor(plan.embedding_widths, dtype=torch.int32)[owned_units],
                 dim_to_pack=0,
             ),
-        }, decoded
+        }, False
 
     def postencode(self, sample: EncodedSFTSample) -> EncodedSFTSample:
         """Apply the visual plan selected before packing."""
