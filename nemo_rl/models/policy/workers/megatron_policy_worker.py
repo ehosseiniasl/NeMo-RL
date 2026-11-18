@@ -860,6 +860,8 @@ class MegatronPolicyWorkerImpl(
     # begin/abort; None when no step is open. Declared at class level so
     # ``self._train_step_state = None`` after finish/abort type-checks.
     _train_step_state: Optional[dict[str, Any]] = None
+    # None for ordinary workers, including extensions that bypass __init__.
+    mimo_runtime: Optional[Any] = None
     _remote_sparse_refit: Any = None
     _async_checkpoint_cuda_cache_active: bool = False
     # Completed save_checkpoint calls in this process (empty_cache_before_save).
@@ -1576,28 +1578,38 @@ class MegatronPolicyWorkerImpl(
     ) -> tuple[list[dict[str, Any]], torch.Tensor, torch.Tensor]:
         """Normalize one complete optimizer batch after in-loss filtering.
 
-        When we use seq_logprob_error_threshold with seq_logprob_error_in_loss,
-        we only have access to the global valid token count. After the full batch is computed.
-
-        Therefore, we need to normalize the gradient values by the global valid token count.
-        All microbatches have now finished, so sum survivor counts over DP, broadcast them to
-        every PP stage, and correct gradients before the optimizer clips them.
-        CP/TP replicas must not be counted as additional samples.
+        Survivor counts are known only after all microbatches finish. Ordinary
+        workers sum them over DP on the last PP stage and broadcast along PP.
+        MIMO workers reduce them across the world, contributing once per language
+        TP/CP lane so encoder ranks also receive the counts without duplicating
+        samples. Rescale gradients on the active grid before optimizer clipping.
+        Evaluation updates counts and metrics without changing gradients.
         """
         metrics = losses_reduced
         # This path has no critic to hand the per-row keep mask to.
         _pop_keep_masks(metrics)
         counts = _local_survivor_counts(metrics, global_valid_toks.device)
-        if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
-            torch.distributed.all_reduce(
-                counts, group=parallel_state.get_data_parallel_group()
+        if self.mimo_runtime is not None:
+            # Every CP/TP rank has the lane metrics; count each lane once.
+            contributes = (
+                self.mimo_runtime.active_module_name == MIMO_LANGUAGE_MODULE_KEY
+                and self.mimo_runtime.local_pg_collection.tp_cp.rank() == 0
             )
-        if parallel_state.get_pipeline_model_parallel_world_size() > 1:
-            torch.distributed.broadcast(
-                counts,
-                src=parallel_state.get_pipeline_model_parallel_last_rank(),
-                group=parallel_state.get_pipeline_model_parallel_group(),
-            )
+            if not contributes:
+                counts.zero_()
+            # Encoder ranks also need K to rescale their reduced gradients.
+            torch.distributed.all_reduce(counts)
+        else:
+            if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
+                torch.distributed.all_reduce(
+                    counts, group=parallel_state.get_data_parallel_group()
+                )
+            if parallel_state.get_pipeline_model_parallel_world_size() > 1:
+                torch.distributed.broadcast(
+                    counts,
+                    src=parallel_state.get_pipeline_model_parallel_last_rank(),
+                    group=parallel_state.get_pipeline_model_parallel_group(),
+                )
 
         # counts is a tensor with 2 elements: [kept_seqs, kept_toks]
         kept_seqs, kept_toks = counts
@@ -1619,7 +1631,17 @@ class MegatronPolicyWorkerImpl(
             # Finish any overlap on the comm stream before touching the reduced
             # gradient buffers (including distributed-optimizer gradient shards).
             torch.cuda.synchronize()
-            self.model.scale_gradients(token_factor)
+            if self.mimo_runtime is not None:
+                # Defer the optional Bridge MIMO import for ordinary workers.
+                from megatron.bridge.training.megatron_mimo_parallel_utils import (
+                    is_current_rank_in_grid,
+                )
+
+                for module, grid in self.mimo_runtime.module_to_grid_tuple:
+                    if module is not None and is_current_rank_in_grid(grid):
+                        module.scale_gradients(token_factor)
+            else:
+                self.model.scale_gradients(token_factor)
         metrics = [
             rescale_loss_metrics(
                 m,
@@ -3009,10 +3031,7 @@ class MegatronPolicyWorkerImpl(
         )
         original_valid_toks = state["global_valid_toks"]
         loss_fn = state["loss_fn"]
-        in_loss_filter = (
-            isinstance(loss_fn, ClippedPGLossFn)
-            and loss_fn.requires_survivor_normalization
-        )
+        in_loss_filter = _uses_in_loss_seq_filter(loss_fn)
         if in_loss_filter:
             # Metrics contain whole language-lane survivor counts on each CP/TP
             # replica. Contribute once per lane, including zero from encoders.
@@ -3111,6 +3130,20 @@ class MegatronPolicyWorkerImpl(
         if self.mimo_runtime is not None:
             if state.get("mimo_streaming"):
                 self._finish_mimo_streaming_gradients(state)
+            else:
+                loss_fn = state["loss_fn"]
+                if _uses_in_loss_seq_filter(loss_fn):
+                    (
+                        state["mimo_losses_reduced"],
+                        state["global_valid_seqs"],
+                        state["global_valid_toks"],
+                    ) = self._normalize_in_loss_seq_filter(
+                        loss_fn,
+                        state["mimo_losses_reduced"],
+                        global_valid_seqs=state["global_valid_seqs"],
+                        global_valid_toks=state["global_valid_toks"],
+                        eval_mode=False,
+                    )
             opt_started = time.monotonic()
             update_successful, grad_norm, _ = self.optimizer.step()
             self._add_step_phase("finish_opt", time.monotonic() - opt_started)
@@ -3147,8 +3180,8 @@ class MegatronPolicyWorkerImpl(
                 )["lm loss"]
                 all_mb_metrics = {"lr": [curr_lr], "wd": [curr_wd]}
             elif is_language_role:
-                # Streaming sums were normalized above; a single-schedule loss
-                # already received its true denominators. Every
+                # Streaming sums and any single-schedule survivor correction
+                # were normalized above. Every
                 # CP rank of a lane holds the whole lane loss (logprobs are
                 # CP-gathered before the loss), so sum over DP only, as the
                 # non-MIMO path does; summing over DP x CP counts it CP times.

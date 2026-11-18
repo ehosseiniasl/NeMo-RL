@@ -109,6 +109,7 @@ class AdvantageStageConfig:
     # computation moved here.
     train_data_dump_dir: Optional[str]
     filtering_on: bool = False
+    seq_logprob_error_in_loss: bool = False
     # Which writer the dump uses; ignored while train_data_dump_dir is None.
     debug_writer: DebugWriterConfig = field(default_factory=DebugWriterConfig)
 
@@ -147,6 +148,7 @@ class AdvantageStageConfig:
             is_ppo=is_ppo,
             policy_logprobs_required=policy_logprobs,
             reference_logprobs_required=reference_logprobs,
+            seq_logprob_error_in_loss=loss_cfg.seq_logprob_error_in_loss,
             teacher_logprobs_required=opd_module.is_opd_enabled(master_config),
             opd_full_enabled=opd_module.get_opd_full_config(master_config) is not None,
             message_level_advantage_penalties_enabled=(
@@ -489,10 +491,11 @@ class AdvantageComputer:
         pre_seq_error_sample_mask = final_sample_mask.clone()
 
         seq_error_metrics: Optional[dict[str, float]] = None
-        # Match the legacy path: whenever real policy logprobs are available,
-        # report sequence-level generation/training mismatch. A threshold adds
-        # masking; leaving it unset keeps this metrics-only.
-        if cfg.policy_logprobs_required:
+        # Preserve GRPO's baseline population under in-loss filtering. PPO needs
+        # the separate-pass mask during critic warmup, when actor loss is skipped.
+        if cfg.policy_logprobs_required and (
+            cfg.is_ppo or not cfg.seq_logprob_error_in_loss
+        ):
             # Full KL compares unfiltered policy with possibly filtered rollout
             # logprobs. Their normalization gap remains diagnostic.
             seq_logprob_error_threshold = (
@@ -535,8 +538,8 @@ class AdvantageComputer:
             )
             seq_error_metrics["_num_valid_seqs_before"] = num_valid_seqs_before
             seq_error_metrics["_num_valid_seqs_after"] = num_valid_seqs_after
-            # This pass never runs with seq_logprob_error_in_loss, so this count is
-            # always pre-training and disjoint from the reasons attributed above.
+            # These rejections happen before training and are disjoint from
+            # the filtering reasons counted above.
             sample_mask_metrics["num_masked_seqs_total"] += int(
                 seq_error_metrics["num_masked_seqs_by_logprob_error"]
             )

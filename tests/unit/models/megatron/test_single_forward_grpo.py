@@ -122,7 +122,7 @@ def test_survivor_normalization_reduces_dp_counts_on_every_pipeline_stage(
     )
     result, sequences, tokens = (
         worker_module.MegatronPolicyWorkerImpl._normalize_in_loss_seq_filter(
-            SimpleNamespace(model=model),
+            SimpleNamespace(model=model, mimo_runtime=None),
             loss_fn,
             metrics if is_last_stage else [],
             global_valid_seqs=torch.tensor(4.0 * sample_weight),
@@ -168,7 +168,9 @@ def test_empty_survivor_batch_never_scales_gradients(
         lambda: 1,
     )
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_a, **_kw: None)
-    worker = SimpleNamespace(model=Mock(), optimizer=Mock(), scheduler=Mock())
+    worker = SimpleNamespace(
+        model=Mock(), optimizer=Mock(), scheduler=Mock(), mimo_runtime=None
+    )
     metrics = [
         {
             "seq_logprob_error_valid_seqs": 0.0,
@@ -251,7 +253,7 @@ def test_fractional_survivor_gradients_match_prefiltering(
     model.scale_gradients.side_effect = lambda factor: actual_lp.grad.mul_(factor)
     normalized, sequences, tokens = (
         worker_module.MegatronPolicyWorkerImpl._normalize_in_loss_seq_filter(
-            SimpleNamespace(model=model),
+            SimpleNamespace(model=model, mimo_runtime=None),
             loss_fn,
             [metrics],
             global_valid_seqs=original_weight,
@@ -317,6 +319,7 @@ def test_train_normalizes_survivors_before_optimizer_step(
         raise OptimizerReached
 
     worker = MagicMock()
+    worker.mimo_runtime = None
     worker.dp_size = 1
     worker.mtp_enabled = False
     worker.model.modules.return_value = []
