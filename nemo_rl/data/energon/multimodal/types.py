@@ -61,6 +61,8 @@ class CanonicalSFTSample(Sample):
     messages: list[dict[str, Any]]
     media: list[MediaRef]
     tools: list[dict[str, Any]] | None
+    # Only the native text cooker may opt out of tool-ID linking.
+    validate_tool_ids: bool = True
     chat_template_preapplied: bool = False
     # Optional row-level N4 conditioning; source defaults live in __subflavors__.
     # None means unlabeled. An explicit false is an intentional no-thinking row.

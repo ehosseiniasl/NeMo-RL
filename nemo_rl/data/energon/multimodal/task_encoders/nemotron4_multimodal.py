@@ -296,7 +296,15 @@ def _render_omni_messages(
     # materialize=False: every media part below is replaced by text built from
     # metadata, and message["content"] is overwritten wholesale, so decoding
     # the payload here would be discarded immediately.
-    messages = _normalize_messages(sample, materialize=False)
+    messages = _normalize_messages(
+        sample,
+        materialize=False,
+        validate_tool_ids=(
+            sample.validate_tool_ids
+            or prompt_format != "processor_chat_template"
+            or bool(sample.media)
+        ),
+    )
     occurrences: list[tuple[int, MediaRef]] = []
     media_index = 0
     for message_index, message in enumerate(messages):

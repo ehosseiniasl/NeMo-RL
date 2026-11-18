@@ -437,8 +437,16 @@ def _tokenize_nemotron_sample(
             "The Megatron Nemotron training tokenizer does not pass a tools "
             "argument to the chat template."
         )
-    explicit_loss = sample.__subflavors__.get("loss_mask_mode") == (
-        "explicit_assistant_turns"
+    subflavors = sample.__subflavors__
+    # Rows may carry their own per-turn loss (native rows with train_turns_mask).
+    # Last-assistant-only cookers also set train_on_message; that mode keeps its
+    # own masking path.
+    explicit_loss = subflavors.get("loss_mask_mode") == "explicit_assistant_turns" or (
+        not subflavors.get("train_only_on_last_assistant_turn", False)
+        and any(
+            message["role"] == "assistant" and "train_on_message" in message
+            for message in messages
+        )
     )
     assistant_turn_loss: list[bool] | None = [] if explicit_loss else None
     for message in messages:

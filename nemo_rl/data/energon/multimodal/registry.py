@@ -252,6 +252,14 @@ class LazyRegistry:
 
 COOKER_REGISTRY = LazyRegistry("cooker")
 COOKER_REGISTRY.register(
+    "nemotron_native_openai_messages_jsonl",
+    import_path=(
+        "nemo_rl.data.energon.multimodal.cookers.native_openai:"
+        "cook_native_openai_messages_jsonl"
+    ),
+    version="1",
+)
+COOKER_REGISTRY.register(
     "generic_conversation",
     import_path=("nemo_rl.data.energon.multimodal.cookers.generic:cook_conversation"),
     version="1",

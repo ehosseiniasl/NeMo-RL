@@ -295,7 +295,10 @@ class SFTProcessorAdapter(Protocol):
 
 
 def _normalize_messages(
-    sample: CanonicalSFTSample, *, materialize: bool = True
+    sample: CanonicalSFTSample,
+    *,
+    materialize: bool = True,
+    validate_tool_ids: bool = True,
 ) -> list[dict[str, Any]]:
     """Validate the message structure and attach each part's media.
 
@@ -303,6 +306,9 @@ def _normalize_messages(
         sample: The cooked conversation.
         materialize: Decode each media value and attach the payload. Set False
             to attach the ``MediaRef`` instead.
+        validate_tool_ids: Require tool calls and responses to have matching
+            string IDs. Disable only for renderers that use conversation order
+            and do not serialize or resolve these IDs.
 
     Model-specific renderers may replace media parts with text built from
     metadata and overwrite ``message["content"]`` wholesale, so decoding for
@@ -376,14 +382,18 @@ def _normalize_messages(
         message["content"] = normalized_content
 
         for tool_call in message.get("tool_calls") or []:
-            if not isinstance(tool_call, dict) or not isinstance(
-                tool_call.get("id"), str
-            ):
+            if not isinstance(tool_call, dict):
+                raise ValueError(
+                    f"Sample {sample.__key__!r} has a non-object tool call."
+                )
+            if not validate_tool_ids:
+                continue
+            if not isinstance(tool_call.get("id"), str):
                 raise ValueError(
                     f"Sample {sample.__key__!r} has a tool call without a string id."
                 )
             tool_call_ids.add(tool_call["id"])
-        if role == "tool":
+        if role == "tool" and validate_tool_ids:
             tool_call_id = message.get("tool_call_id")
             if not isinstance(tool_call_id, str) or tool_call_id not in tool_call_ids:
                 raise ValueError(
@@ -411,6 +421,31 @@ def _zero_image_content(messages: list[dict[str, Any]]) -> None:
                     "NRL_SFT_ZERO_IMAGES requires decoded PIL image payloads."
                 )
             part["image"] = Image.new(image.mode, image.size, 0)
+
+
+def _reject_row_turn_loss(sample: CanonicalSFTSample) -> None:
+    """Reject a row's per-turn loss, which this encoder would ignore.
+
+    This encoder builds assistant-role loss masks and never reads
+    train_on_message, so a row with train_turns_mask would train every
+    assistant turn. Nemotron cookers also set train_on_message in
+    last-assistant-only and explicit_assistant_turns modes; those rows keep
+    their current behaviour.
+    """
+    subflavors = sample.__subflavors__ or {}
+    if (
+        subflavors.get("loss_mask_mode") != "explicit_assistant_turns"
+        and not subflavors.get("train_only_on_last_assistant_turn", False)
+        and any(
+            message["role"] == "assistant" and "train_on_message" in message
+            for message in sample.messages
+        )
+    ):
+        raise ValueError(
+            "The generic_sft task encoder trains every assistant turn and ignores "
+            "train_on_message. Use the nemotron4_multimodal task encoder for rows "
+            "with train_turns_mask."
+        )
 
 
 class HFMultimodalSFTProcessorAdapter:
@@ -458,6 +493,7 @@ class HFMultimodalSFTProcessorAdapter:
         return self._fingerprint
 
     def encode(self, sample: CanonicalSFTSample) -> EncodedSFTSample:
+        _reject_row_turn_loss(sample)
         messages = _normalize_messages(sample)
         if os.environ.get("NRL_SFT_ZERO_IMAGES") == "1":
             _zero_image_content(messages)
