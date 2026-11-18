@@ -322,7 +322,7 @@ mcore = [
   # Megatron-LM pins ~=7.0, and the energon SFT path requires 7.3+.
   # tests/unit/test_dependency_pins.py fails if Megatron-LM's own pin moves, so a
   # Megatron-Bridge bump forces a re-check of this floor.
-  "megatron-energon[av-decode]~=7.3", # for energon backend
+  "megatron-energon[av-decode] @ git+https://github.com/NVIDIA/megatron-energon.git@7d55875747c8951294687c96717ae001adb27242", # for energon backend
   # av is needed for Nemotron but we should not include in public container
   # because it includes ffmpeg
   "av==18.1.0",
