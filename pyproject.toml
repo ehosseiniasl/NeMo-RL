@@ -591,7 +591,7 @@ override-dependencies = [
   ] },
   # Replace upstream Git URLs and version pins with the custom registry wheels.
   "flash-attn==2.8.1+g7b0bfcc3d1f6.cu132",
-  "transformer-engine==2.20.0.dev0+h.gb.gd73cb8050d4a.cu132",
+  "transformer-engine==2.20.0.dev0+h.gb.nccl.ep.gd73cb8050d4a.cu132",
   "causal-conv1d==1.7.0+gcd81f0413cad.cu132",
   "deep-ep==1.2.1+h.gb.g58397eac493b.cu132",
   # DeepEP requests the deprecated pynvml distribution. nvidia-ml-py is a

@@ -215,7 +215,7 @@ ARG NVTE_FRAMEWORK=pytorch
 # so retain the existing capability set and avoid requiring matching system
 # NCCL-EP headers. Custom NCCL-EP experiments can opt in explicitly with
 # ``--build-arg NVTE_WITH_NCCL_EP=1``.
-ARG NVTE_WITH_NCCL_EP=0
+ARG NVTE_WITH_NCCL_EP=1
 # Only use for custom vllm installs. Learn more at https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/use-custom-vllm.md
 ARG BUILD_CUSTOM_VLLM
 ARG BUILD_CUSTOM_VLLM_URL
@@ -880,6 +880,14 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # passes would disagree and this layer would build three venvs the dependency layer
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.
+# NCCL-EP-enabled TE links directly to libcuda.so.1. Expose the driver stub
+# for build-time imports only; GPU containers use the host driver at runtime.
+CUDA_SO=$(find /usr/local -name libcuda.so.1 -print -quit)
+if [[ -z "${CUDA_SO}" ]]; then
+    echo "libcuda.so.1 not found under /usr/local; cannot validate NCCL-EP-enabled TE" >&2
+    exit 1
+fi
+export LD_LIBRARY_PATH="$(dirname "${CUDA_SO}"):${LD_LIBRARY_PATH:-}"
 UV_LINK_MODE=hardlink uv run nemo_rl/utils/prefetch_venvs.py $(cut -f1 /opt/actor_venvs.tsv)
 # The editable installs, wrapper metadata, and build-backend wheels added above are new in
 # this layer; hand only those to the runtime UID so it can re-sync the venvs offline. Stays

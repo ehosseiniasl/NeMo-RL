@@ -104,7 +104,7 @@ overrides = [
     { name = "pytest", specifier = ">=9.0.3" },
     { name = "setuptools", specifier = ">=80.10.2" },
     { name = "timm", specifier = "<=1.0.22" },
-    { name = "transformer-engine", specifier = "==2.20.dev0+h.gb.gd73cb8050d4a.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
+    { name = "transformer-engine", specifier = "==2.20.dev0+h.gb.nccl.ep.gd73cb8050d4a.cu132", index = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" },
     { name = "transformers", specifier = "==5.16.1" },
     { name = "xgrammar", specifier = ">=0.2.1,<1" },
 ]
@@ -8470,7 +8470,7 @@ provides-extras = ["build", "test", "yuanrong", "mooncake"]
 
 [[package]]
 name = "transformer-engine"
-version = "2.20.0.dev0+h.gb.gd73cb8050d4a.cu132"
+version = "2.20.0.dev0+h.gb.nccl.ep.gd73cb8050d4a.cu132"
 source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }
 dependencies = [
     { name = "einops" },
@@ -8479,6 +8479,7 @@ dependencies = [
     { name = "nvidia-cudnn-cu13" },
     { name = "nvidia-cudnn-frontend", version = "1.28.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-7-nemo-rl-automodel' or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-trtllm' and extra == 'extra-7-nemo-rl-vllm')" },
     { name = "nvidia-cudnn-frontend", version = "1.28.0+gd844f3053f92", source = { registry = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/simple" }, marker = "extra == 'extra-7-nemo-rl-mcore' or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-trtllm' and extra == 'extra-7-nemo-rl-vllm')" },
+    { name = "nvidia-nccl-cu13" },
     { name = "onnx" },
     { name = "onnxscript" },
     { name = "packaging" },
@@ -8486,8 +8487,8 @@ dependencies = [
     { name = "torch", version = "2.13.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
 ]
 wheels = [
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/d7be95da43f09488102f322d97a3603028ec112d2b0ea24e45308d5f57814d14/transformer_engine-2.20.0.dev0+h.gb.gd73cb8050d4a.cu132-cp313-cp313-linux_aarch64.whl", hash = "sha256:d7be95da43f09488102f322d97a3603028ec112d2b0ea24e45308d5f57814d14" },
-    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/7391634d9d1ae16a4d3fe863370a86828d5e784e317504a8ee438646fa970ed4/transformer_engine-2.20.0.dev0+h.gb.gd73cb8050d4a.cu132-cp313-cp313-linux_x86_64.whl", hash = "sha256:7391634d9d1ae16a4d3fe863370a86828d5e784e317504a8ee438646fa970ed4" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/9bac3aeee50308abf172278498ab74f135bdcb66a64d283a754aa564057ef9c0/transformer_engine-2.20.0.dev0+h.gb.nccl.ep.gd73cb8050d4a.cu132-cp313-cp313-linux_aarch64.whl", hash = "sha256:9bac3aeee50308abf172278498ab74f135bdcb66a64d283a754aa564057ef9c0" },
+    { url = "https://gitlab-master.nvidia.com/api/v4/projects/636413/packages/pypi/files/799a6dd335aa170dc63ecb1dcc2d5e94ba5ce24fcad94e339a01a2d233ef4b04/transformer_engine-2.20.0.dev0+h.gb.nccl.ep.gd73cb8050d4a.cu132-cp313-cp313-linux_x86_64.whl", hash = "sha256:799a6dd335aa170dc63ecb1dcc2d5e94ba5ce24fcad94e339a01a2d233ef4b04" },
 ]
 
 [[package]]
