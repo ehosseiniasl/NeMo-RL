@@ -387,6 +387,22 @@ def _tokenize_nemotron_sample(
     explicit_loss = sample.__subflavors__.get("loss_mask_mode") == (
         "explicit_assistant_turns"
     )
+    # Last-assistant-only cookers set train_on_message and keep their own
+    # masking path. In any other mode this encoder would drop a row's per-turn
+    # loss (native train_turns_mask), so reject the row.
+    if (
+        not explicit_loss
+        and not sample.__subflavors__.get("train_only_on_last_assistant_turn", False)
+        and any(
+            message["role"] == "assistant" and "train_on_message" in message
+            for message in messages
+        )
+    ):
+        raise ValueError(
+            "This Nemotron encoder applies per-turn train_on_message only with "
+            "loss_mask_mode=explicit_assistant_turns. Use the nemotron4_multimodal "
+            "task encoder for rows with train_turns_mask."
+        )
     assistant_turn_loss: list[bool] | None = [] if explicit_loss else None
     for message in messages:
         loss = message.get("train_on_message")
