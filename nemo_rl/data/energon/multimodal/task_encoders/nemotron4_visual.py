@@ -43,6 +43,13 @@ from nemo_rl.data.energon.multimodal.nemotron4_diagnostics import record_sample_
 from nemo_rl.data.energon.multimodal.task_encoders.generic_sft import (
     _normalize_messages,
 )
+from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_patch_conversation import (
+    is_structured,
+    patch_conversation_enabled,
+    patch_conversation_messages,
+    patch_system_turn,
+    report_unmatched_system_turn,
+)
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import (
     MM_MARKER,
     NoTrainableTokensError,
@@ -374,6 +381,8 @@ def _render_compact_messages(
     # materialize=False; see _render_omni_messages. This renderer discards the
     # payload the same way.
     messages = _normalize_messages(sample, materialize=False)
+    if patch_conversation_enabled(sample.__subflavors__, prompt_format=prompt_format):
+        patch_conversation_messages(messages, tools=sample.tools)
     occurrences: list[tuple[int, MediaRef]] = []
     media_index = 0
     for message_index, message in enumerate(messages):
@@ -473,7 +482,17 @@ def _tokenize_nemotron_sample(
         "skip_chat_template", False
     ):
         enable_thinking, reasoning_effort = n4_sample_thinking_options(sample)
-    return tokenize_nemotron_conversation(
+    outcomes: set[str] = set()
+
+    def patch_system(formatted: str) -> str:
+        formatted, outcome = patch_system_turn(formatted)
+        outcomes.add(outcome)
+        return formatted
+
+    enabled = patch_conversation_enabled(
+        sample.__subflavors__, prompt_format=prompt_format
+    ) and not is_structured(messages, sample.tools)
+    message_log = tokenize_nemotron_conversation(
         messages,
         processor=processor,
         prompt_format=prompt_format,
@@ -491,7 +510,12 @@ def _tokenize_nemotron_sample(
         reasoning_effort=reasoning_effort,
         image_token_id=image_token_id,
         raw_tokenizer=raw_tokenizer,
+        patch_system=patch_system if enabled else None,
     )
+    # Every render has the same system turn, so this is the row's one outcome.
+    if "unmatched" in outcomes:
+        report_unmatched_system_turn(sample)
+    return message_log
 
 
 def _expand_visual_placeholders(

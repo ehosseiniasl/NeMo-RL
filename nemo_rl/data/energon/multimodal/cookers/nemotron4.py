@@ -39,6 +39,9 @@ from megatron.energon.epathlib import EPath
 from PIL import Image
 
 from nemo_rl.data.energon.multimodal.model_families import supports_model_families
+from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_patch_conversation import (
+    patch_conversation_flag,
+)
 from nemo_rl.data.energon.multimodal.types import (
     CanonicalSFTSample,
     FrozenMediaMetadata,
@@ -787,6 +790,8 @@ def _cook_general_payload(
     if explicit_assistant_loss:
         _validate_explicit_assistant_loss(sample, conversations)
 
+    # patch_conversation keeps whitespace as written so each turn renders as V7 renders it.
+    keep_whitespace = patch_conversation_flag(sample.get("__subflavors__"))
     media_fields = _normalized_media_fields(payload)
     media_indexes: defaultdict[str, int] = defaultdict(int)
     messages: list[dict[str, Any]] = []
@@ -841,10 +846,10 @@ def _cook_general_payload(
                     tried_default_extensions=tried_default_extensions,
                 )
                 media_indexes[media_tag] += 1
-            elif part.strip():
+            elif (part != "") if keep_whitespace else part.strip():
                 content.append({"type": "text", "text": part})
                 has_text = True
-        if not has_text:
+        if not has_text and not keep_whitespace:
             content.append({"type": "text", "text": " "})
         cooked_message = {"role": role, "content": content}
         if explicit_assistant_loss and role == "assistant":

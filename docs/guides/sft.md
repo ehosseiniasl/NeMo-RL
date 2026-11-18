@@ -367,6 +367,11 @@ For `GenericSFTTaskEncoder`, `loss_mask_mode=None` (the default) creates masks f
 
 The selected file's SHA-256 digest is included in the loader checkpoint identity. When the selected file is a package `__init__.py`, the digest covers every Python source file in that package, so resuming after changing plugin code fails safely.
 
+#### Inline tool and thinking markup (NM4)
+
+The `patch_conversation` subflavor of the `nemotron4_multimodal` task encoder is
+described in the [SFT v2 guide](sft-v2.md), under Nemotron 4.
+
 #### Preformatted text sources
 
 For the generic Energon cooker, set the boolean dataset subflavor `skip_chat_template: true` when each message's text already contains the chat format. The cooker maps this to `CanonicalSFTSample.chat_template_preapplied`, which the generic processor adapter forwards to `get_formatted_message_log`.

@@ -172,6 +172,7 @@ project-includes = [
   "nemo_rl/data/energon/multimodal/cookers/nemotron4.py",
   "nemo_rl/data/energon/multimodal/nemotron4_diagnostics.py",
   "nemo_rl/data/energon/multimodal/task_encoders/nemotron4_multimodal.py",
+  "nemo_rl/data/energon/multimodal/task_encoders/nemotron4_patch_conversation.py",
   "nemo_rl/data/energon/multimodal/task_encoders/nemotron4_tokenization.py",
   "nemo_rl/data/energon/startup_optimizations/raw_tokenization.py",
   "nemo_rl/data/energon/startup_optimizations/raw_boundaries.py",

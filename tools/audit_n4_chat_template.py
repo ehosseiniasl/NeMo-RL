@@ -405,6 +405,8 @@ def audit_payload(
     original = deepcopy(payload)
     subflavors = {"skip_chat_template": False}
     if source_subflavors is not None:
+        # patch_conversation is not forwarded: it is for inline-tag vision
+        # sources, and inspect_log re-derives spans from the unpatched messages.
         for key in ("enable_thinking", "reasoning_effort"):
             if key in source_subflavors:
                 subflavors[key] = source_subflavors[key]
