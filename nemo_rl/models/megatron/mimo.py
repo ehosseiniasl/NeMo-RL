@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Optional, cast
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from nemo_rl.distributed.named_sharding import NamedSharding
+from nemo_rl.distributed.named_sharding import GTP_WEIGHT_REMAT_AXIS, NamedSharding
 from nemo_rl.models.megatron.nm4_video_temporal_compression import (
     VideoTemporalCompressionConfig,
 )
@@ -85,6 +85,74 @@ def mimo_batch_parallel_size(module: Mapping[str, Any]) -> int:
         if gtp is None
         else module["data_parallel_size"] * gtp
     )
+
+
+def gtp_sequence_shards(module: Mapping[str, Any]) -> int:
+    """Resolve sequence partitions inside dense GTP without importing MCore.
+
+    context_parallel_size is the runtime CP degree, as in MCore's Python API.
+    The public sequence-shard count includes TP when sequence parallelism is on.
+    """
+    tp = module["tensor_model_parallel_size"]
+    sp = tp if module.get("sequence_parallel", False) else 1
+    shards = module.get("tensor_parallel_num_sequence_shards")
+    if shards is None:
+        return 1
+    if (
+        isinstance(shards, bool)
+        or not isinstance(shards, int)
+        or shards < sp
+        or shards % sp
+    ):
+        raise ValueError(
+            "tensor_parallel_num_sequence_shards must be positive and divisible by SP."
+        )
+    q = shards // sp
+    if q > 1 and tp > 1 and not module.get("sequence_parallel", False):
+        raise ValueError(
+            "GTP sequence sharding requires sequence parallelism when TP > 1."
+        )
+    gtp = module.get("gtp_weight_remat_size") or 1
+    if gtp % q or module["context_parallel_size"] % q:
+        raise ValueError(
+            "GTP sequence shards must divide GTP and runtime context_parallel_size."
+        )
+    return q
+
+
+def megatron_token_sharding(
+    module: Mapping[str, Any], *, world_size: int
+) -> NamedSharding:
+    """Describe data and runtime-CP coordinates in MCore's physical rank order."""
+    tp = module["tensor_model_parallel_size"]
+    cp = module["context_parallel_size"]
+    pp = module["pipeline_model_parallel_size"]
+    gtp = module.get("gtp_weight_remat_size") or 1
+    q = gtp_sequence_shards(module)
+    batch_shards = gtp // q
+    span = tp * cp * pp * batch_shards
+    if world_size <= 0 or world_size % span:
+        raise ValueError(
+            "world_size must be divisible by TP * runtime CP * PP * GTP batch shards."
+        )
+    dp = world_size // span
+    ranks = np.arange(world_size) + module.get("rank_offset", 0)
+    if q == 1:
+        ranks = ranks.reshape(pp, dp, batch_shards, cp, tp)
+    else:
+        ranks = ranks.reshape(pp, dp, cp // q, batch_shards, q, tp)
+        ranks = ranks.transpose(0, 1, 3, 2, 4, 5).reshape(pp, dp, batch_shards, cp, tp)
+    axes = [
+        "pipeline_parallel",
+        "data_parallel",
+        GTP_WEIGHT_REMAT_AXIS,
+        "context_parallel",
+        "tensor_parallel",
+    ]
+    if batch_shards == 1:
+        ranks = ranks.squeeze(axis=2)
+        axes.remove(GTP_WEIGHT_REMAT_AXIS)
+    return NamedSharding(ranks, names=axes)
 
 
 def mimo_loads_hf_directly(policy_config: Mapping[str, Any]) -> bool:
