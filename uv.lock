@@ -3352,8 +3352,8 @@ training = []
 
 [[package]]
 name = "megatron-energon"
-version = "7.4.1"
-source = { registry = "https://pypi.org/simple" }
+version = "7.4.2.dev6+g7d5587574"
+source = { git = "https://github.com/NVIDIA/megatron-energon.git?rev=7d55875747c8951294687c96717ae001adb27242#7d55875747c8951294687c96717ae001adb27242" }
 dependencies = [
     { name = "braceexpand" },
     { name = "click" },
@@ -3369,15 +3369,56 @@ dependencies = [
     { name = "tqdm" },
     { name = "webdataset" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/81/15/1aa34071dbb64c30f56c68b78989e2a3f11ce72583466b98b37a04206ad4/megatron_energon-7.4.1.tar.gz", hash = "sha256:31e5511bf894e235dff35dacbe130fb1283010a132b612c07e3fa841cc37d82c", size = 211270, upload-time = "2026-08-03T12:11:07.224Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/91/21/fcfffd2dbc8523412ac623da5e24096a252ff6342f97e1bddf3cce99e36e/megatron_energon-7.4.1-py3-none-any.whl", hash = "sha256:b2d96756f2825750bf51a2b2c16bd1ddfed8f50414b72bb9da174dd8ddafb7d8", size = 286847, upload-time = "2026-08-03T12:11:05.704Z" },
-]
 
 [package.optional-dependencies]
 av-decode = [
     { name = "av" },
 ]
+
+[package.metadata]
+requires-dist = [
+    { name = "av", marker = "extra == 'all'", specifier = ">=17" },
+    { name = "av", marker = "extra == 'av-decode'", specifier = ">=17" },
+    { name = "braceexpand" },
+    { name = "click" },
+    { name = "filetype", specifier = ">=1" },
+    { name = "mfusepy" },
+    { name = "multi-storage-client", specifier = ">=0.40" },
+    { name = "multi-storage-client", extras = ["aistore"], marker = "extra == 'aistore'" },
+    { name = "multi-storage-client", extras = ["aistore", "azure-storage-blob", "boto3", "google-cloud-storage", "huggingface", "oci"], marker = "extra == 'all'" },
+    { name = "multi-storage-client", extras = ["azure-storage-blob"], marker = "extra == 'azure-storage-blob'" },
+    { name = "multi-storage-client", extras = ["boto3"], marker = "extra == 's3'" },
+    { name = "multi-storage-client", extras = ["google-cloud-storage"], marker = "extra == 'google-cloud-storage'" },
+    { name = "multi-storage-client", extras = ["huggingface"], marker = "extra == 'huggingface'" },
+    { name = "multi-storage-client", extras = ["oci"], marker = "extra == 'oci'" },
+    { name = "myst-parser", marker = "extra == 'all'" },
+    { name = "myst-parser", marker = "extra == 'dev'" },
+    { name = "numba", marker = "extra == 'all'" },
+    { name = "numba", marker = "extra == 'tar-patcher'" },
+    { name = "numpy" },
+    { name = "pillow", specifier = ">=10.0.1" },
+    { name = "pyyaml" },
+    { name = "rapidyaml", specifier = ">=0.10" },
+    { name = "ruff", marker = "extra == 'all'" },
+    { name = "ruff", marker = "extra == 'dev'" },
+    { name = "s3fs" },
+    { name = "soundfile", marker = "extra == 'all'" },
+    { name = "soundfile", marker = "extra == 'dev'" },
+    { name = "sphinx", marker = "extra == 'all'" },
+    { name = "sphinx", marker = "extra == 'dev'" },
+    { name = "sphinx-click", marker = "extra == 'all'" },
+    { name = "sphinx-click", marker = "extra == 'dev'" },
+    { name = "sphinx-rtd-theme", marker = "extra == 'all'" },
+    { name = "sphinx-rtd-theme", marker = "extra == 'dev'" },
+    { name = "sphinxcontrib-napoleon", marker = "extra == 'all'" },
+    { name = "sphinxcontrib-napoleon", marker = "extra == 'dev'" },
+    { name = "torch" },
+    { name = "torchvision", marker = "extra == 'all'" },
+    { name = "torchvision", marker = "extra == 'transforms'" },
+    { name = "tqdm" },
+    { name = "webdataset" },
+]
+provides-extras = ["aistore", "all", "av-decode", "azure-storage-blob", "dev", "google-cloud-storage", "huggingface", "oci", "s3", "tar-patcher", "transforms"]
 
 [[package]]
 name = "megatron-fsdp"
