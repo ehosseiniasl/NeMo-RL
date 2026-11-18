@@ -656,6 +656,100 @@ def test_get_resume_paths_ignores_save_optim_without_optimizer_shards(
     assert optimizer_path is None
 
 
+# Key names taken from a 144-node NM4 MIMO SFT checkpoint (torch_dist).
+MIMO_OPTIMIZER_KEYS = [
+    "mimo.language.chained_2.optimizer.state.exp_avg."
+    "language_model.module.module.decoder.final_norm.weight",
+    "mimo.language.chained_1.optimizer.state.fp32_param.language_model.module."
+    "module.decoder.layers.12.moe_layer.mlp.experts.experts.linear_fc1.weight",
+    "mimo.images.chained_0.optimizer.state.fp32_param.modality_submodules.images."
+    "module.module.encoders.pixtral.decoder.layers.mlp.linear_fc1.weight",
+    "mimo.language.optimizer.mimo.language.1.param_groups/shard_0_1",
+    "mimo.images.optimizer.mimo.images.param_groups/shard_0_1",
+]
+MIMO_NON_OPTIMIZER_KEYS = [
+    "language_model.module.module.decoder.final_norm.weight",
+    "modality_submodules.images.module.module.encoders.pixtral.decoder.layers."
+    "mlp.linear_fc1.weight",
+    "rng_state.language/shard_0.0.0_1.1.512",
+    "rng_state.images/shard_0.0.0_1.1.64",
+    "common_state/shard_0_1",
+]
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [(key, True) for key in MIMO_OPTIMIZER_KEYS]
+    + [(key, False) for key in MIMO_NON_OPTIMIZER_KEYS]
+    + [
+        ("optimizer", True),
+        ("chained_1.optimizer.state.exp_avg.decoder.weight", True),
+        ("decoder.layers.0.optimizer_like.weight", False),
+        # The MIMO strip removes exactly one mimo.<component>. prefix.
+        ("mimo.language.decoder.layers.0.weight", False),
+        ("mimo.language.chained_0.decoder.weight", False),
+        ("mimo.optimizer", False),
+    ],
+)
+def test_is_megatron_optimizer_key_handles_mimo_prefixes(key, expected):
+    """MIMO namespaces each component's optimizer state with mimo.<component>."""
+    assert checkpoint_module._is_megatron_optimizer_key(key) is expected
+
+
+def test_get_resume_paths_finds_mimo_optimizer_shards(checkpoint_dir, monkeypatch):
+    """A MIMO checkpoint without a common optimizer entry still resumes its optimizer."""
+    checkpoint_path = checkpoint_dir / "step_1"
+    iteration_path = checkpoint_path / "policy" / "weights" / "iter_0000000"
+    iteration_path.mkdir(parents=True)
+    (iteration_path / "metadata.json").touch()
+    monkeypatch.setattr(
+        checkpoint_module,
+        "_load_megatron_common_state_dict",
+        MagicMock(return_value={"iteration": 1}),
+    )
+    monkeypatch.setattr(
+        checkpoint_module,
+        "_load_megatron_sharded_metadata_keys",
+        MagicMock(return_value=set(MIMO_OPTIMIZER_KEYS + MIMO_NON_OPTIMIZER_KEYS)),
+    )
+
+    weights_path, optimizer_path = CheckpointManager.get_resume_paths(checkpoint_path)
+
+    assert weights_path == checkpoint_path / "policy" / "weights"
+    assert optimizer_path == checkpoint_path / "policy" / "optimizer"
+
+
+def test_get_resume_paths_ignores_mimo_checkpoint_without_optimizer_shards(
+    checkpoint_dir, monkeypatch
+):
+    """MIMO model, RNG and common-state keys alone do not count as optimizer state."""
+    checkpoint_path = checkpoint_dir / "step_1"
+    iteration_path = checkpoint_path / "policy" / "weights" / "iter_0000000"
+    iteration_path.mkdir(parents=True)
+    (iteration_path / "metadata.json").touch()
+    monkeypatch.setattr(
+        checkpoint_module,
+        "_load_megatron_common_state_dict",
+        MagicMock(return_value={"iteration": 1}),
+    )
+    monkeypatch.setattr(
+        checkpoint_module,
+        "_load_megatron_sharded_metadata_keys",
+        MagicMock(
+            return_value=set(MIMO_NON_OPTIMIZER_KEYS)
+            | {"mimo.language.decoder.layers.0.weight"}
+        ),
+    )
+
+    with pytest.warns(UserWarning, match="Optimizer state not found"):
+        weights_path, optimizer_path = CheckpointManager.get_resume_paths(
+            checkpoint_path
+        )
+
+    assert weights_path == checkpoint_path / "policy" / "weights"
+    assert optimizer_path is None
+
+
 def test_get_best_checkpoint_path_no_checkpoints(checkpoint_manager, checkpoint_dir):
     """Test that get_best_checkpoint_path returns None when no checkpoints exist."""
     result = checkpoint_manager.get_best_checkpoint_path()
