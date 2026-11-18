@@ -45,6 +45,8 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.megatron.mimo import (
     MIMOSFTConfig,
+    gtp_sequence_shards,
+    megatron_token_sharding,
     mimo_rank_to_lane,
     mimo_worker_sharding,
     resolve_mimo_sft_config,
@@ -180,6 +182,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         pp_size = 1
         cp_size = 1
         gtp_size = 1
+        sequence_shards = 1
 
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
         automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
@@ -367,6 +370,15 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             pp_size = config["megatron_cfg"]["pipeline_model_parallel_size"]
             cp_size = config["megatron_cfg"]["context_parallel_size"]
             gtp_size = _megatron_gtp_weight_remat_size(config)
+            if self.mimo_config is None:
+                sequence_shards = gtp_sequence_shards(
+                    {
+                        **config["megatron_cfg"],
+                        **(config["megatron_cfg"].get("model_overrides") or {}),
+                        "gtp_weight_remat_size": gtp_size,
+                    }
+                )
+                gtp_size //= sequence_shards
 
             env_vars = dict(config["megatron_cfg"].get("env_vars") or {})
 
@@ -457,10 +469,20 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             if gtp_size > 1:
                 shape.insert(2, gtp_size)
                 axes.insert(2, GTP_WEIGHT_REMAT_AXIS)
-            self.sharding_annotations = NamedSharding(
-                layout=np.arange(cluster.world_size()).reshape(shape),
-                names=axes,
-            )
+            layout = np.arange(cluster.world_size()).reshape(shape)
+            if sequence_shards > 1:
+                self.sharding_annotations = megatron_token_sharding(
+                    {
+                        **config["megatron_cfg"],
+                        **(config["megatron_cfg"].get("model_overrides") or {}),
+                        "gtp_weight_remat_size": _megatron_gtp_weight_remat_size(
+                            config
+                        ),
+                    },
+                    world_size=actual_world_size,
+                )
+            else:
+                self.sharding_annotations = NamedSharding(layout=layout, names=axes)
 
         pre_init_queue = RayQueue()
 
