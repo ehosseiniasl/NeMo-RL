@@ -91,6 +91,8 @@ def _make_mock_model():
     # path asserts this was saved non-None, so the tests that cover the missing
     # hook need to be able to clear it to a real None.
     model.config.finalize_model_grads_func = MagicMock(name="ORIGINAL_FINALIZE")
+    model.config.gtp_weight_remat_size = 1
+    model.config.expert_gtp_weight_remat_size = 1
     model.config.num_moe_experts = None  # disable MoE branch
     model.config.mtp_num_layers = None  # disable MTP unless a test opts in
     model.config.mtp_grad_scale_func = None
@@ -122,6 +124,7 @@ def _make_worker(loss_type):
     attributes mocked. Bypasses __init__ via ``object.__new__``."""
     # Lazy import so the module-level mcore imports happen inside the
     # mcore-marked test process.
+    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
     )
@@ -200,7 +203,11 @@ def _make_worker(loss_type):
     w._log_gpu_mem = MagicMock()
 
     # Stash a loss_fn with the requested loss_type for tests that need one.
-    w._test_loss_fn = MagicMock(loss_type=loss_type)
+    w._test_loss_fn = MagicMock(
+        spec=ClippedPGLossFn,
+        loss_type=loss_type,
+        requires_survivor_normalization=False,
+    )
     return w
 
 
@@ -2855,6 +2862,13 @@ class TestManualGC:
         )
         w.optimizer.step.return_value = (update_successful, None, 0)
 
+        w.cfg["megatron_cfg"]["mimo"] = {
+            "parallelism": {
+                "module_parallelisms": {
+                    MIMO_LANGUAGE_MODULE_KEY: {"data_parallel_size": 1}
+                }
+            }
+        }
         counts = []
         with patch(
             "megatron.bridge.training.megatron_mimo_parallel_utils."
@@ -2863,6 +2877,13 @@ class TestManualGC:
             for step in range(5):
                 w.begin_train_step(loss_fn=w._test_loss_fn)
                 assert w._manual_gc_steps == step
+                w._train_step_state.update(
+                    num_chunks=1,
+                    global_valid_seqs=torch.tensor(1.0),
+                    global_valid_toks=torch.tensor(1.0),
+                    mimo_finalize_pg_collection=None,
+                    mimo_force_all_reduce=False,
+                )
                 if is_language_role:
                     w._train_step_state.update(
                         mimo_losses_reduced=[{"loss": 0.5}],
@@ -3010,3 +3031,376 @@ class TestKeepTrainMemoryOnGpu:
             w._nccl_reshard_refit()
         release.assert_not_called()
         assert producer.call_args.kwargs["alloc_on_current_stream"] is True
+
+
+class TestMimoStreaming:
+    @pytest.mark.parametrize("loss_fn", [None, object()])
+    def test_rejects_unsupported_loss_before_step_initialization(
+        self, mock_module_symbols: dict[str, MagicMock], loss_fn: object
+    ) -> None:
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.mimo_runtime = SimpleNamespace(module_to_grid_tuple=[])
+        with pytest.raises(NotImplementedError, match="MIMO training supports only"):
+            w.begin_train_step(loss_fn)
+        w.optimizer.zero_grad.assert_not_called()
+        assert w._train_step_state is None
+
+    @pytest.mark.parametrize("typed_config", [False, True])
+    @pytest.mark.parametrize("token_level", [True, False])
+    @pytest.mark.parametrize("chunks", [(5,), (1, 3, 1)])
+    @pytest.mark.parametrize(
+        "language_dp,module_dp,per_token", [(4, 4, True), (4, 2, False)]
+    )
+    def test_unequal_chunks_match_combined_update(
+        self,
+        mock_module_symbols,
+        token_level,
+        chunks,
+        language_dp,
+        module_dp,
+        per_token,
+        typed_config,
+    ):
+        """Real autograd; synthetic schedule/collective with Bridge's DP correction.
+
+        Includes ragged response masks and a masked-out sample. No CUDA or
+        real distributed communication is claimed by this state-machine test.
+        """
+        from contextlib import contextmanager
+
+        from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+
+        from nemo_rl.algorithms.loss.interfaces import LossType, MetricNormalizer
+
+        loss_type = LossType.TOKEN_LEVEL if token_level else LossType.SEQUENCE_LEVEL
+        w = _make_worker(loss_type)
+        param = torch.nn.Parameter(torch.tensor(0.7, dtype=torch.float64))
+        reference = torch.nn.Parameter(param.detach().clone())
+        x = torch.arange(1, 21, dtype=torch.float64).reshape(5, 4) / 10
+        mask = torch.tensor(
+            [[1, 1, 0, 0], [1, 1, 1, 1], [1, 0, 0, 0], [0, 0, 0, 0], [1, 1, 1, 0]]
+        )
+        seqs = torch.tensor([1.0, 1.0, 1.0, 0.0, 1.0], dtype=torch.float64)
+        denom = mask.sum() if token_level else seqs.sum()
+        module = MagicMock()
+        module.ddp_config.overlap_grad_reduce = False
+        module.scale_gradients.side_effect = lambda scale: param.grad.mul_(scale)
+        w.mimo_runtime = SimpleNamespace(
+            active_module_name=MIMO_LANGUAGE_MODULE_KEY,
+            module_to_grid_tuple=[(module, None)],
+        )
+        w.cfg["megatron_cfg"]["mimo"] = {
+            "parallelism": {
+                "module_parallelisms": {
+                    MIMO_LANGUAGE_MODULE_KEY: {"data_parallel_size": language_dp}
+                }
+            }
+        }
+        if typed_config:
+            from nemo_rl.models.megatron.mimo import MIMOSFTConfig
+
+            w.cfg["megatron_cfg"]["mimo"] = MIMOSFTConfig.model_validate(
+                w.cfg["megatron_cfg"]["mimo"]
+            )
+        w._test_loss_fn.metric_normalizations = {
+            "loss": MetricNormalizer.TOKENS
+            if token_level
+            else MetricNormalizer.SEQUENCES
+        }
+        active = [False]
+
+        @contextmanager
+        def no_sync():
+            active[0] = True
+            try:
+                yield
+            finally:
+                active[0] = False
+
+        w.model.config.no_sync_func = no_sync
+
+        def finalize(*args, **kwargs):
+            assert args[1] is None
+            # Synthetic rank-local input already contains all contributions:
+            # emulate SUM or MEAN DDP, then Bridge's no-token correction.
+            param.grad.div_(1 if per_token else module_dp)
+            param.grad.mul_((1 if per_token else module_dp) / language_dp)
+
+        finalizer = MagicMock(side_effect=finalize)
+        w.model.config.finalize_model_grads_func = finalizer
+        original_hooks = (w.model.config.grad_sync_func, no_sync, finalizer)
+        w.optimizer.zero_grad.side_effect = lambda: setattr(param, "grad", None)
+        w._reduce_mimo_valid_counts = MagicMock()
+        offset = [0]
+
+        def schedule(**kwargs):
+            assert active[0]
+            assert kwargs["global_valid_toks"].item() == 1
+            assert kwargs["global_valid_seqs"].item() == 1
+            start, end = offset[0], offset[0] + chunks[state["num_chunks"] - 1]
+            offset[0] = end
+            values = (param * x[start:end] - 1).square() * mask[start:end]
+            numerator = (
+                values.sum()
+                if token_level
+                else (values.sum(-1) / mask[start:end].sum(-1).clamp(min=1)).sum()
+            )
+            numerator.backward()
+            w.model.config.finalize_model_grads_func(
+                [w.model],
+                torch.tensor(123.0),
+                pg_collection="pg",
+                force_all_reduce=True,
+            )
+            finalizer.assert_not_called()
+            return [{"loss": numerator.detach(), "probe_max": torch.tensor(9.0)}]
+
+        # Repeat to catch hooks or denominators leaking across optimizer steps.
+        for _ in range(2):
+            offset[0] = 0
+            reference.grad = None
+            vals = (reference * x - 1).square() * mask
+            objective = (
+                vals.sum()
+                if token_level
+                else (vals.sum(-1) / mask.sum(-1).clamp(min=1)).sum()
+            )
+            (objective / denom).backward()
+            finalizer.reset_mock()
+            with patch(
+                "megatron.bridge.training.megatron_mimo_parallel_utils.zero_grad_buffer_for_multimodule"
+            ):
+                w.begin_train_step(loss_fn=w._test_loss_fn)
+            state = w._train_step_state
+            for size in chunks:
+                start = offset[0]
+                w._reduce_mimo_valid_counts.return_value = (
+                    seqs[start : start + size].sum(),
+                    mask[start : start + size].sum().double(),
+                )
+                with patch(
+                    f"{WORKER_MOD}.megatron_mimo_forward_backward", side_effect=schedule
+                ):
+                    w.train_microbatch(
+                        _fake_batch(), num_microbatches=2, sequence_length=16
+                    )
+            w._finish_mimo_streaming_gradients(state)
+            finalizer.assert_called_once_with(
+                [w.model], None, pg_collection="pg", force_all_reduce=True
+            )
+            torch.testing.assert_close(param.grad, reference.grad)
+            torch.testing.assert_close(
+                sum(m["loss"] for m in state["mimo_losses_reduced"]),
+                (objective / denom).detach(),
+            )
+            assert all(m["probe_max"] == 9 for m in state["mimo_losses_reduced"])
+            assert state["num_chunks"] == len(chunks)
+            assert (
+                w.model.config.grad_sync_func,
+                w.model.config.no_sync_func,
+                w.model.config.finalize_model_grads_func,
+            ) == original_hooks
+            with torch.no_grad():
+                param.sub_(0.1 * param.grad)
+                reference.sub_(0.1 * reference.grad)
+            torch.testing.assert_close(param, reference)
+            w._train_step_state = None
+
+    def test_chunk_failure_restores_hooks_then_abort(self, mock_module_symbols):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.mimo_runtime = SimpleNamespace(module_to_grid_tuple=[])
+        original = (
+            w.model.config.grad_sync_func,
+            w.model.config.no_sync_func,
+            w.model.config.finalize_model_grads_func,
+        )
+        with patch(
+            "megatron.bridge.training.megatron_mimo_parallel_utils.zero_grad_buffer_for_multimodule"
+        ):
+            w.begin_train_step(loss_fn=w._test_loss_fn)
+            with patch.object(
+                w,
+                "_train_mimo_microbatch_body",
+                side_effect=RuntimeError("chunk failed"),
+            ):
+                with pytest.raises(RuntimeError, match="chunk failed"):
+                    w.train_microbatch(
+                        _fake_batch(), num_microbatches=2, sequence_length=16
+                    )
+            assert (
+                w.model.config.grad_sync_func,
+                w.model.config.no_sync_func,
+                w.model.config.finalize_model_grads_func,
+            ) == original
+            w.abort_train_step()
+            assert w._train_step_state is None
+
+    @pytest.mark.parametrize(
+        "role,lane_rank", [("language", 0), ("language", 1), ("images", 0)]
+    )
+    @pytest.mark.parametrize("survivors", [0, 3])
+    def test_survivor_counts_contribute_once_per_language_lane(
+        self, mock_module_symbols, role, lane_rank, survivors
+    ):
+        from nemo_rl.algorithms.loss.interfaces import LossType, MetricNormalizer
+        from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        loss = object.__new__(ClippedPGLossFn)
+        loss.seq_logprob_error_in_loss = True
+        module = MagicMock()
+        module.ddp_config.overlap_grad_reduce = False
+        w.mimo_runtime = SimpleNamespace(
+            active_module_name=role,
+            local_pg_collection=SimpleNamespace(
+                tp_cp=SimpleNamespace(rank=lambda: lane_rank)
+            ),
+            module_to_grid_tuple=[(module, None)],
+        )
+        w.cfg["megatron_cfg"]["mimo"] = {
+            "parallelism": {
+                "module_parallelisms": {"language": {"data_parallel_size": 4}}
+            }
+        }
+        state = {
+            "num_chunks": 2,
+            "total_num_microbatches": 3,
+            "global_valid_seqs": torch.tensor(8.0),
+            "global_valid_toks": torch.tensor(32.0),
+            "loss_fn": loss,
+            "loss_type": LossType.TOKEN_LEVEL,
+            "mtp_enabled": False,
+            "mimo_model_config": w.model.config,
+            "mimo_losses_reduced": [
+                {
+                    "loss": 6.0,
+                    "seq_logprob_error_valid_seqs": 1.0,
+                    "seq_logprob_error_valid_tokens": 4.0,
+                    "seq_logprob_error_keep_mask": [1.0, 0.0],
+                },
+                {
+                    "loss": 12.0,
+                    "seq_logprob_error_valid_seqs": 2.0,
+                    "seq_logprob_error_valid_tokens": 8.0,
+                    "seq_logprob_error_keep_mask": [0.0, 1.0, 1.0],
+                },
+            ]
+            if role == "language"
+            else [],
+            "metric_normalizations": {
+                "seq_logprob_error_valid_seqs": MetricNormalizer.NONE,
+                "seq_logprob_error_valid_tokens": MetricNormalizer.NONE,
+            },
+            "saved_grad_sync_func": None,
+            "saved_no_sync_func": None,
+            "saved_finalize_model_grads_func": MagicMock(),
+            "mimo_finalize_pg_collection": None,
+            "mimo_force_all_reduce": False,
+            "step_phases": {},
+        }
+        w._train_step_state = state
+
+        def reduce(counts):
+            expected = (
+                [3.0, 12.0] if role == "language" and lane_rank == 0 else [0.0, 0.0]
+            )
+            torch.testing.assert_close(counts, counts.new_tensor(expected))
+            counts.copy_(counts.new_tensor([survivors, survivors * 4]))
+
+        mock_module_symbols["all_reduce"].side_effect = reduce
+        if not survivors:
+            with pytest.raises(RuntimeError, match="No valid response tokens"):
+                w._finish_mimo_streaming_gradients(state)
+            module.scale_gradients.assert_not_called()
+            state["saved_finalize_model_grads_func"].assert_not_called()
+        else:
+            w._finish_mimo_streaming_gradients(state)
+            module.scale_gradients.assert_called_once()
+            assert module.scale_gradients.call_args.args[0] == pytest.approx(4 / 12)
+            if role == "language":
+                assert all(
+                    "seq_logprob_error_keep_mask" not in metrics
+                    for metrics in state["mimo_losses_reduced"]
+                )
+                assert sum(
+                    m["loss"] for m in state["mimo_losses_reduced"]
+                ) == pytest.approx(1.5)
+                assert (
+                    sum(
+                        m["seq_logprob_error_valid_tokens"]
+                        for m in state["mimo_losses_reduced"]
+                    )
+                    == 12
+                )
+
+    @pytest.mark.parametrize("router_replay", [False, True])
+    def test_streaming_preserves_router_replay(
+        self, mock_module_symbols, router_replay
+    ):
+        from contextlib import contextmanager
+
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.mimo_runtime = object()
+        w._use_mimo_router_replay = MagicMock(return_value=router_replay)
+        w._log_mimo_router_replay_agreement = MagicMock()
+        w._reduce_mimo_valid_counts = MagicMock(
+            return_value=(torch.tensor(8.0), torch.tensor(128.0))
+        )
+        active = {"sync": False, "trace": False}
+
+        @contextmanager
+        def no_sync():
+            active["sync"] = True
+            try:
+                yield
+            finally:
+                active["sync"] = False
+
+        @contextmanager
+        def trace(stage, *, enabled):
+            assert active["sync"]
+            assert stage == "train" and enabled == router_replay
+            active["trace"] = True
+            try:
+                yield
+            finally:
+                active["trace"] = False
+
+        def schedule(**kwargs):
+            assert active == {"sync": True, "trace": True}
+            assert kwargs["use_router_replay"] == router_replay
+            assert kwargs["router_replay_train"] is True
+            return [{"loss": 1.0}]
+
+        state = {
+            "num_chunks": 0,
+            "total_num_microbatches": 0,
+            "mbs": 4,
+            "loss_fn": w._test_loss_fn,
+            "mimo_streaming": True,
+            "global_valid_seqs": torch.tensor(0.0),
+            "global_valid_toks": torch.tensor(0.0),
+            "saved_no_sync_func": no_sync,
+            "mimo_losses_reduced": [],
+        }
+        with (
+            patch(f"{WORKER_MOD}.maybe_r3_trace_stage", side_effect=trace),
+            patch(f"{WORKER_MOD}.router_replay_agreement_enabled", return_value=True),
+            patch(f"{WORKER_MOD}.megatron_mimo_forward_backward", side_effect=schedule),
+        ):
+            for _ in range(2):
+                w._train_mimo_microbatch_body(
+                    state, _fake_batch(), num_microbatches=2, sequence_length=16
+                )
+        assert state["num_chunks"] == 2
+        assert len(state["mimo_losses_reduced"]) == 2
+        assert active == {"sync": False, "trace": False}
+        assert w._log_mimo_router_replay_agreement.call_count == (
+            2 if router_replay else 0
+        )

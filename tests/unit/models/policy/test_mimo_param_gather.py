@@ -21,6 +21,7 @@ def test_mimo_begin_stages_shared_params_before_step_initialization(
     # These imports require the optional Megatron/TE worker environment.
     from megatron.bridge.training import megatron_mimo_parallel_utils
 
+    from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
     )
@@ -40,6 +41,7 @@ def test_mimo_begin_stages_shared_params_before_step_initialization(
     shared_buffer = masters.clone()
     events: list[str] = []
     should_stage = overlap_param_gather and reuse_grad_buffer
+    loss_fn = NLLLossFn()
 
     def clear_buffers(module_to_grid_tuple: list[tuple[object, object]]) -> None:
         assert module_to_grid_tuple is worker.mimo_runtime.module_to_grid_tuple
@@ -56,7 +58,7 @@ def test_mimo_begin_stages_shared_params_before_step_initialization(
         events.append("stage_params")
 
     def initialize_step(**kwargs: object) -> dict[str, object]:
-        assert kwargs == {"loss_fn": None, "gbs": 4, "mbs": 1}
+        assert kwargs == {"loss_fn": loss_fn, "gbs": 4, "mbs": 1}
         expected = masters if should_stage else torch.zeros_like(masters)
         torch.testing.assert_close(shared_buffer, expected, rtol=0, atol=0)
         events.append("initialize_step")
@@ -71,7 +73,7 @@ def test_mimo_begin_stages_shared_params_before_step_initialization(
         megatron_mimo_parallel_utils, "zero_grad_buffer_for_multimodule", clear_buffers
     )
 
-    worker.begin_train_step(None, gbs=4, mbs=1)
+    worker.begin_train_step(loss_fn, gbs=4, mbs=1)
 
     expected_events = ["clear_buffers", "clear_optimizer_grads"]
     if should_stage:
@@ -81,7 +83,11 @@ def test_mimo_begin_stages_shared_params_before_step_initialization(
         worker.optimizer.prepare_model_params_for_param_sync.assert_not_called()
     assert events == [*expected_events, "initialize_step"]
     assert worker.model.training
-    assert worker._train_step_state == {"mimo": True, "mimo_losses_reduced": []}
+    assert worker._train_step_state == {
+        "mimo": True,
+        "mimo_losses_reduced": [],
+        "mimo_streaming": False,
+    }
 
 
 class _OverlappedDDP:

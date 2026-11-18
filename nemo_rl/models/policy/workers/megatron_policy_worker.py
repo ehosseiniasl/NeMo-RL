@@ -2245,7 +2245,9 @@ class MegatronPolicyWorkerImpl(
         finish_train_step when those raise mid-body. See begin_train_step for
         why ``.config`` is read via getattr-by-string.
         """
-        model_config = getattr(self.model, "config", None)
+        model_config = state.get("mimo_model_config")
+        if model_config is None:
+            model_config = getattr(self.model, "config", None)
         if model_config is not None:
             model_config.grad_sync_func = state.get("saved_grad_sync_func")
             model_config.no_sync_func = state.get("saved_no_sync_func")
@@ -2265,6 +2267,12 @@ class MegatronPolicyWorkerImpl(
             raise RuntimeError(
                 "a train step is already open; "
                 "call finish_train_step or abort_train_step before begin"
+            )
+        if self.mimo_runtime is not None and not isinstance(
+            loss_fn, (NLLLossFn, ClippedPGLossFn)
+        ):
+            raise NotImplementedError(
+                "MIMO training supports only NLLLossFn and ClippedPGLossFn."
             )
         # Match sync train() inference-state reset (line 332-340).
         if hasattr(self.model, "inference_params"):
@@ -2291,6 +2299,48 @@ class MegatronPolicyWorkerImpl(
             state = self._split_step_state_init(loss_fn=loss_fn, gbs=gbs, mbs=mbs)
             state["mimo"] = True
             state["mimo_losses_reduced"] = []
+            # SFT retains Bridge's in-model loss and single-schedule behavior.
+            # RL accumulates raw loss sums, then normalizes/finalizes once after
+            # all chunks, including gradients on trainable encoder modules.
+            state["mimo_streaming"] = isinstance(loss_fn, ClippedPGLossFn)
+            if state["mimo_streaming"]:
+                if (
+                    state["mtp_enabled"]
+                    and not state["mtp_detach_heads"]
+                    and isinstance(loss_fn, ClippedPGLossFn)
+                    and loss_fn.requires_survivor_normalization
+                ):
+                    raise ValueError(
+                        "MIMO streaming with survivor filtering requires detached MTP heads."
+                    )
+                model_config = self._get_model_config()
+                state["mimo_model_config"] = model_config
+                for name in (
+                    "grad_sync_func",
+                    "no_sync_func",
+                    "finalize_model_grads_func",
+                ):
+                    state["saved_" + name] = getattr(model_config, name)
+                if not callable(state["saved_no_sync_func"]) or not callable(
+                    state["saved_finalize_model_grads_func"]
+                ):
+                    raise RuntimeError(
+                        "MIMO streaming requires Bridge's gradient hooks."
+                    )
+
+                def defer_finalize(
+                    model, num_tokens=None, pg_collection=None, force_all_reduce=None
+                ):
+                    # Keep the schedule's finalization branch enabled so its
+                    # deferred embedding wgrad computation still runs per chunk.
+                    state["mimo_finalize_pg_collection"] = pg_collection
+                    state["mimo_force_all_reduce"] = force_all_reduce
+
+                model_config.grad_sync_func = None
+                model_config.no_sync_func = nullcontext
+                model_config.finalize_model_grads_func = defer_finalize
+                state["global_valid_seqs"] = torch.zeros_like(state["local_valid_seqs"])
+                state["global_valid_toks"] = torch.zeros_like(state["local_valid_toks"])
             self._train_step_state = state
             return
 
@@ -2381,13 +2431,18 @@ class MegatronPolicyWorkerImpl(
         # A DataLoader pin thread sets the default to 1; new threads (autograd) must match this one.
         torch.set_num_threads(torch.get_num_threads())
         if self.mimo_runtime is not None:
-            self._train_mimo_microbatch_body(
-                state,
-                data,
-                num_microbatches=num_microbatches,
-                sequence_length=sequence_length,
-                split_encoder_media=split_encoder_media,
-            )
+            try:
+                self._train_mimo_microbatch_body(
+                    state,
+                    data,
+                    num_microbatches=num_microbatches,
+                    sequence_length=sequence_length,
+                    split_encoder_media=split_encoder_media,
+                )
+            except Exception:
+                if state.get("mimo_streaming"):
+                    self._restore_saved_mcore_hooks(state)
+                raise
             return
         if split_encoder_media:
             raise ValueError(
@@ -2440,7 +2495,8 @@ class MegatronPolicyWorkerImpl(
             raise ValueError("MIMO training requires a positive num_microbatches.")
         if sequence_length is None or sequence_length <= 0:
             raise ValueError("MIMO training requires a positive sequence_length.")
-        if state["num_chunks"]:
+        streaming = state.get("mimo_streaming", False)
+        if state["num_chunks"] and not streaming:
             raise RuntimeError(
                 "The initial MIMO SFT v2 path accepts one placed batch per step."
             )
@@ -2485,8 +2541,10 @@ class MegatronPolicyWorkerImpl(
                     f"expected {sequence_length}, got {row_width}."
                 )
 
-        state["num_chunks"] = 1
-        state["total_num_microbatches"] = num_microbatches
+        state["num_chunks"] += 1
+        state["total_num_microbatches"] = (
+            state.get("total_num_microbatches", 0) + num_microbatches
+        )
 
         # SFT keeps its loss in the language model, as Bridge trains MIMO. A
         # loss that needs the logits gets the post-processor and the step's
@@ -2494,21 +2552,31 @@ class MegatronPolicyWorkerImpl(
         # ends, so nothing can rescale them at finish.
         post_processing_fn = global_valid_seqs = global_valid_toks = None
         # SFT leaves post_processing_fn=None to use the language model's loss.
-        if type(state["loss_fn"]) is not NLLLossFn:
+        if not isinstance(state["loss_fn"], NLLLossFn):
             global_valid_seqs, global_valid_toks = self._reduce_mimo_valid_counts(data)
+            if streaming:
+                state["global_valid_seqs"] += global_valid_seqs
+                state["global_valid_toks"] += global_valid_toks
+                # Unit denominators produce sums. The entire step's actual
+                # token/sequence denominators become known only at finish.
+                global_valid_seqs = global_valid_toks = torch.ones_like(
+                    global_valid_toks
+                )
             post_processing_fn = LossPostProcessor(
                 loss_fn=state["loss_fn"],
                 cfg=self.cfg,
                 num_microbatches=num_microbatches,
                 sampling_params=self.sampling_params,
             )
-        state["global_valid_seqs"] = global_valid_seqs
-        state["global_valid_toks"] = global_valid_toks
+        if not streaming:
+            state["global_valid_seqs"] = global_valid_seqs
+            state["global_valid_toks"] = global_valid_toks
 
         use_router_replay = self._use_mimo_router_replay(
             data, stage="train", require=True
         )
-        with maybe_r3_trace_stage("train", enabled=use_router_replay):
+        sync_context = state["saved_no_sync_func"]() if streaming else nullcontext()
+        with sync_context, maybe_r3_trace_stage("train", enabled=use_router_replay):
             losses_reduced = megatron_mimo_forward_backward(
                 model=self.model,
                 data_iterator=data_iterator,
@@ -2525,7 +2593,10 @@ class MegatronPolicyWorkerImpl(
             )
         if use_router_replay and router_replay_agreement_enabled():
             self._log_mimo_router_replay_agreement("train")
-        state["mimo_losses_reduced"] = list(losses_reduced or [])
+        if streaming:
+            state["mimo_losses_reduced"].extend(losses_reduced or [])
+        else:
+            state["mimo_losses_reduced"] = list(losses_reduced or [])
 
     def _router_replay_model(self) -> Optional[Any]:
         """The module whose routers replay rollout routes; None on encoder ranks."""
@@ -2926,8 +2997,120 @@ class MegatronPolicyWorkerImpl(
             "step_phases": dict(state.get("step_phases") or {}),
         }
 
+    def _finish_mimo_streaming_gradients(self, state: dict[str, Any]) -> None:
+        """Normalize accumulated RL sums and finalize every MIMO module once."""
+        from nemo_rl.algorithms.loss.interfaces import LossType, MetricNormalizer
+
+        if not state["num_chunks"]:
+            raise RuntimeError("Cannot finish a MIMO step without a training chunk.")
+        started = time.monotonic()
+        is_language_role = (
+            self.mimo_runtime.active_module_name == MIMO_LANGUAGE_MODULE_KEY
+        )
+        original_valid_toks = state["global_valid_toks"]
+        loss_fn = state["loss_fn"]
+        in_loss_filter = (
+            isinstance(loss_fn, ClippedPGLossFn)
+            and loss_fn.requires_survivor_normalization
+        )
+        if in_loss_filter:
+            # Metrics contain whole language-lane survivor counts on each CP/TP
+            # replica. Contribute once per lane, including zero from encoders.
+            counts = torch.zeros_like(
+                torch.stack([state["global_valid_seqs"], state["global_valid_toks"]])
+            )
+            if (
+                is_language_role
+                and self.mimo_runtime.local_pg_collection.tp_cp.rank() == 0
+            ):
+                counts[0] = sum(
+                    m["seq_logprob_error_valid_seqs"]
+                    for m in state["mimo_losses_reduced"]
+                )
+                counts[1] = sum(
+                    m["seq_logprob_error_valid_tokens"]
+                    for m in state["mimo_losses_reduced"]
+                )
+            torch.distributed.all_reduce(counts)
+            state["global_valid_seqs"], state["global_valid_toks"] = counts.unbind()
+
+        n_seqs, n_toks = state["global_valid_seqs"], state["global_valid_toks"]
+        normalizer = n_toks if state["loss_type"] == LossType.TOKEN_LEVEL else n_seqs
+        if normalizer.item() <= 0 or n_toks.item() <= 0:
+            raise RuntimeError(
+                "No valid response tokens remain in the MIMO optimizer step."
+            )
+        inv_n = float(normalizer.reciprocal().item())
+        mimo_config = resolve_mimo_sft_config(self.cfg)
+        assert mimo_config is not None
+        language_dp = mimo_config.parallelism["module_parallelisms"][
+            MIMO_LANGUAGE_MODULE_KEY
+        ]["data_parallel_size"]
+        # GTP reductions run on separate streams. Join them before touching
+        # accumulated gradients; the finalizer's own fence would be too late.
+        model_config = state["mimo_model_config"]
+        if (
+            getattr(model_config, "gtp_weight_remat_size", 1) > 1
+            or getattr(model_config, "expert_gtp_weight_remat_size", 1) > 1
+        ):
+            from megatron.core.tensor_parallel.gtp_api import (
+                wait_for_gtp_grad_reduction_on_current_stream,
+            )
+
+            wait_for_gtp_grad_reduction_on_current_stream()
+        # Bridge's no-token finalizer applies module-local DDP mean corrections
+        # and divides by language DP. Supply raw sums * language_dp/N so both
+        # SUM-style language DDP and MEAN-style heterogeneous encoder DDP yield
+        # the same global objective. No extra gradient accumulator is allocated.
+        for module, _ in self.mimo_runtime.module_to_grid_tuple:
+            if module is not None:
+                module.scale_gradients(language_dp * inv_n)
+        if state["mtp_enabled"] and state["mtp_detach_heads"]:
+            self._scale_mtp_param_grads(
+                float((normalizer / original_valid_toks.clamp(min=1)).item())
+            )
+
+        for module, _ in self.mimo_runtime.module_to_grid_tuple:
+            if module is not None and module.ddp_config.overlap_grad_reduce:
+                module.start_grad_sync()
+        self._restore_saved_mcore_hooks(state)
+        state["saved_finalize_model_grads_func"](
+            [self.model],
+            None,
+            pg_collection=state["mimo_finalize_pg_collection"],
+            force_all_reduce=state["mimo_force_all_reduce"],
+        )
+        # The loss advertises diagnostics with token/sequence/unnormalized
+        # denominators; preserve those independently of the gradient objective.
+        scales = {
+            MetricNormalizer.NONE: 1.0,
+            MetricNormalizer.TOKENS: float(n_toks.reciprocal().item()),
+            MetricNormalizer.SEQUENCES: float(n_seqs.clamp(min=1).reciprocal().item()),
+        }
+        # MIMO returns no critic data to receive per-row keep-mask writeback.
+        _pop_keep_masks(state["mimo_losses_reduced"])
+        normalized = []
+        for metrics in state["mimo_losses_reduced"]:
+            out = {}
+            for key, value in metrics.items():
+                scale = scales.get(state["metric_normalizations"].get(key), inv_n)
+                out[key] = value if "_min" in key or "_max" in key else value * scale
+            normalized.append(out)
+        state["mimo_losses_reduced"] = normalized
+        self._add_step_phase("finish_reduce", time.monotonic() - started)
+        if self.rank == 0:
+            log.info(
+                "[step] MIMO chunks=%d microbatches=%d global_valid_seqs=%.0f global_valid_toks=%.0f",
+                state["num_chunks"],
+                state["total_num_microbatches"],
+                n_seqs.item(),
+                n_toks.item(),
+            )
+
     def _finish_train_step_body(self, state: dict[str, Any]) -> dict[str, Any]:
         if self.mimo_runtime is not None:
+            if state.get("mimo_streaming"):
+                self._finish_mimo_streaming_gradients(state)
             opt_started = time.monotonic()
             update_successful, grad_norm, _ = self.optimizer.step()
             self._add_step_phase("finish_opt", time.monotonic() - opt_started)
@@ -2952,7 +3135,7 @@ class MegatronPolicyWorkerImpl(
             mb_metrics = state["mimo_losses_reduced"]
             if is_language_role and not mb_metrics:
                 raise RuntimeError("The MIMO language role produced no loss metrics.")
-            if is_language_role and type(state["loss_fn"]) is NLLLossFn:
+            if is_language_role and isinstance(state["loss_fn"], NLLLossFn):
                 # Bridge's loss: each DP x CP rank holds the loss sum and token count
                 # of its own tokens; the reduced mean is the step loss on every lane.
                 from megatron.bridge.training.megatron_mimo_step import (
@@ -2964,8 +3147,8 @@ class MegatronPolicyWorkerImpl(
                 )["lm loss"]
                 all_mb_metrics = {"lr": [curr_lr], "wd": [curr_wd]}
             elif is_language_role:
-                # No rescale pass here, unlike the streaming path: the loss was
-                # given the step's true denominators, so these are final. Every
+                # Streaming sums were normalized above; a single-schedule loss
+                # already received its true denominators. Every
                 # CP rank of a lane holds the whole lane loss (logprobs are
                 # CP-gathered before the loss), so sum over DP only, as the
                 # non-MIMO path does; summing over DP x CP counts it CP times.
@@ -3332,6 +3515,8 @@ class MegatronPolicyWorkerImpl(
                 zero_grad_buffer_for_multimodule,
             )
 
+            if state.get("mimo_streaming"):
+                self._restore_saved_mcore_hooks(state)
             zero_grad_buffer_for_multimodule(self.mimo_runtime.module_to_grid_tuple)
             self.optimizer.zero_grad()
             self._train_step_state = None
