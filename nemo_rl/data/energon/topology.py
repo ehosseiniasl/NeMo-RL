@@ -26,7 +26,10 @@ from nemo_rl.distributed.named_sharding import (
     REPLICATED_AXES,
     NamedSharding,
 )
-from nemo_rl.models.megatron.mimo import mimo_batch_parallel_size
+from nemo_rl.models.megatron.mimo import (
+    mimo_batch_parallel_size,
+    mimo_context_parallel_size,
+)
 
 
 @dataclass(frozen=True)
@@ -161,7 +164,7 @@ def build_mimo_data_loader_placement(
     modules = {
         name: {
             "tp": config["tensor_model_parallel_size"],
-            "cp": config["context_parallel_size"],
+            "cp": mimo_context_parallel_size(config),
             "pp": config["pipeline_model_parallel_size"],
             "dp": mimo_batch_parallel_size(config),
             "rank_offset": config["rank_offset"],

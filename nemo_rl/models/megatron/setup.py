@@ -3532,8 +3532,8 @@ def configure_megatron_mimo(
         if name != MIMO_LANGUAGE_MODULE_KEY
     ]
     if any(
-        config.data_parallel_size
-        > parallelism.get_parallelism(MIMO_LANGUAGE_MODULE_KEY).data_parallel_size
+        config.batch_parallel_size
+        > parallelism.get_parallelism(MIMO_LANGUAGE_MODULE_KEY).batch_parallel_size
         for config in encoder_parallelisms
     ):
         _validate_mimo_encoder_media_split(megatron_cfg.ddp)
@@ -3586,11 +3586,11 @@ def _mimo_bridge_shape_fns(
     from nemo_rl.data.multimodal_utils import mimo_bridge_shapes
 
     parallelism = mimo_provider.megatron_mimo_parallelism_config
-    language_dp = parallelism.get_parallelism(
+    language_lanes = parallelism.get_parallelism(
         MIMO_LANGUAGE_MODULE_KEY
-    ).data_parallel_size
+    ).batch_parallel_size
     encoders = {
-        name: config.data_parallel_size // language_dp
+        name: config.batch_parallel_size // language_lanes
         for name, config in parallelism.module_parallelisms.items()
         if name != MIMO_LANGUAGE_MODULE_KEY
     }

@@ -1,6 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Data ownership invariants for the MIMO GTP/EGTP SFT comparison."""
 
+from functools import partial
+
 import pytest
 
 from nemo_rl.data.energon.topology import build_mimo_data_loader_placement
@@ -57,3 +59,25 @@ def test_gtp_preserves_sample_ownership(cp, encoder_gpus, single_owner, gtp, egt
     assert lanes[encoder_gpus:] == [0] * cp + [1] * cp
     for lane in (0, 1):
         assert lanes[:encoder_gpus].count(lane) == encoder_gpus // 2
+
+
+@pytest.mark.parametrize("single_owner", [True, False])
+def test_folded_gtp_sequence_shards_route_lanes(single_owner):
+    # Full fold: CP1 x GTP16 / 16 shards owns samples exactly as CP16 does.
+    baseline, world = topology(1, 1, 16, 4)
+    folded, _ = topology(1, 1, 16, 4)
+    folded["module_parallelisms"]["language"].update(
+        context_parallel_size=1,
+        gtp_weight_remat_size=16,
+        gtp_remat_num_sequence_shards=16,
+    )
+    place = partial(build_mimo_data_loader_placement, single_owner=single_owner)
+    for build in (place, mimo_rank_to_lane):
+        assert build(folded, world_size=world) == build(baseline, world_size=world)
+
+    # Partial folds are rejected.
+    folded["module_parallelisms"]["language"].update(
+        gtp_weight_remat_size=4, gtp_remat_num_sequence_shards=2
+    )
+    with pytest.raises(ValueError, match="partial folds are rejected"):
+        mimo_rank_to_lane(folded, world_size=world)

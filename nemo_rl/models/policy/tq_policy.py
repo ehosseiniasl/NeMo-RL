@@ -66,7 +66,10 @@ from nemo_rl.data_plane.schema import (
 )
 from nemo_rl.distributed.named_sharding import GTP_WEIGHT_REMAT_AXIS
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
-from nemo_rl.models.megatron.mimo import mimo_batch_parallel_size
+from nemo_rl.models.megatron.mimo import (
+    mimo_batch_parallel_size,
+    mimo_context_parallel_size,
+)
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.flops_tracker import get_theoretical_tflops
@@ -1173,7 +1176,7 @@ class TQPolicy(TQDriverMixin, Policy):
         language = self.mimo_config.parallelism["module_parallelisms"]["language"]
         replica_width = (
             language["tensor_model_parallel_size"]
-            * language["context_parallel_size"]
+            * mimo_context_parallel_size(language)
             * language["pipeline_model_parallel_size"]
         )
         offset = language["rank_offset"]
