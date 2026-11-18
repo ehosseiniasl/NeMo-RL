@@ -1391,8 +1391,7 @@ def test_failed_actor_rpc_raises_and_retires_the_actor(capsys) -> None:
 
 @pytest.mark.parametrize("override", [None, True])
 def test_request_override_applies_the_threshold_like_the_separate_pass(override):
-    """A PPO critic-warmup step runs the policy-logprob pass under in-loss
-    filtering; the override makes the stage mask rejected rows as with the flag off."""
+    """The controller forwards the per-request policy-logprob override."""
     rows = _rows()
     for row in rows.values():
         row["generation_logprobs"] = row["prev_logprobs"].clone()
@@ -1411,6 +1410,98 @@ def test_request_override_applies_the_threshold_like_the_separate_pass(override)
     if override:
         expected[1] = 0.0
     assert masks == expected
+
+
+@pytest.mark.parametrize(
+    "is_ppo,in_loss,override,reject_mismatched",
+    [
+        pytest.param(True, True, True, True, id="ppo-critic-warmup"),
+        pytest.param(True, True, None, False, id="ppo-actor-in-loss"),
+        pytest.param(True, False, None, True, id="ppo-separate-pass"),
+        pytest.param(True, False, False, False, id="ppo-pass-disabled"),
+        pytest.param(False, True, True, False, id="grpo-in-loss-forced-pass"),
+        pytest.param(False, True, None, False, id="grpo-in-loss"),
+        pytest.param(False, False, None, True, id="grpo-separate-pass"),
+        pytest.param(False, False, False, False, id="grpo-pass-disabled"),
+    ],
+)
+def test_sequence_filtering_for_ppo_and_grpo(
+    is_ppo: bool,
+    in_loss: bool,
+    override: bool | None,
+    reject_mismatched: bool,
+) -> None:
+    """PPO warmup writes the critic mask; GRPO preserves in-loss baseline rows."""
+    rows = _rows()
+    for row in rows.values():
+        row["generation_logprobs"] = row["prev_logprobs"].clone()
+        row["values"] = torch.zeros(SEQ)
+    rows["s1"]["generation_logprobs"] = rows["s1"]["prev_logprobs"] - 5.0
+    rows["s1"]["total_reward"] = torch.tensor(1.0)
+    store = _RowStore(rows)
+    loss = ClippedPGLossConfig(
+        seq_logprob_error_in_loss=in_loss,
+        force_on_policy_ratio=True,
+        reference_policy_kl_penalty=0.0,
+    )
+    algo = (
+        PPOConfig(
+            num_generations_per_prompt=GROUP_SIZE,
+            seq_logprob_error_threshold=2.0,
+            ppo_epochs=1,
+            policy_training_start_step=10,
+        )
+        if is_ppo
+        else GRPOConfig(
+            num_generations_per_prompt=GROUP_SIZE,
+            seq_logprob_error_threshold=2.0,
+            masked_reward_policy="exclude",
+        )
+    )
+    estimator = (
+        GeneralizedAdvantageEstimator(algo.adv_estimator, loss)
+        if isinstance(algo, PPOConfig)
+        else GRPOAdvantageEstimator(algo.adv_estimator, loss)
+    )
+    computer = AdvantageComputer(
+        store,
+        config=_config(
+            algo=algo,
+            is_ppo=is_ppo,
+            policy_logprobs_required=not in_loss,
+            seq_logprob_error_in_loss=in_loss,
+            shardable=not is_ppo,
+        ),
+        advantage_estimator=estimator,
+    )
+    outcome = asyncio.run(
+        computer.run(
+            AdvantageRequest(meta=_pool_meta(), policy_logprobs_required=override)
+        )
+    )
+
+    expected = [1.0] * (NUM_GROUPS * GROUP_SIZE)
+    if reject_mismatched:
+        expected[1] = 0.0
+    masks = [store.rows[sid]["sample_mask"].item() for sid in _pool_meta().sample_ids]
+    assert masks == expected
+    assert outcome.has_valid_training_tokens
+    if reject_mismatched:
+        assert outcome.seq_logprob_error_metrics is not None
+        assert (
+            outcome.seq_logprob_error_metrics["num_masked_seqs_by_logprob_error"] == 1
+        )
+        assert outcome.sample_mask_metrics is not None
+        assert outcome.sample_mask_metrics["num_masked_seqs_total"] == 1
+    else:
+        assert outcome.seq_logprob_error_metrics is None
+    if is_ppo:
+        # The written mask and return target are what the critic consumes.
+        assert "returns" in outcome.meta.fields
+        if reject_mismatched:
+            torch.testing.assert_close(store.rows["s1"]["returns"], torch.zeros(SEQ))
+        else:
+            assert store.rows["s1"]["returns"].count_nonzero().item() > 0
 
 
 @pytest.mark.parametrize("all_masked", [False, True])
