@@ -47,6 +47,7 @@ from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import
     MM_MARKER,
     NoTrainableTokensError,
     _processor_image_token_id,
+    _raw_tokens_and_mask,
     _token_id,
     n4_sample_thinking_options,
     tokenize_nemotron_conversation,
@@ -58,6 +59,8 @@ from nemo_rl.data.energon.multimodal.types import (
     EncodedSFTSample,
     MediaRef,
 )
+from nemo_rl.data.energon.startup_optimizations import raw_tokenization
+from nemo_rl.data.energon.startup_optimizations.raw_boundaries import ByteBoundaries
 from nemo_rl.data.multimodal_utils import (
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
     PackedTensor,
@@ -431,6 +434,7 @@ def _tokenize_nemotron_sample(
     processor: Any,
     prompt_format: str,
     image_token_id: int,
+    raw_tokenizer: ByteBoundaries | None = None,
 ) -> list[dict[str, Any]]:
     if sample.tools is not None and prompt_format != "processor_chat_template":
         raise ValueError(
@@ -486,6 +490,7 @@ def _tokenize_nemotron_sample(
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
         image_token_id=image_token_id,
+        raw_tokenizer=raw_tokenizer,
     )
 
 
@@ -712,6 +717,9 @@ class _NemotronVisualProcessorAdapter:
                 "add_eos, and add_generation_prompt to be false."
             )
         self.processor = processor
+        self._raw_tokenizer = raw_tokenization.create_raw_tokenizer(
+            processor.tokenizer, _raw_tokens_and_mask
+        )
         self.max_sequence_length = max_sequence_length
         self.packing_sequence_length = packing_sequence_length or max_sequence_length
         self.patch_dim = patch_dim
@@ -1443,6 +1451,7 @@ class _NemotronVisualProcessorAdapter:
             processor=self.processor,
             prompt_format=self.prompt_format,
             image_token_id=self._image_token_id,
+            raw_tokenizer=self._raw_tokenizer,
         )
         flat_occurrences = [(0, ref) for _, ref in occurrences]
         length = sum(len(message["token_ids"]) for message in message_log)

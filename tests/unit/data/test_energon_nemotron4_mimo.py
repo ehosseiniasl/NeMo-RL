@@ -675,6 +675,8 @@ def test_a_failed_own_decode_gives_black_frames_and_one_warning(caplog) -> None:
             raise OSError("unreadable")
 
     adapter = _split_encoder(None)._multimodal_adapter
+    # Check media decoding logs independently of adapter initialization logs.
+    caplog.clear()
     plan, bad = _image_plan(4, 2, 0), MediaRef("image", Unreadable())
     sample = SimpleNamespace(__key__="bad")
     # The adapter does not read media without owned frames.

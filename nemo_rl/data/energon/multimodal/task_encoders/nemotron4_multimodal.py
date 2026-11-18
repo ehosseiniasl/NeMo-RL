@@ -593,6 +593,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             processor=self.processor,
             prompt_format=self.prompt_format,
             image_token_id=self._image_token_id,
+            raw_tokenizer=self._raw_tokenizer,
         )
         audio_occurrences = [
             (0, ref, self._plan_audio(ref, media_index=media_index))
