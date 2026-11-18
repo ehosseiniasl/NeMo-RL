@@ -73,18 +73,30 @@ def resolve_mimo_sft_config(policy_config: Mapping[str, Any]) -> MIMOSFTConfig |
     return MIMOSFTConfig.model_validate(raw_config)
 
 
-def mimo_batch_parallel_size(module: Mapping[str, Any]) -> int:
-    """Count independent data lanes, including dense GTP weight shards.
+def _mimo_gtp_sequence_shards(module: Mapping[str, Any]) -> int:
+    """Dense GTP ranks that split one sequence (Bridge gtp_remat_num_sequence_shards)."""
+    shards = module.get("gtp_remat_num_sequence_shards", 1)
+    gtp = module.get("gtp_weight_remat_size") or 1
+    if shards not in (1, gtp):
+        raise ValueError(
+            "MIMO supports gtp_remat_num_sequence_shards of 1 or "
+            "gtp_weight_remat_size (full fold) only; partial folds are rejected."
+        )
+    return shards
 
-    A missing GTP field denotes the legacy topology with no GTP axis.
+
+def mimo_batch_parallel_size(module: Mapping[str, Any]) -> int:
+    """Count independent data lanes: DP x dense GTP / GTP sequence shards.
+
     Expert GTP changes only the expert weight view, not sample ownership.
     """
-    gtp = module.get("gtp_weight_remat_size")
-    return (
-        module["data_parallel_size"]
-        if gtp is None
-        else module["data_parallel_size"] * gtp
-    )
+    gtp = module.get("gtp_weight_remat_size") or 1
+    return module["data_parallel_size"] * gtp // _mimo_gtp_sequence_shards(module)
+
+
+def mimo_context_parallel_size(module: Mapping[str, Any]) -> int:
+    """Runtime CP: external CP x GTP sequence shards."""
+    return module["context_parallel_size"] * _mimo_gtp_sequence_shards(module)
 
 
 def gtp_sequence_shards(module: Mapping[str, Any]) -> int:
@@ -235,7 +247,14 @@ def validate_mimo_parallelism(
     expected_language_parallelism = {
         "tensor_model_parallel_size": megatron_config["tensor_model_parallel_size"],
         "pipeline_model_parallel_size": megatron_config["pipeline_model_parallel_size"],
-        "context_parallel_size": megatron_config["context_parallel_size"],
+        # TP x runtime CP x PP; runtime CP includes the GTP sequence shards.
+        "dense_model_parallel_size": megatron_config["tensor_model_parallel_size"]
+        * megatron_config["context_parallel_size"]
+        * megatron_config["pipeline_model_parallel_size"],
+        # The controller's lane count must equal Bridge's.
+        "batch_parallel_size": mimo_batch_parallel_size(
+            mimo_config.parallelism["module_parallelisms"][MIMO_LANGUAGE_MODULE_KEY]
+        ),
         "expert_model_parallel_size": megatron_config["expert_model_parallel_size"],
         "expert_tensor_parallel_size": megatron_config["expert_tensor_parallel_size"],
     }
@@ -325,9 +344,14 @@ def mimo_rank_to_lane(parallelism: Mapping[str, Any], *, world_size: int) -> lis
 def _replica_size(module: Mapping[str, Any]) -> int:
     return (
         module["tensor_model_parallel_size"]
-        * module["context_parallel_size"]
+        * mimo_context_parallel_size(module)
         * module["pipeline_model_parallel_size"]
     )
+
+
+def mimo_total_ranks(module: Mapping[str, Any]) -> int:
+    """Ranks in a module's span."""
+    return _replica_size(module) * mimo_batch_parallel_size(module)
 
 
 def mimo_worker_sharding(world_size: int) -> NamedSharding:

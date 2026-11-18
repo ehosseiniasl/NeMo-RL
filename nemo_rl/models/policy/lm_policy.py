@@ -47,6 +47,7 @@ from nemo_rl.models.megatron.mimo import (
     MIMOSFTConfig,
     gtp_sequence_shards,
     megatron_token_sharding,
+    mimo_batch_parallel_size,
     mimo_rank_to_lane,
     mimo_worker_sharding,
     resolve_mimo_sft_config,
@@ -609,11 +610,11 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
     @property
     def data_parallel_size(self) -> int:
-        """Data-parallel degree, read from the policy's sharding annotations."""
+        """Data-parallel degree; for MIMO, the language module's sample lanes."""
         if self.mimo_config is not None:
-            return self.mimo_config.parallelism["module_parallelisms"]["language"][
-                "data_parallel_size"
-            ]
+            return mimo_batch_parallel_size(
+                self.mimo_config.parallelism["module_parallelisms"]["language"]
+            )
         return self.sharding_annotations.get_axis_size("data_parallel")
 
     def run_all_workers_single_data(self, method_name: str, *args, **kwargs) -> Any:

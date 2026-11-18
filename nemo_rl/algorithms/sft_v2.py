@@ -59,7 +59,7 @@ from nemo_rl.models.megatron.alignment import (
 )
 from nemo_rl.models.megatron.mimo import (
     hybridep_group_fits_mimo_replica,
-    mimo_batch_parallel_size,
+    mimo_total_ranks,
     resolve_mimo_sft_config,
 )
 from nemo_rl.models.megatron.nm4_video_temporal_compression import (
@@ -1162,11 +1162,7 @@ def setup_sft_v2(
         # The explicit module rank spans define the worker world. MiMo may
         # use only part of the last allocated node (e.g. 64 language + 1 vision).
         worker_count = max(
-            module["rank_offset"]
-            + module["tensor_model_parallel_size"]
-            * module["context_parallel_size"]
-            * module["pipeline_model_parallel_size"]
-            * mimo_batch_parallel_size(module)
+            module["rank_offset"] + mimo_total_ranks(module)
             for module in mimo_config.parallelism["module_parallelisms"].values()
         )
         last_node_workers = worker_count - sum(gpu_bundles_per_node[:-1])

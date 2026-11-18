@@ -29,6 +29,7 @@ from ray.util.placement_group import (
 )
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from nemo_rl.models.megatron.mimo import mimo_batch_parallel_size, mimo_total_ranks
 from nemo_rl.telemetry.instrumentation import (
     safe_set_span_attributes,
     setup_span,
@@ -862,12 +863,7 @@ def mimo_grpo_node_constraints(
     for role, module in sorted(
         modules.items(), key=lambda item: item[1]["rank_offset"]
     ):
-        size = (
-            module["tensor_model_parallel_size"]
-            * module["pipeline_model_parallel_size"]
-            * module["context_parallel_size"]
-            * module["data_parallel_size"]
-        )
+        size = mimo_total_ranks(module)
         if size <= 0 or size % gpus_per_node or module["rank_offset"] != offset:
             raise ValueError(
                 "MIMO rank spans must be contiguous and cover whole nodes."
@@ -876,8 +872,8 @@ def mimo_grpo_node_constraints(
         offset += size
     if sum(role_nodes.values()) != train_nodes:
         raise ValueError("MIMO rank spans do not match the training node count.")
-    encoder_dp = modules["images"]["data_parallel_size"]
-    language_dp = modules["language"]["data_parallel_size"]
+    encoder_dp = mimo_batch_parallel_size(modules["images"])
+    language_dp = mimo_batch_parallel_size(modules["language"])
     if encoder_dp < language_dp or encoder_dp % language_dp:
         raise ValueError("MIMO encoder DP must be a positive multiple of language DP.")
 

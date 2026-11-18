@@ -7,9 +7,10 @@ nodes without the training dependency stack.
 import ast
 import logging
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import Any, Optional
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "nemo_rl/distributed/virtual_cluster.py"
@@ -33,7 +34,21 @@ def production_namespace():
         for n in cls.body
         if isinstance(n, ast.FunctionDef) and n.name == "_get_sorted_bundle_indices"
     ]
+    helpers = {
+        "_mimo_gtp_sequence_shards",
+        "mimo_batch_parallel_size",
+        "mimo_context_parallel_size",
+        "mimo_total_ranks",
+        "_replica_size",
+    }
+    nodes += [
+        n
+        for n in ast.parse((ROOT / "nemo_rl/models/megatron/mimo.py").read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name in helpers
+    ]
     ns = dict(
+        Any=Any,
+        Mapping=Mapping,
         Optional=Optional,
         logger=logging.getLogger(__name__),
         NVLINK_DOMAIN_UNKNOWN="unknown",
@@ -110,6 +125,88 @@ class PlacementTests(unittest.TestCase):
             [next(iter(x)) for x in train[:4]],
             [f"node:10.0.0.{i}" for i in [8, 7, 6, 5]],
         )
+
+    def test_gtp_shards_preserve_language_node_span(self) -> None:
+        cfg = geometry()
+        cfg["parallelism"]["module_parallelisms"]["language"].update(
+            data_parallel_size=1, gtp_weight_remat_size=4
+        )
+        self.assertEqual(self.place(cfg), self.place())
+
+    def test_encoder_dp_must_cover_dense_gtp_lanes(self) -> None:
+        cfg = geometry()
+        cfg["parallelism"]["module_parallelisms"]["language"].update(
+            context_parallel_size=2, data_parallel_size=1, gtp_weight_remat_size=8
+        )
+        with self.assertRaisesRegex(ValueError, "encoder DP"):
+            self.place(cfg)
+
+    def test_super_gtp4_placement(self) -> None:
+        for cp, nodes in [(8, 28), (16, 36)]:
+            with self.subTest(cp=cp, nodes=nodes):
+                self.nodes = []
+                for i in range(nodes):
+                    ip = f"10.0.0.{i}"
+                    self.nodes.append(
+                        dict(
+                            NodeID=str(i),
+                            Alive=True,
+                            NodeManagerAddress=ip,
+                            Resources={
+                                "GPU": 4,
+                                f"node:{ip}": 1,
+                                f"node_block_{0 if i < nodes - 4 else 1}": 1,
+                                f"nvlink_domain_{i // cp}": 1,
+                                "topo_rank": i,
+                            },
+                        )
+                    )
+                cfg = geometry()
+                modules = cfg["parallelism"]["module_parallelisms"]
+                modules["language"].update(
+                    context_parallel_size=cp,
+                    data_parallel_size=1,
+                    gtp_weight_remat_size=4,
+                )
+                modules["images"].update(data_parallel_size=16, rank_offset=cp * 4)
+                train, gen = self.ns["mimo_grpo_node_constraints"](
+                    cfg,
+                    train_nodes=cp + 4,
+                    generation_nodes=16,
+                    gpus_per_node=4,
+                    segment_size=cp,
+                )
+
+                def keys(rows: list[dict[str, float]]) -> set[str]:
+                    return {next(iter(row)) for row in rows}
+
+                self.assertEqual(
+                    keys(train[:cp]), {f"node:10.0.0.{i}" for i in range(cp)}
+                )
+                self.assertEqual(
+                    keys(train[cp:]),
+                    {f"node:10.0.0.{i}" for i in range(nodes - 4, nodes)},
+                )
+                self.assertEqual(
+                    keys(gen), {f"node:10.0.0.{i}" for i in range(cp, nodes - 4)}
+                )
+                self.assertFalse(keys(train) & keys(gen))
+
+    def test_expert_gtp_does_not_add_data_lanes(self) -> None:
+        cfg = geometry()
+        cfg["parallelism"]["module_parallelisms"]["language"].update(
+            gtp_weight_remat_size=1, expert_gtp_weight_remat_size=4
+        )
+        self.assertEqual(self.place(cfg), self.place())
+
+    def test_folded_gtp_sequence_shards_keep_placement(self):
+        cfg = geometry()
+        cfg["parallelism"]["module_parallelisms"]["language"].update(
+            context_parallel_size=1,
+            gtp_weight_remat_size=4,
+            gtp_remat_num_sequence_shards=4,
+        )
+        self.assertEqual(self.place(cfg), self.place())
 
     def test_encoder_first_rank_offsets(self):
         for node in self.nodes:

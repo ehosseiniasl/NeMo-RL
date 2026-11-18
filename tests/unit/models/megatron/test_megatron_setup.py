@@ -5928,8 +5928,8 @@ def test_mimo_encoder_media_split_checks_the_stack(
     )
     parallelism = SimpleNamespace(
         module_parallelisms={
-            "images": SimpleNamespace(data_parallel_size=4),
-            "language": SimpleNamespace(data_parallel_size=1),
+            "images": SimpleNamespace(data_parallel_size=4, batch_parallel_size=4),
+            "language": SimpleNamespace(data_parallel_size=1, batch_parallel_size=1),
         }
     )
     parallelism.get_parallelism = lambda name: parallelism.module_parallelisms[name]
@@ -5953,6 +5953,47 @@ def test_mimo_encoder_media_split_checks_the_stack(
             ),
             world_size=8,
         )
+
+
+@pytest.mark.mcore
+def test_mimo_encoder_media_split_counts_gtp_lanes() -> None:
+    """Language DP 1 x GTP 2 = 2 lanes; 2 encoder lanes do not split media."""
+    from nemo_rl.models.megatron.setup import configure_megatron_mimo
+
+    parallelism = SimpleNamespace(
+        module_parallelisms={
+            "images": SimpleNamespace(data_parallel_size=2, batch_parallel_size=2),
+            "language": SimpleNamespace(data_parallel_size=1, batch_parallel_size=2),
+        }
+    )
+    parallelism.get_parallelism = lambda name: parallelism.module_parallelisms[name]
+    with (
+        patch(
+            "nemo_rl.models.megatron.setup.resolve_mimo_sft_config",
+            return_value=object(),
+        ),
+        patch(
+            "nemo_rl.models.megatron.setup.validate_mimo_parallelism",
+            return_value=parallelism,
+        ),
+        patch(
+            "nemo_rl.models.megatron.setup._validate_mimo_encoder_media_split"
+        ) as media_split,
+        patch(
+            "megatron.bridge.models.megatron_mimo.MegatronMIMOProvider.from_standard_provider",
+            side_effect=RuntimeError("after the media-split check"),
+        ),
+        pytest.raises(RuntimeError, match="after the media-split check"),
+    ):
+        configure_megatron_mimo(
+            {"megatron_cfg": {}},
+            SimpleNamespace(
+                model=SimpleNamespace(build_mimo_modality_submodules_spec=MagicMock()),
+                ddp=SimpleNamespace(overlap_grad_reduce=True),
+            ),
+            world_size=6,
+        )
+    media_split.assert_not_called()
 
 
 @pytest.mark.mcore
@@ -6129,10 +6170,14 @@ def test_mimo_setup_derives_bridge_shapes_from_batch(num_encoder_ranks) -> None:
             optimizer=None,
         )
 
+    # Language: residual DP 1 x GTP 2 = 2 sample lanes.
     parallelism = SimpleNamespace(
         module_parallelisms={
-            "language": SimpleNamespace(data_parallel_size=2),
-            "images": SimpleNamespace(data_parallel_size=2 * num_encoder_ranks),
+            "language": SimpleNamespace(data_parallel_size=1, batch_parallel_size=2),
+            "images": SimpleNamespace(
+                data_parallel_size=2 * num_encoder_ranks,
+                batch_parallel_size=2 * num_encoder_ranks,
+            ),
         }
     )
     parallelism.get_parallelism = lambda name: parallelism.module_parallelisms[name]
