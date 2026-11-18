@@ -54,6 +54,10 @@ from nemo_rl.data.energon.multimodal.task_encoders.generic_sft import (
 from nemo_rl.data.energon.multimodal.task_encoders.media import (
     decode_selected_av_bytes,
 )
+from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_patch_conversation import (
+    patch_conversation_enabled,
+    patch_conversation_messages,
+)
 from nemo_rl.data.energon.multimodal.task_encoders.nemotron4_tokenization import (
     _token_id,
     validate_text_content,
@@ -305,6 +309,8 @@ def _render_omni_messages(
             or bool(sample.media)
         ),
     )
+    if patch_conversation_enabled(sample.__subflavors__, prompt_format=prompt_format):
+        patch_conversation_messages(messages, tools=sample.tools)
     occurrences: list[tuple[int, MediaRef]] = []
     media_index = 0
     for message_index, message in enumerate(messages):

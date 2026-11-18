@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -428,6 +429,7 @@ def _processor_template_tokens_and_mask(
     tools: list[dict[str, Any]] | None = None,
     enable_thinking: bool | None = None,
     reasoning_effort: str | None = None,
+    patch_system: Callable[[str], str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     """Render once through the HF processor and mask complete assistant outputs.
 
@@ -435,6 +437,9 @@ def _processor_template_tokens_and_mask(
     Both character spans and token offsets must agree: template history rewrites and
     BPE merges across a loss boundary are rejected instead of corrupting masks.
     Media are still represented by markers until the existing expansion stage.
+    patch_system (set by the patch_conversation subflavor) rewrites the system
+    turn of a render. Every render gets it, so the checks below hold for the
+    patched text.
     """
     tokenizer = processor.tokenizer
     if image_token_id is None:
@@ -457,7 +462,10 @@ def _processor_template_tokens_and_mask(
         if not isinstance(formatted, str):
             raise ValueError("Processor chat template must return one conversation.")
         # The processor's visual expansion supplies this opening delimiter.
-        return formatted.replace(f"<img>{MM_MARKER}", MM_MARKER)
+        formatted = formatted.replace(f"<img>{MM_MARKER}", MM_MARKER)
+        # Every render, with or without media, gets the same system-turn
+        # rewrite, so the prefix and loss-boundary checks below see one text.
+        return formatted if patch_system is None else patch_system(formatted)
 
     formatted = render(messages, generation=False)
     # Tokenize each media-separated segment once. Prefix masks use offsets in
@@ -549,6 +557,11 @@ def _processor_template_tokens_and_mask(
         if upper < lower:
             raise ValueError("Processor assistant loss span is reversed.")
         mask[lower:upper] = 1
+    if patch_system is not None:
+        # The system-turn rewrite must stay out of the loss.
+        system_end = formatted.index("<|im_end|>") + len("<|im_end|>")
+        if bool(mask[: boundary(formatted[:system_end])].any()):
+            raise ValueError("patch_conversation put the system turn in the loss.")
     return tokens, mask, positions
 
 
@@ -688,6 +701,7 @@ def tokenize_nemotron_conversation(
     reasoning_effort: str | None = None,
     image_token_id: int | None = None,
     raw_tokenizer: ByteBoundaries | None = None,
+    patch_system: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Tokenize once and return the exact reference target as a binary mask."""
     tokenizer = processor.tokenizer
@@ -706,6 +720,10 @@ def tokenize_nemotron_conversation(
         skip_chat_template or prompt_format != "processor_chat_template"
     ):
         raise ValueError("Native tools require the processor chat template.")
+    if patch_system is not None and (
+        skip_chat_template or prompt_format != "processor_chat_template"
+    ):
+        raise ValueError("patch_system requires the processor chat template.")
     if assistant_turn_loss is not None and tool_response_as_turn_boundary:
         raise ValueError(
             "Explicit assistant loss is incompatible with tool-response boundaries."
@@ -786,6 +804,7 @@ def tokenize_nemotron_conversation(
                     tools=tools,
                     enable_thinking=enable_thinking,
                     reasoning_effort=reasoning_effort,
+                    patch_system=patch_system,
                 )
             )
         elif prompt_format == "nemotron6-moe":
