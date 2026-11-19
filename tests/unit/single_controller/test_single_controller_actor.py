@@ -1194,9 +1194,9 @@ async def test_sync_weights_honors_recompute_kv_cache_config(
         timeout_s=ctrl._refit_await_budget_s()
     )
     assert ctrl._gen.invalidate_kv_cache.call_count == expected_invalidation_calls
-    assert events == [
-        "params",
-        "pause",
+    # Parameter sync and the pause run concurrently.
+    assert sorted(events[:2]) == ["params", "pause"]
+    assert events[2:] == [
         "sync",
         "resume",
         *(["invalidate"] if expected_invalidation_calls else []),
@@ -5119,6 +5119,56 @@ def test_full_batch_ppo_keeps_shared_generation_asleep_until_critic_finishes(
             "policy.finish_inference",
         ]
     ctrl._sync_weights.assert_awaited_once()
+
+
+def test_colocated_refit_overlaps_only_after_critic_and_offload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctrl, metas, calls = _full_batch_ppo_controller(monkeypatch)
+    del ctrl._sync_weights  # Exercise the real refit from the training loop.
+    ctrl._async_cfg = AsyncRLConfig(min_groups_for_streaming_train=len(metas))
+    ctrl._master_config.env = {}
+    ctrl._gen_fleet = None
+    ctrl._inflight_by_group_id = {}
+    ctrl._rollout_recovery_enabled = False
+    ctrl._rollout_permitted = asyncio.Event()
+    ctrl._rollout_permitted.set()
+    ctrl._gen.blocks_training = lambda: True
+    ctrl._gen.finish_generation = lambda: calls.append("generation_sleep")
+    ctrl._trainer.offload_before_refit = lambda: calls.append("offload")
+    preparing, pausing = threading.Event(), threading.Event()
+
+    def prepare() -> None:
+        # PPO also gathers before critic training; only the refit overlaps.
+        if "offload" in calls:
+            preparing.set()
+            assert pausing.wait(5)
+            calls.append("params_ready")
+
+    def pause(**kwargs) -> bool:
+        assert "generation_sleep" in calls
+        assert "critic.finish_training" in calls
+        assert "offload" in calls
+        pausing.set()
+        assert preparing.wait(5)
+        calls.append("paused")
+        return True
+
+    def transfer(**kwargs) -> None:
+        assert {"params_ready", "paused"} <= set(calls)
+        calls.append("transfer")
+
+    ctrl._trainer.sync_params_before_refit = prepare
+    ctrl._gen.pause_generation_for_refit = pause
+    ctrl._gen.resume_generation_after_refit = lambda **_: (
+        calls.append("resume") or True
+    )
+    ctrl._weight_synchronizer = SimpleNamespace(sync_weights=transfer)
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=10))
+
+    assert calls[-2:] == ["transfer", "resume"]
+    assert ctrl._rollout_permitted.is_set()
 
 
 @pytest.mark.parametrize("streaming", [False, True])

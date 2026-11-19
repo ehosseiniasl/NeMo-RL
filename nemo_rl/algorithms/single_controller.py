@@ -5151,7 +5151,7 @@ class SingleControllerActor:
           1. _rollout_permitted.clear()  — no new dispatches
           2. Reconcile refit membership and optionally calibrate FP8 KV-cache scales.
           3. Materialize deferred policy parameter all-gathers.
-          4. generation.pause_generation_for_refit(clear_cache=...)
+          4. generation.pause_generation_for_refit(clear_cache=...), concurrent with 3.
           5. weight_synchronizer.sync_weights(kv_scales=...)
           6. generation.resume_generation_after_refit()
           7. _rollout_permitted.set()   — resume dispatch
@@ -5213,11 +5213,6 @@ class SingleControllerActor:
         # shard the communicator was deliberately built without.
         participants = self._refit_participants()
 
-        # Recovery may repeat the transport, but an optimizer update only needs
-        # one parameter all-gather, so keep this outside the retry block.
-        with self._timer.time("prepare_for_generation/sync_policy_params"):
-            await asyncio.to_thread(self._trainer.sync_params_before_refit)
-
         if self._async_cfg.controller_manual_gc:
             # Once per refit, including a failed pause followed by recovery.
             gc.collect()
@@ -5229,12 +5224,26 @@ class SingleControllerActor:
         generation_paused_for_refit = False
         refit_started = False
         print("⏸️ Requesting generation pause before refit", flush=True)
-        try:
-            generation_paused_for_refit = await asyncio.to_thread(
+        pause = asyncio.create_task(
+            asyncio.to_thread(
                 self._gen.pause_generation_for_refit,
                 clear_cache=clear_cache,
                 timeout_s=timeout_s,
             )
+        )
+        try:
+            # Trainer preparation can overlap the pause. It runs once, outside
+            # generation recovery, which cannot repair a trainer failure.
+            with self._timer.time("prepare_for_generation/sync_policy_params"):
+                await asyncio.to_thread(self._trainer.sync_params_before_refit)
+        except BaseException:
+            # Settle the pause without replacing the trainer error if both fail.
+            # Its worker thread may still finish, but no weights will transfer.
+            pause.cancel()
+            await asyncio.gather(pause, return_exceptions=True)
+            raise
+        try:
+            generation_paused_for_refit = await pause
             if generation_paused_for_refit:
                 print(
                     f"   {len(self._inflight_by_group_id)} in-flight rollout group(s) paused",
