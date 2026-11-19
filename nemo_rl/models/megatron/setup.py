@@ -2999,12 +2999,6 @@ def setup_model_and_optimizer(
     # Megatron-Bridge's TokenizerConfig snapshots hf_tokenizer_kwargs into plain
     # attributes at __post_init__ and never re-reads the dict afterwards.
     megatron_cfg.tokenizer.trust_remote_code = True
-    build_tokenizer(
-        megatron_cfg.tokenizer,
-        make_vocab_size_divisible_by=megatron_cfg.model.make_vocab_size_divisible_by
-        // megatron_cfg.model.tensor_model_parallel_size,
-        tensor_model_parallel_size=megatron_cfg.model.tensor_model_parallel_size,
-    )
     assert megatron_cfg.model.vocab_size, "vocab size must be specified in model config"
 
     torch.distributed.barrier()
