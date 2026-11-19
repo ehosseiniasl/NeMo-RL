@@ -110,32 +110,38 @@ def create_advantage_actors(
     advantage_estimator: Any,
     *,
     num_workers: int,
+    wait_for_ready: bool = True,
 ) -> list[Any]:
-    """Construct the pool after TQ partitions are registered."""
+    """Construct the pool after TQ partitions are registered.
+
+    With wait_for_ready=False, the caller must wait for readiness and clean up
+    returned actors if subsequent initialization fails.
+    """
     if num_workers <= 0:
         raise ValueError(f"num_advantage_workers must be positive, got {num_workers}")
     node_ids = _placement_node_ids()
     actors = []
-    for index in range(num_workers):
-        options: dict[str, Any] = {}
-        if node_ids:
-            # Round-robin, and soft because a hard pin deadlocks the untimed
-            # readiness wait below when the node cannot fit num_cpus=1.
-            options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
-                node_id=node_ids[index % len(node_ids)], soft=True
-            )
-        else:
-            # Without a strategy Ray's hybrid default packs a CPU-only actor
-            # onto the driver's node -- beside the controller it is relieving.
-            options["scheduling_strategy"] = "SPREAD"
-        actors.append(
-            AdvantageActor.options(**options).remote(
-                dp_config, config, advantage_estimator, str(index)
-            )
-        )
     try:
-        ray.get([actor.__ray_ready__.remote() for actor in actors])
-    except ray.exceptions.RayError:
+        for index in range(num_workers):
+            options: dict[str, Any] = {}
+            if node_ids:
+                # Round-robin, and soft because a hard pin deadlocks the untimed
+                # readiness wait below when the node cannot fit num_cpus=1.
+                options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
+                    node_id=node_ids[index % len(node_ids)], soft=True
+                )
+            else:
+                # Without a strategy Ray's hybrid default packs a CPU-only actor
+                # onto the driver's node -- beside the controller it is relieving.
+                options["scheduling_strategy"] = "SPREAD"
+            actors.append(
+                AdvantageActor.options(**options).remote(
+                    dp_config, config, advantage_estimator, str(index)
+                )
+            )
+        if wait_for_ready:
+            ray.get([actor.__ray_ready__.remote() for actor in actors])
+    except BaseException:
         # Cleanup errors must not hide the startup failure or skip other actors.
         for actor in actors:
             try:
