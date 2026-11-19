@@ -1009,6 +1009,7 @@ class TQPolicy(TQDriverMixin, Policy):
                 "eval_mode": True,
                 "gbs": gbs,
                 "mbs": mbs,
+                **trace_context_kwargs(),
             },
         )
         return _aggregate_train_results(
