@@ -866,11 +866,20 @@ def _cook_general_payload(
             )
 
     _apply_last_assistant_mask(sample, messages)
+    # Explicit-loss rows may carry the conversation's OpenAI tool list ("tools").
+    # It reaches the processor chat template like the tools of a native row, so
+    # the system turn renders as at inference (prompt, then the tools block).
+    # [] means "no tools", as in native_openai; None also keeps patch_conversation on.
+    tools = (payload.get("tools") or None) if explicit_assistant_loss else None
+    if tools is not None and (
+        not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools)
+    ):
+        raise ValueError("Explicit-loss rows' tools must be a list of objects.")
     return CanonicalSFTSample(
         **_sample_keys_with_dataset(sample, tuple(source_info)),
         messages=messages,
         media=media,
-        tools=None,
+        tools=tools,
         enable_thinking=payload.get("enable_thinking"),
         reasoning_effort=payload.get("reasoning_effort"),
     )
