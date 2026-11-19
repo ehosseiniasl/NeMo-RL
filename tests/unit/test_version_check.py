@@ -15,6 +15,8 @@
 """Tests for container version fingerprint checking."""
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -37,6 +39,47 @@ class TestContainerFingerprintCheck:
 
         # No exception should be raised
         assert True
+
+    def test_import_does_not_generate_fingerprint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A fresh actor-style package import performs no dependency check."""
+        monkeypatch.setenv("NRL_CONTAINER", "1")
+        monkeypatch.setenv("NRL_FORCE_REBUILD_VENVS", "false")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from unittest.mock import patch; "
+                "check = patch('runpy.run_path').start(); "
+                "import nemo_rl; "
+                "check.assert_not_called(); "
+                "assert nemo_rl.os.environ['NRL_CONTAINER'] == '1'",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize(
+        "skip_reason", ["baremetal", "force_rebuild", "build_isolation"]
+    )
+    def test_skip_rules_do_not_generate_fingerprint(
+        self, monkeypatch: pytest.MonkeyPatch, skip_reason: str
+    ) -> None:
+        """The original early returns avoid generator and Git work."""
+        monkeypatch.setenv("NRL_CONTAINER", "1")
+        monkeypatch.delenv("NRL_FORCE_REBUILD_VENVS", raising=False)
+        if skip_reason == "baremetal":
+            monkeypatch.delenv("NRL_CONTAINER")
+        elif skip_reason == "force_rebuild":
+            monkeypatch.setenv("NRL_FORCE_REBUILD_VENVS", "TRUE")
+        else:
+            monkeypatch.setattr(sys, "prefix", "/tmp/uv/builds-v0/.test")
+        with mock.patch("runpy.run_path") as generate:
+            _check_container_fingerprint()
+        generate.assert_not_called()
 
     def test_check_passes_when_fingerprints_match(self, monkeypatch):
         """Test that check passes silently when fingerprints match."""

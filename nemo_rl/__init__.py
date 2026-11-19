@@ -232,10 +232,6 @@ def _check_container_fingerprint():
         logging.debug(f"Version check failed (non-fatal): {e}")
 
 
-# Perform container version check
-_check_container_fingerprint()
-
-
 def _patch_nsight_file():
     """Patch the nsight.py file to fix the context.py_executable assignment.
 
