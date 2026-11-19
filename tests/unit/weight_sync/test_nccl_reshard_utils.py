@@ -28,11 +28,13 @@ import pytest
 import torch
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
+from nemo_rl.models.megatron.mimo import MIMOSFTConfig
 from nemo_rl.weight_sync.nccl_reshard_utils import (
     LocalParamSpec,
     MeshInfo,
     RefitCtx,
     _extract_layer_name,
+    build_bulk_group_layout,
     build_mesh_info,
     build_nccl_reshard_refit_info,
     check_nccl_reshard_refit_support,
@@ -42,6 +44,8 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     is_expert_param,
     is_nccl_reshard_param,
     make_nccl_reshard_refit_info_wire_safe,
+    mimo_nccl_reshard_module_owners,
+    nccl_reshard_metadata_digest,
     restore_refit_info_placements,
 )
 
@@ -156,6 +160,58 @@ def test_check_nccl_reshard_refit_support_rejects_megatron_etp_with_vllm() -> No
 
     with pytest.raises(ValueError, match="expert_tensor_parallel_size must be 1"):
         check_nccl_reshard_refit_support(config)
+
+
+@pytest.mark.parametrize(
+    ("model_overrides", "pp_size", "accepted"),
+    [
+        ({"gtp_weight_remat_size": 16}, 1, True),
+        ({}, 2, True),
+        ({"gtp_weight_remat_size": 2}, 2, False),
+        ({"expert_gtp_weight_remat_size": 2}, 2, False),
+    ],
+)
+def test_check_nccl_reshard_refit_support_keeps_gtp_to_one_pipeline_stage(
+    model_overrides: dict, pp_size: int, accepted: bool
+) -> None:
+    """GTP weights go to misc, which every PP stage must agree on.
+
+    A stage holds no other stage's weights, so it cannot see which of them are
+    GTP-sharded, and the stages would split the stream differently.
+    """
+    config = _valid_nccl_reshard_config()
+    config.policy["megatron_cfg"].update(
+        model_overrides=model_overrides, pipeline_model_parallel_size=pp_size
+    )
+
+    if accepted:
+        check_nccl_reshard_refit_support(config)
+    else:
+        with pytest.raises(ValueError, match="until nccl_reshard supports GTP"):
+            check_nccl_reshard_refit_support(config)
+
+
+@pytest.mark.parametrize("validated", [False, True], ids=["dict", "model"])
+@pytest.mark.parametrize(
+    ("language", "accepted"),
+    [({}, True), ({"rank_offset": 0}, True), ({"rank_offset": 8}, False)],
+    ids=["default-offset", "language-first", "encoder-first"],
+)
+def test_check_nccl_reshard_refit_support_keeps_the_mimo_language_module_at_rank_0(
+    language: dict, accepted: bool, validated: bool
+) -> None:
+    """Bridge accepts any tiling, but generation receives rank 0's plan."""
+    mimo = {"parallelism": {"module_parallelisms": {"language": language}}}
+    config = _valid_nccl_reshard_config()
+    config.policy["megatron_cfg"]["mimo"] = (
+        MIMOSFTConfig.model_validate(mimo) if validated else mimo
+    )
+
+    if accepted:
+        check_nccl_reshard_refit_support(config)
+    else:
+        with pytest.raises(ValueError, match=r"language\.rank_offset must be 0"):
+            check_nccl_reshard_refit_support(config)
 
 
 def test_check_nccl_reshard_refit_support_rejects_reload_api() -> None:
@@ -1154,6 +1210,158 @@ def test_build_refit_info_shards_megatron_experts_across_ep_and_etp():
         isinstance(placement, Shard) and placement.dim == 2
         for placement in down["dst_placements"]
     )
+
+
+# --------------------------------------------------------------------------
+# build_bulk_group_layout and the MIMO language-only plan
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("pp_size", [1, 2, 4])
+def test_bulk_layout_over_every_trainer_rank_is_the_per_stage_split(pp_size):
+    layout = build_bulk_group_layout(
+        train_world_size=8,
+        source_ranks=range(8),
+        pp_size=pp_size,
+        inference_world_size=4,
+    )
+
+    per_stage = 8 // pp_size
+    assert layout.train_ranks_per_stage == per_stage
+    assert layout.sub_world_size == per_stage + 4
+    assert layout.pp_stages == [rank // per_stage for rank in range(8)]
+    assert layout.ranks_in_group == [rank % per_stage for rank in range(8)]
+    assert layout.stage_leaders == [stage * per_stage for stage in range(pp_size)]
+
+
+@pytest.mark.parametrize(
+    "language_ranks",
+    [range(0, 64), range(8, 72)],
+    ids=["language-first", "encoder-first"],
+)
+def test_bulk_layout_leaves_mimo_encoder_ranks_out(language_ranks):
+    """A 72-rank MIMO trainer: 64 language ranks and 8 encoder ranks."""
+    layout = build_bulk_group_layout(
+        train_world_size=72,
+        source_ranks=language_ranks,
+        pp_size=1,
+        inference_world_size=16,
+    )
+
+    assert layout.train_ranks_per_stage == 64
+    assert layout.sub_world_size == 64 + 16
+    assert layout.stage_leaders == [language_ranks.start]
+    for rank in range(72):
+        if rank in language_ranks:
+            assert layout.pp_stages[rank] == 0
+            assert layout.ranks_in_group[rank] == rank - language_ranks.start
+        else:
+            assert layout.pp_stages[rank] is None
+            assert layout.ranks_in_group[rank] is None
+
+
+@pytest.mark.parametrize(
+    ("source_ranks", "pp_size", "match"),
+    [
+        (range(0), 1, "non-empty contiguous span"),
+        (range(64, 80), 1, "non-empty contiguous span"),
+        (range(0, 72, 2), 1, "non-empty contiguous span"),
+        (range(0, 63), 2, "do not split into 2 pipeline stages"),
+    ],
+)
+def test_bulk_layout_rejects_spans_it_cannot_place(source_ranks, pp_size, match):
+    with pytest.raises(ValueError, match=match):
+        build_bulk_group_layout(
+            train_world_size=72,
+            source_ranks=source_ranks,
+            pp_size=pp_size,
+            inference_world_size=16,
+        )
+
+
+def test_mimo_plan_over_the_language_ranks_fits_where_the_whole_trainer_did_not():
+    """A trainer of 64 language and 8 encoder ranks under EP64.
+
+    Planning over all 72 ranks fails build_mesh_info's divisibility assert.
+    Planning over the 64 language ranks puts the experts on exactly the bulk
+    group ranks the language workers hold, with generation right after them.
+    """
+    metadata = _moe_metadata(num_experts=64, inter=8, hidden=4)
+    train = {"tp_size": 1, "ep_size": 64, "etp_size": 1, "pp_size": 1}
+    gen = {"tp_size": 4, "ep_size": 4, "etp_size": 1, "pp_size": 1}
+    with pytest.raises(AssertionError, match="Cannot divide 72 GPUs"):
+        build_nccl_reshard_refit_info(
+            metadata, train, gen, train_world_size=72, gen_world_size=8
+        )
+
+    layout = build_bulk_group_layout(
+        train_world_size=72,
+        source_ranks=range(64),
+        pp_size=1,
+        inference_world_size=8,
+    )
+    info = build_nccl_reshard_refit_info(
+        metadata,
+        train,
+        gen,
+        train_world_size=layout.train_ranks_per_stage,
+        gen_world_size=8,
+    )
+
+    down = _find(info, "model.layers.0.mlp.experts.down_proj.weight")
+    bulk_ranks = [rank for rank in layout.ranks_in_group if rank is not None]
+    assert down["src_mesh_info"].mesh.flatten().tolist() == bulk_ranks
+    assert down["src_placements"] == [Shard(0)]
+    assert down["dst_mesh_info"].mesh.flatten().tolist() == list(
+        range(64, layout.sub_world_size)
+    )
+
+
+def _metadata(*names, shape=(2, 2), dtype="torch.bfloat16"):
+    return {name: {"shape": list(shape), "dtype": dtype} for name in names}
+
+
+def test_metadata_digest_sees_order_shape_dtype_and_path():
+    bulk, misc = _metadata("a"), _metadata("b", "c")
+    digest = nccl_reshard_metadata_digest(bulk, misc)
+
+    assert digest == nccl_reshard_metadata_digest(dict(bulk), dict(misc))
+    for other_bulk, other_misc in [
+        (bulk, _metadata("c", "b")),
+        (bulk, _metadata("b", "c", shape=(2, 3))),
+        (bulk, _metadata("b", "c", dtype="torch.float32")),
+        (_metadata("a", "b"), _metadata("c")),
+    ]:
+        assert nccl_reshard_metadata_digest(other_bulk, other_misc) != digest
+
+
+def test_mimo_module_owners_are_each_modules_first_rank():
+    gathered = [("language", "L")] * 4 + [("images", "I")] * 2
+
+    owners = mimo_nccl_reshard_module_owners(gathered, bulk_module="language")
+
+    assert owners == {"language": 0, "images": 4}
+
+
+@pytest.mark.parametrize(
+    ("gathered", "match"),
+    [
+        (
+            [("language", "L"), ("language", "X"), ("images", "I")],
+            "rank 1 split its 'language' weights .* from rank 0",
+        ),
+        (
+            [("language", "L"), ("images", "I"), ("images", "X")],
+            "rank 2 split its 'images' weights .* from rank 1",
+        ),
+        (
+            [("images", "I"), ("language", "L")],
+            "'language' must start at trainer rank 0",
+        ),
+    ],
+    ids=["language-disagrees", "encoder-disagrees", "encoder-at-rank-0"],
+)
+def test_mimo_module_owners_raise_instead_of_hanging(gathered, match):
+    with pytest.raises(RuntimeError, match=match):
+        mimo_nccl_reshard_module_owners(gathered, bulk_module="language")
 
 
 # --------------------------------------------------------------------------

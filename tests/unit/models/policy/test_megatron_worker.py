@@ -367,6 +367,77 @@ def test_local_hf_shards_follow_bridge_specs(dtype: torch.dtype) -> None:
         )
 
 
+def _gtp_shard() -> torch.nn.Parameter:
+    """A BF16 tensor flagged as a Megatron GTP weight shard."""
+    shard = torch.nn.Parameter(
+        torch.ones(4, 3, dtype=torch.bfloat16), requires_grad=False
+    )
+    shard.is_gtp_weight_remat = True
+    return shard
+
+
+def test_local_hf_shards_skip_gtp_sources() -> None:
+    from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    task = SimpleNamespace(
+        param_weight=_gtp_shard(),
+        megatron_module=None,
+        param_name="linear_fc2.weight",
+        local_hf_param_specs=lambda: (
+            LocalHFParamSpec("model.layers.0.mlp.down_proj.weight"),
+        ),
+    )
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker._bulk_refit_conversion_tasks = [task]
+
+    assert dict(worker._iter_local_hf_param_shards()) == {}
+
+
+def test_logical_refit_tasks_leave_gtp_sources_to_the_bridge_export(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+
+    task = SimpleNamespace(
+        param_weight=_gtp_shard(),
+        megatron_module=None,
+        param_name="linear_fc1.weight",
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "_dequantize_refit_source",
+        MagicMock(side_effect=AssertionError("decoding drops the GTP attributes")),
+    )
+    tasks = worker_module.MegatronPolicyWorkerImpl._iter_logical_refit_conversion_tasks(
+        [task]
+    )
+    assert list(tasks) == [task]
+
+
+def test_meta_alloc_context_skips_the_bridge_gtp_gather() -> None:
+    """The shape-only refit pass must not run Bridge's GTP all-gather."""
+    from megatron.bridge.models.conversion.gtp import _gather_gtp_weight
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        _meta_tensor_alloc_context,
+    )
+
+    shard = _gtp_shard()  # [4, 3]
+    shard.group = SimpleNamespace(size=lambda: 2)  # no process group behind it
+    shard.pad_length = 1
+    real_all_gather_into_tensor = torch.distributed.all_gather_into_tensor
+
+    with _meta_tensor_alloc_context():
+        gathered = _gather_gtp_weight(shard)
+
+    assert gathered.shape == (7, 3)
+    assert torch.distributed.all_gather_into_tensor is real_all_gather_into_tensor
+
+
 def test_local_refit_names_require_safe_views_from_every_grouped_task() -> None:
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         _collect_local_refit_hf_names,
@@ -378,14 +449,17 @@ def test_local_refit_names_require_safe_views_from_every_grouped_task() -> None:
         SimpleNamespace(
             hf_param_names=(grouped_name,),
             local_hf_param_specs=lambda: (object(),),
+            param_weight=None,
         ),
         SimpleNamespace(
             hf_param_names=(grouped_name,),
             local_hf_param_specs=lambda: (),
+            param_weight=None,
         ),
         SimpleNamespace(
             hf_param_names=(safe_name,),
             local_hf_param_specs=lambda: (object(),),
+            param_weight=None,
         ),
     ]
 
@@ -441,10 +515,12 @@ def test_local_refit_names_are_expert_parallel_invariant(monkeypatch) -> None:
         SimpleNamespace(
             hf_param_names=(expert0,),
             local_hf_param_specs=lambda: (object(),),
+            param_weight=None,
         ),
         SimpleNamespace(
             hf_param_names=(unsafe,),
             local_hf_param_specs=lambda: (),
+            param_weight=None,
         ),
     ]
 
@@ -467,6 +543,7 @@ def test_nccl_reshard_all_misc_refit_supports_empty_bulk(pp_size: int) -> None:
     )
     worker = object.__new__(MegatronPolicyWorkerImpl)
     worker.nccl_reshard_refit_infos = {}
+    worker.mimo_runtime = None
     worker.refit_conversion_tasks = [task]
     worker.model = object()
     worker.megatron_bridge = SimpleNamespace(
@@ -532,6 +609,7 @@ def test_nccl_reshard_bulk_metadata_and_misc_scales_are_separate(
             hf_param_names=(name,),
             mapping=SimpleNamespace(hf_param=name),
             local_hf_param_specs=lambda: (object(),) if safe else (),
+            param_weight=None,
         )
 
     bulk_task = task(bulk_name, safe=True)
@@ -542,6 +620,7 @@ def test_nccl_reshard_bulk_metadata_and_misc_scales_are_separate(
     )
     export_tasks.append(compound_task)
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = None
     worker.model = object()
     worker.model_update_group = object()
     worker.nccl_reshard_refit_infos = {}
@@ -601,6 +680,276 @@ def test_nccl_reshard_bulk_metadata_and_misc_scales_are_separate(
         kv_scales={"unused": 1.0},
         conversion_tasks=worker._misc_conversion_tasks,
     )
+
+
+def test_local_refit_names_send_gtp_sharded_weights_to_misc() -> None:
+    """A GTP weight holds a row shard of the TP-local view the bulk plan describes."""
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        _collect_local_refit_hf_names,
+    )
+
+    gtp_weight = torch.empty(2, 2)
+    gtp_weight.is_gtp_weight_remat = True
+    dense = "model.layers.0.mlp.up_proj.weight"
+    expert = "model.layers.0.mlp.experts.down_proj"
+    tasks = [
+        SimpleNamespace(
+            hf_param_names=(dense,),
+            local_hf_param_specs=lambda: (object(),),
+            param_weight=gtp_weight,
+        ),
+        SimpleNamespace(
+            hf_param_names=(expert,),
+            local_hf_param_specs=lambda: (object(),),
+            param_weight=torch.empty(2, 2),
+        ),
+    ]
+
+    assert _collect_local_refit_hf_names(tasks) == {expert}
+
+
+# A 3-rank MIMO trainer: ranks 0-1 host the language model, rank 2 the encoder.
+_MIMO_RANKS = {0: "language", 1: "language", 2: "images"}
+_MIMO_OWNERS = {"language": 0, "images": 2}
+_LM_BULK = "model.language_model.layers.0.mlp.up_proj.weight"
+_LM_EMBED = "model.language_model.embed_tokens.weight"
+_LM_NORM = "model.language_model.layers.0.input_layernorm.weight"
+_VISION_PATCH = "model.vision_model.patch_embed.weight"
+# An encoder FFN weight the bulk filter would accept on a language rank.
+_VISION_FFN = "model.vision_model.layers.0.mlp.up_proj.weight"
+_MIMO_MISC_ORDER = [_LM_EMBED, _LM_NORM, _VISION_PATCH, _VISION_FFN]
+
+
+def _mimo_exports(module_name: str) -> dict[str, torch.Tensor]:
+    """Each role's export stream, in exporter order."""
+    if module_name == "language":
+        return {
+            _LM_EMBED: torch.full((16, 4), 1.0, dtype=torch.bfloat16),
+            _LM_BULK: torch.full((8, 4), 2.0, dtype=torch.bfloat16),
+            _LM_NORM: torch.full((4,), 3.0, dtype=torch.float32),
+        }
+    return {
+        _VISION_PATCH: torch.full((3, 4), 4.0, dtype=torch.bfloat16),
+        _VISION_FFN: torch.full((6, 4), 5.0, dtype=torch.bfloat16),
+    }
+
+
+def _mimo_split(module_name: str) -> tuple[dict, dict]:
+    """The bulk and misc metadata each role should build from its exports."""
+    meta = {
+        name: {"shape": list(tensor.shape), "dtype": str(tensor.dtype)}
+        for name, tensor in _mimo_exports(module_name).items()
+    }
+    bulk = {_LM_BULK: meta.pop(_LM_BULK)} if module_name == "language" else {}
+    return bulk, meta
+
+
+def _mimo_task(name: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        global_param_name=f"decoder.{name}",
+        hf_param_names=(name,),
+        mapping=SimpleNamespace(hf_param=name),
+        local_hf_param_specs=lambda: (object(),),
+        param_weight=torch.empty(1),
+    )
+
+
+def _mimo_worker(rank: int):
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    module_name = _MIMO_RANKS[rank]
+    exports = _mimo_exports(module_name)
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = SimpleNamespace(active_module_name=module_name)
+    worker.cfg = {}
+    worker.nccl_reshard_refit_infos = {}
+    worker.pp_comm_group = {}
+    worker.mimo_parallelism_config = SimpleNamespace(
+        get_parallelism=lambda name: SimpleNamespace(rank_offset=0, total_ranks=2)
+    )
+    worker.refit_conversion_tasks = [_mimo_task(name) for name in exports]
+    worker._calculate_refit_param_info = MagicMock(return_value=[])
+    worker._build_bulk_refit_conversion_tasks = MagicMock(
+        return_value=list(worker.refit_conversion_tasks)
+    )
+    worker._iter_mimo_hf_weights = MagicMock(
+        side_effect=lambda tasks: iter(exports.items())
+    )
+    worker._iter_params_with_optional_kv_scales = MagicMock(
+        side_effect=lambda **kwargs: iter(exports.items())
+    )
+    worker.build_hf_to_local_param_map = MagicMock(return_value=HFToLocalParamMap())
+    return worker
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2], ids=["language-0", "language-1", "encoder"])
+def test_mimo_nccl_reshard_prepare_plans_the_language_ranks_and_merges_misc(
+    monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    from nemo_rl.weight_sync.nccl_reshard_utils import nccl_reshard_metadata_digest
+
+    module_name = _MIMO_RANKS[rank]
+    worker = _mimo_worker(rank)
+
+    def contribution(call: int, peer: int):
+        peer_module = _MIMO_RANKS[peer]
+        bulk, misc = _mimo_split(peer_module)
+        if call == 0:
+            return peer_module, nccl_reshard_metadata_digest(bulk, misc)
+        return (peer_module, misc) if _MIMO_OWNERS[peer_module] == peer else None
+
+    real_broadcast = torch.distributed.broadcast
+    gathered = []
+
+    def fake_all_gather_object(out, obj, group=None):
+        # _meta_tensor_alloc_context swaps collectives for no-ops.
+        assert torch.distributed.broadcast is real_broadcast
+        call = len(gathered)
+        assert obj == contribution(call, rank)
+        gathered.append(obj)
+        out[:] = [contribution(call, peer) for peer in _MIMO_RANKS]
+
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 3)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather_object)
+    parallelism = {"tp_size": 1, "ep_size": 1, "pp_size": 1}
+
+    with pytest.raises(ValueError, match="over the 2 language ranks"):
+        worker.prepare_nccl_reshard_refit_info(parallelism, parallelism, 3, 1)
+    assert gathered == []
+
+    info = worker.prepare_nccl_reshard_refit_info(parallelism, parallelism, 2, 1)
+
+    assert len(gathered) == 2
+    assert list(info["misc_meta"]) == _MIMO_MISC_ORDER
+    assert info["mimo_misc_modules"] == ["language", "images"]
+    assert worker._mimo_misc_refit_layout.param_info[_LM_NORM] == (
+        (4,),
+        torch.float32,
+    )
+    if module_name == "language":
+        assert info["layer_names"] == ["model.language_model.layers.0"]
+        worker.build_hf_to_local_param_map.assert_called_once()
+        assert [task.mapping.hf_param for task in worker._misc_conversion_tasks] == [
+            _LM_EMBED,
+            _LM_NORM,
+        ]
+    else:
+        # Even an FFN-shaped encoder weight stays out of the bulk.
+        assert info["layer_names"] == []
+        worker.build_hf_to_local_param_map.assert_not_called()
+        assert worker.hf_to_local_param_map.specs == {}
+        assert [task.mapping.hf_param for task in worker._misc_conversion_tasks] == [
+            _VISION_PATCH,
+            _VISION_FFN,
+        ]
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2], ids=["language-0", "language-1", "encoder"])
+def test_mimo_nccl_reshard_refit_stages_encoder_weights_before_the_bulk(
+    monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    """Staging runs on the default group, which no refit watchdog can abort."""
+    import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+    import nemo_rl.weight_sync.xferdtensor as transfer_module
+    from nemo_rl.models.megatron.mimo import MimoRefitLayout
+    from nemo_rl.weight_sync.nccl_reshard_utils import _STR_TO_DTYPE, LocalParamSpec
+
+    module_name = _MIMO_RANKS[rank]
+    exports = _mimo_exports(module_name)
+    worker = _mimo_worker(rank)
+    misc = {**_mimo_split("language")[1], **_mimo_split("images")[1]}
+    worker._misc_conversion_tasks = []
+    worker._mimo_misc_refit_layout = MimoRefitLayout(
+        param_info={
+            name: (tuple(meta["shape"]), _STR_TO_DTYPE[meta["dtype"]])
+            for name, meta in misc.items()
+        },
+        module_params={
+            "language": [_LM_EMBED, _LM_NORM],
+            "images": [_VISION_PATCH, _VISION_FFN],
+        },
+        module_owner=_MIMO_OWNERS,
+    )
+    bulk_param = {
+        "name": _LM_BULK,
+        "global_shape": (8, 4),
+        "src_mesh_info": object(),
+        "src_placements": (),
+        "dst_mesh_info": object(),
+        "dst_placements": (),
+    }
+    worker.nccl_reshard_refit_infos = {
+        0: {
+            "layer_names": ["model.language_model.layers.0"]
+            if module_name == "language"
+            else [],
+            "per_layer_params": {"model.language_model.layers.0": [bulk_param]},
+            "misc_meta": misc,
+        }
+    }
+    worker.my_pp_stage = 0 if module_name == "language" else None
+    worker.pp_comm_group = {0: object()} if module_name == "language" else {}
+    worker.hf_to_local_param_map = HFToLocalParamMap(
+        specs={_LM_BULK: LocalParamSpec(base=exports[_LM_BULK])}
+        if module_name == "language"
+        else {}
+    )
+    worker.model_update_group = object()
+
+    events = []
+    received = []
+    real_empty = torch.empty
+
+    def fake_broadcast(tensor, src, group=None):
+        events.append(("stage", src, tuple(tensor.shape)))
+        if rank != src:
+            tensor.fill_(9.0)
+
+    def fake_transfer(src_tensor, *args):
+        events.append(("bulk", tuple(src_tensor._local_tensor.shape)))
+
+    def fake_producer(*, iterator, group, src, post_iter_func, **kwargs):
+        assert group is worker.model_update_group and src == 0
+        items = [(name, post_iter_func((name, tensor))) for name, tensor in iterator]
+        events.append(("misc", [name for name, _ in items]))
+        received.extend(items)
+
+    # Run on CPU: the staging and filler buffers ask for CUDA.
+    monkeypatch.setattr(
+        torch, "empty", lambda *a, device=None, **k: real_empty(*a, **k)
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    monkeypatch.setattr(torch.cuda, "empty_cache", MagicMock())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
+    monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
+    monkeypatch.setattr(
+        "nemo_rl.distributed.refit_watchdog.sync_stream_within", MagicMock()
+    )
+    monkeypatch.setattr(transfer_module, "xferdtensor", fake_transfer)
+    monkeypatch.setattr(worker_module, "packed_broadcast_producer", fake_producer)
+
+    worker._nccl_reshard_refit()
+
+    staging = [("stage", 2, (3, 4)), ("stage", 2, (6, 4))]
+    bulk = [("bulk", (8, 4))] if module_name == "language" else []
+    assert events == staging + bulk + [("misc", _MIMO_MISC_ORDER)]
+    shapes = {name: tuple(meta["shape"]) for name, meta in misc.items()}
+    assert [tuple(tensor.shape) for _, tensor in received] == [
+        shapes[name] for name in _MIMO_MISC_ORDER
+    ]
+    tensors = dict(received)
+    if module_name == "language":
+        # Every language rank drives the exporter, whose gathers span them all.
+        assert torch.equal(tensors[_LM_EMBED], exports[_LM_EMBED])
+        assert torch.equal(tensors[_LM_NORM], exports[_LM_NORM])
+    if rank == 0:
+        # Rank 0's bytes are the ones generation reads.
+        assert torch.all(tensors[_VISION_PATCH] == 9.0)
+        assert torch.all(tensors[_VISION_FFN] == 9.0)
 
 
 def test_refit_destination_uses_common_worker_interface(
@@ -1897,6 +2246,7 @@ def test_megatron_refit_hooks_refresh_after_updates_and_failures(
     import nemo_rl.weight_sync.xferdtensor as transfer_module
 
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+    worker.mimo_runtime = None
     worker.my_pp_stage = 0
     worker.pp_comm_group = {0: object()}
     worker.cfg = {"generation": {"backend": "vllm"}}

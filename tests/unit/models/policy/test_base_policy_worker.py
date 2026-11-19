@@ -13,10 +13,99 @@
 # limitations under the License.
 from contextlib import contextmanager
 
+import pytest
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
+
+
+class _RecordingGroup:
+    created: list[dict] = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.initialized = False
+        _RecordingGroup.created.append(kwargs)
+
+    def init_nccl_communicator(self, **kwargs):
+        self.initialized = True
+
+
+@pytest.fixture
+def recording_group(monkeypatch):
+    _RecordingGroup.created = []
+    monkeypatch.setattr(
+        "nemo_rl.distributed.stateless_process_group.StatelessProcessGroup",
+        _RecordingGroup,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.policy.workers.base_policy_worker.torch.cuda.current_device",
+        lambda: 0,
+    )
+    return _RecordingGroup
+
+
+def _init_bulk_group(worker, my_pp_stage, my_rank_in_group):
+    worker.init_nccl_reshard_comm_group(
+        pp_ips=["10.0.0.1"],
+        pp_ports=[1234],
+        pp_size=1,
+        my_pp_stage=my_pp_stage,
+        sub_world_size=80,
+        my_rank_in_group=my_rank_in_group,
+    )
+
+
+def test_a_bulk_source_rank_joins_its_stage_group(recording_group):
+    """A MIMO/PP rank's group rank is its offset in its stage, not its global rank."""
+    worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
+    worker.rank = 70
+
+    worker.init_nccl_reshard_comm_group(
+        pp_ips=["10.0.0.1", "10.0.0.2"],
+        pp_ports=[1234, 5678],
+        pp_size=2,
+        my_pp_stage=1,
+        sub_world_size=80,
+        my_rank_in_group=62,
+    )
+
+    assert recording_group.created == [
+        {"master_address": "10.0.0.2", "port": 5678, "rank": 62, "world_size": 80}
+    ]
+    assert worker.pp_comm_group.initialized
+    assert worker.my_pp_stage == 1
+
+
+def test_a_mimo_encoder_rank_joins_no_bulk_group(recording_group):
+    """xferdtensor needs every member of a bulk group to send on every call."""
+    worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
+    worker.rank = 70
+
+    _init_bulk_group(worker, my_pp_stage=None, my_rank_in_group=None)
+
+    assert recording_group.created == []
+    assert worker.pp_comm_group is None
+    assert worker.my_pp_stage is None
+
+
+@pytest.mark.parametrize(
+    ("my_pp_stage", "my_rank_in_group", "has_group"),
+    [(0, None, False), (None, 3, False), (None, None, True)],
+    ids=["no-rank", "no-stage", "stale-group"],
+)
+def test_a_half_specified_bulk_role_is_rejected(
+    recording_group, my_pp_stage, my_rank_in_group, has_group
+):
+    worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
+    worker.rank = 70
+    if has_group:
+        worker.pp_comm_group = object()
+
+    with pytest.raises(RuntimeError, match="outside the nccl_reshard bulk groups"):
+        _init_bulk_group(worker, my_pp_stage, my_rank_in_group)
+    assert recording_group.created == []
 
 
 def test_reference_logprobs_never_replay_rollout_routes():

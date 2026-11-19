@@ -108,9 +108,9 @@ class AbstractPolicyWorker:
         pp_ips: list[str],
         pp_ports: list[int],
         pp_size: int,
-        my_pp_stage: int,
+        my_pp_stage: Optional[int],
         sub_world_size: int,
-        my_rank_in_group: int,
+        my_rank_in_group: Optional[int],
         layout_index: int = 0,
     ) -> None:
         """Bootstrap this train worker's nccl_reshard comm group.
@@ -118,9 +118,33 @@ class AbstractPolicyWorker:
         One comm group per PP stage; each train worker joins exactly its own
         stage's group (``pp_ips[my_pp_stage]`` / ``pp_ports[my_pp_stage]``).
         Non-PP is simply ``pp_size == 1`` that contains all the train ranks.
+        A rank that sends no bulk weights, such as a MIMO encoder rank, gets
+        None for both and joins no group: xferdtensor needs every member of a
+        group to send on every call.
         """
         from nemo_rl.distributed.refit_watchdog import RELEASE_GRACE_S, release_within
         from nemo_rl.distributed.stateless_process_group import StatelessProcessGroup
+
+        if my_pp_stage is None or my_rank_in_group is None:
+            # A rank's role never changes, so one outside the bulk never had a group.
+            if (
+                my_pp_stage is not None
+                or my_rank_in_group is not None
+                or self.pp_comm_group
+            ):
+                raise RuntimeError(
+                    "A trainer rank outside the nccl_reshard bulk groups needs both "
+                    f"my_pp_stage and my_rank_in_group None and no group, got "
+                    f"{my_pp_stage=}, {my_rank_in_group=}, "
+                    f"group={bool(self.pp_comm_group)}."
+                )
+            print(
+                "  refit: reshard rendezvous [train] skipped: this rank sends no "
+                "bulk weights",
+                flush=True,
+            )
+            self.my_pp_stage = None
+            return
 
         # Replace only this layout's group; bound cleanup after rendezvous to avoid leaks.
         groups_by_layout = dict(self.pp_comm_group)

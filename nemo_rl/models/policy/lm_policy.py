@@ -1527,17 +1527,41 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         # this function should co-work with vllm, so we should wait for all futures to complete outside
         return futures
 
+    def mimo_language_ranks(self) -> range:
+        """Return the trainer ranks hosting the MIMO language module.
+
+        Asked of the workers rather than read from ``mimo_config``: Bridge
+        finalizes the module layout there, and a module's rank count depends
+        on its GTP size in a way the raw parallelism block does not spell out.
+        """
+        if self.mimo_config is None:
+            raise ValueError("mimo_language_ranks requires policy.megatron_cfg.mimo.")
+        spans = set(
+            ray.get(
+                self.worker_group.run_all_workers_single_data("mimo_language_ranks")
+            )
+        )
+        if len(spans) != 1:
+            raise RuntimeError(
+                f"Policy workers disagree on the MIMO language ranks: {spans}."
+            )
+        return spans.pop()
+
     def init_nccl_reshard_comm_group(
         self,
         pp_ips: list[str],
         pp_ports: list[int],
         pp_size: int,
-        pp_stages: list[int],
+        pp_stages: list[Optional[int]],
         sub_world_size: int,
-        ranks_in_group: list[int],
+        ranks_in_group: list[Optional[int]],
         layout_index: int = 0,
     ) -> list[ray.ObjectRef]:
-        """Initialize the nccl_reshard bulk-path comm group on all train workers."""
+        """Initialize the nccl_reshard bulk-path comm group on all train workers.
+
+        ``pp_stages`` and ``ranks_in_group`` are indexed by trainer rank; a rank
+        with None in both joins no bulk group.
+        """
         futures = self.worker_group.run_all_workers_multiple_data(
             "init_nccl_reshard_comm_group",
             my_pp_stage=pp_stages,
@@ -1561,7 +1585,13 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         gen_world_size: int,
         layout_index: int = 0,
     ) -> dict[str, Any]:
-        """Prepare per-layer param metadata for nccl_reshard refit."""
+        """Prepare per-layer param metadata for nccl_reshard refit.
+
+        Generation receives rank 0's plan. Under MIMO that rank must host the
+        language module, whose ranks plan the bulk reshard, and its misc
+        metadata must cover every module, since the encoder weights reach
+        generation only through the misc broadcast.
+        """
         futures = self.worker_group.run_all_workers_single_data(
             "prepare_nccl_reshard_refit_info",
             train_parallelism=train_parallelism,
@@ -1571,7 +1601,17 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             layout_index=layout_index,
         )
         results = ray.get(futures)
-        return results[0]
+        refit_info = results[0]
+        if self.mimo_config is not None:
+            misc_modules = refit_info["mimo_misc_modules"]
+            modules = set(self.mimo_config.parallelism["module_parallelisms"])
+            if misc_modules[:1] != ["language"] or set(misc_modules) != modules:
+                raise RuntimeError(
+                    "MIMO nccl_reshard refit needs rank 0 to host the language "
+                    "module and its misc metadata to cover every module "
+                    f"{sorted(modules)}; rank 0 merged {misc_modules}."
+                )
+        return refit_info
 
     def nccl_reshard_refit(
         self, kv_scales=None, refit_timeout_s: Optional[float] = None

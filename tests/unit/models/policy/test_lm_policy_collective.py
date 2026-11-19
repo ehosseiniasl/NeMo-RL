@@ -14,6 +14,7 @@
 
 import pytest
 
+from nemo_rl.models.megatron.mimo import MIMOSFTConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 
@@ -36,6 +37,62 @@ def test_policy_waits_for_all_workers(monkeypatch, method):
 
     assert calls == [(method, {})]
     assert waited_for == [["future"]]
+
+
+def _mimo_policy(monkeypatch, worker_results):
+    calls = []
+
+    class WorkerGroup:
+        def run_all_workers_single_data(self, method_name, **kwargs):
+            calls.append((method_name, kwargs))
+            return worker_results
+
+    monkeypatch.setattr(
+        "nemo_rl.models.policy.lm_policy.ray.get", lambda futures: futures
+    )
+    policy = Policy.__new__(Policy)
+    policy.worker_group = WorkerGroup()
+    policy.mimo_config = MIMOSFTConfig(
+        parallelism={"module_parallelisms": {"language": {}, "images": {}}}
+    )
+    return policy, calls
+
+
+def test_mimo_language_ranks_come_from_the_workers(monkeypatch):
+    policy, calls = _mimo_policy(monkeypatch, [range(0, 64)] * 3)
+
+    assert policy.mimo_language_ranks() == range(0, 64)
+    assert calls == [("mimo_language_ranks", {})]
+
+
+def test_mimo_language_ranks_reject_workers_that_disagree(monkeypatch):
+    policy, _ = _mimo_policy(monkeypatch, [range(0, 64), range(8, 72)])
+
+    with pytest.raises(RuntimeError, match="disagree on the MIMO language ranks"):
+        policy.mimo_language_ranks()
+
+
+@pytest.mark.parametrize(
+    ("misc_modules", "accepted"),
+    [
+        (["language", "images"], True),
+        (["images", "language"], False),
+        (["language"], False),
+    ],
+    ids=["merged", "encoder-at-rank-0", "encoder-misc-missing"],
+)
+def test_mimo_nccl_reshard_plan_comes_from_a_language_rank_with_merged_misc(
+    monkeypatch, misc_modules, accepted
+):
+    """Generation receives rank 0's plan, so it must be the language module's."""
+    plan = {"layer_names": [], "misc_meta": {}, "mimo_misc_modules": misc_modules}
+    policy, _ = _mimo_policy(monkeypatch, [plan, {}])
+
+    if accepted:
+        assert policy.prepare_nccl_reshard_refit_info({}, {}, 64, 8) is plan
+    else:
+        with pytest.raises(RuntimeError, match="rank 0 to host the language module"):
+            policy.prepare_nccl_reshard_refit_info({}, {}, 64, 8)
 
 
 @pytest.mark.parametrize(

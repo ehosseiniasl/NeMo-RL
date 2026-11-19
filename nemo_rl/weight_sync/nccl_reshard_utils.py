@@ -19,6 +19,8 @@ This module provides:
   shared torch.distributed process group (needed for cross-world transfers)
 - Placement rules: mapping param names to TP/EP sharding strategies
 - build_nccl_reshard_refit_info: compute per-layer param metadata for refit
+- build_bulk_group_layout: place the trainer ranks that send bulk weights in the
+  per-PP-stage bulk groups
 - make_nccl_reshard_refit_info_wire_safe: convert placements and meshes into
   plain dicts/lists before the refit metadata crosses a process boundary
 - restore_refit_info_placements: undo msgspec dict-flattening of placements
@@ -28,8 +30,10 @@ The transfer kernel (``xferdtensor``) and its ``DTensorRef`` src/dst wrapper
 live in ``nemo_rl/weight_sync/xferdtensor.py`` — import both from there.
 """
 
+import hashlib
 import re
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol, cast, runtime_checkable
 
@@ -784,6 +788,37 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
                 "policy.megatron_cfg.account_for_loss_in_pipeline_split must be False."
             )
 
+        # GTP guard, until nccl_reshard supports GTP: GTP weights go to misc, but a
+        # PP stage cannot see another stage's weights to agree on which those are.
+        model_overrides = megatron_cfg.get("model_overrides") or {}
+        gtp_size = max(
+            model_overrides.get("gtp_weight_remat_size") or 1,
+            model_overrides.get("expert_gtp_weight_remat_size") or 1,
+        )
+        train_pp = megatron_cfg.get("pipeline_model_parallel_size") or 1
+        if gtp_size > 1 and train_pp > 1:
+            violations.append(
+                "policy.megatron_cfg.model_overrides GTP (gtp_weight_remat_size or "
+                "expert_gtp_weight_remat_size > 1) requires "
+                "pipeline_model_parallel_size 1 until nccl_reshard supports GTP "
+                f"(got GTP {gtp_size}, PP {train_pp})."
+            )
+
+        # Lazy: vLLM workers import this module and never read the MIMO block.
+        from nemo_rl.models.megatron.mimo import resolve_mimo_sft_config
+
+        mimo_cfg = resolve_mimo_sft_config(policy)
+        if mimo_cfg is not None:
+            language = mimo_cfg.parallelism["module_parallelisms"]["language"]
+            # Bridge defaults rank_offset to 0.
+            language_offset = language.get("rank_offset", 0)
+            if language_offset != 0:
+                violations.append(
+                    "policy.megatron_cfg.mimo.parallelism.module_parallelisms.language."
+                    "rank_offset must be 0 for nccl_reshard refit, because generation "
+                    f"receives rank 0's plan (got {language_offset})."
+                )
+
         # Bulk values use canonical HF layout and preserve unquantized source
         # dtypes. Quantized sources use BF16; destination hooks own quantization.
         fp8_cfg = megatron_cfg.get("fp8_cfg", {}) or {}
@@ -1143,3 +1178,134 @@ def build_nccl_reshard_refit_info(
         "pp_size": pp_size,
         "gen_tp_size": gen_parallelism.get("tp_size", 1),
     }
+
+
+@dataclass(frozen=True)
+class BulkGroupLayout:
+    """Which trainer ranks join which per-PP-stage bulk group, and as which rank.
+
+    Attributes:
+        train_ranks_per_stage: Trainer members of each stage's group. The
+            generation ranks follow them in the group.
+        sub_world_size: Members of each stage's group, trainer and generation.
+        pp_stages: Each trainer rank's stage, or None for a rank outside every
+            bulk group.
+        ranks_in_group: Each trainer rank's rank in its stage's group, or None.
+        stage_leaders: The trainer rank that is rank 0 of each stage's group,
+            whose node hosts that group's rendezvous.
+    """
+
+    train_ranks_per_stage: int
+    sub_world_size: int
+    pp_stages: list[Optional[int]]
+    ranks_in_group: list[Optional[int]]
+    stage_leaders: list[int]
+
+
+def build_bulk_group_layout(
+    *,
+    train_world_size: int,
+    source_ranks: range,
+    pp_size: int,
+    inference_world_size: int,
+) -> BulkGroupLayout:
+    """Place the trainer ranks that send bulk weights in the bulk groups.
+
+    xferdtensor needs every member of a group to send on every call, so only
+    ranks holding bulk weights may join: every trainer rank normally, and only
+    the language ranks of a MIMO trainer. PP is the outermost axis of
+    ``source_ranks``, as in Megatron's rank order, so stage ``s`` takes the
+    ``s``-th contiguous block and a rank's offset in it is its group rank.
+
+    Args:
+        train_world_size: Number of trainer ranks.
+        source_ranks: The contiguous span of trainer ranks that send bulk
+            weights.
+        pp_size: Pipeline-parallel size of the bulk source.
+        inference_world_size: Number of generation ranks, which join every
+            stage's group.
+
+    Raises:
+        ValueError: if ``source_ranks`` is not a non-empty span inside the
+            trainer world, or does not split evenly into ``pp_size`` stages.
+    """
+    if (
+        source_ranks.step != 1
+        or len(source_ranks) == 0
+        or source_ranks.start < 0
+        or source_ranks.stop > train_world_size
+    ):
+        raise ValueError(
+            f"Bulk source ranks {source_ranks} must be a non-empty contiguous span "
+            f"of the {train_world_size} trainer ranks."
+        )
+    if len(source_ranks) % pp_size:
+        raise ValueError(
+            f"{len(source_ranks)} bulk source ranks do not split into "
+            f"{pp_size} pipeline stages."
+        )
+    per_stage = len(source_ranks) // pp_size
+    pp_stages = cast(list[Optional[int]], [None] * train_world_size)
+    ranks_in_group = cast(list[Optional[int]], [None] * train_world_size)
+    for index, rank in enumerate(source_ranks):
+        pp_stages[rank] = index // per_stage
+        ranks_in_group[rank] = index % per_stage
+    return BulkGroupLayout(
+        train_ranks_per_stage=per_stage,
+        sub_world_size=per_stage + inference_world_size,
+        pp_stages=pp_stages,
+        ranks_in_group=ranks_in_group,
+        stage_leaders=[
+            source_ranks.start + stage * per_stage for stage in range(pp_size)
+        ],
+    )
+
+
+def nccl_reshard_metadata_digest(
+    bulk_meta: Mapping[str, Mapping[str, Any]],
+    misc_meta: Mapping[str, Mapping[str, Any]],
+) -> str:
+    """Fingerprint one rank's bulk/misc split, including its order."""
+    entries = [
+        [(name, list(meta["shape"]), meta["dtype"]) for name, meta in part.items()]
+        for part in (bulk_meta, misc_meta)
+    ]
+    return hashlib.sha256(repr(entries).encode()).hexdigest()
+
+
+def mimo_nccl_reshard_module_owners(
+    gathered: Sequence[tuple[str, str]],
+    *,
+    bulk_module: str,
+) -> dict[str, int]:
+    """Check that each MIMO module's ranks agree on their nccl_reshard metadata.
+
+    ``gathered[rank]`` is that rank's ``(module_name, digest)``, digests from
+    ``nccl_reshard_metadata_digest``. A module's ranks drive its exporter
+    together and every trainer rank walks one misc broadcast sequence, while
+    each bulk-module rank plans the same reshard, so a rank that disagreed
+    would hang the first collective instead of raising. The bulk module must
+    start at rank 0, because rank 0's plan is the one generation receives.
+
+    Returns:
+        The first rank of each module, keyed by module name.
+
+    Raises:
+        RuntimeError: on a rank that disagrees with its module's first rank,
+            or when rank 0 does not host ``bulk_module``.
+    """
+    owners: dict[str, int] = {}
+    for rank, (module_name, digest) in enumerate(gathered):
+        owner = owners.setdefault(module_name, rank)
+        if digest != gathered[owner][1]:
+            raise RuntimeError(
+                f"MIMO rank {rank} split its {module_name!r} weights between the "
+                f"nccl_reshard bulk and misc paths differently from rank {owner}; "
+                "the refit would hang on the mismatch."
+            )
+    if owners.get(bulk_module) != 0:
+        raise RuntimeError(
+            f"MIMO module {bulk_module!r} must start at trainer rank 0, whose "
+            f"nccl_reshard plan generation receives; module owners: {owners}."
+        )
+    return owners
