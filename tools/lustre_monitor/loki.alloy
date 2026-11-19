@@ -1,0 +1,34 @@
+// Observer-only config, shared by the standalone test and ray.sub adapter.
+logging {
+  level = "info"
+}
+
+loki.source.file "lustre_monitor" {
+  targets = [{
+    __path__     = sys.env("LUSTRE_MONITOR_LOG_FILE"),
+    service_name = "nemo-rl-lustre-monitor",
+    log_kind     = "lustre-metadata",
+    cluster      = sys.env("SLURM_CLUSTER_NAME"),
+    job_id       = sys.env("SLURM_JOB_ID"),
+  }]
+  forward_to = [loki.write.lustre_monitor.receiver]
+}
+
+loki.write "lustre_monitor" {
+  endpoint {
+    url = sys.env("LOKI_PUSH_URL")
+    batch_wait = "1s"
+    batch_size = "1MiB"
+    remote_timeout = "10s"
+    retry_on_http_429 = true
+    min_backoff_period = "500ms"
+    max_backoff_period = "10s"
+    max_backoff_retries = 5
+    tls_config {
+      ca_file = sys.env("LOKI_CA_FILE")
+      cert_file = sys.env("LOKI_CERT_FILE")
+      key_file = sys.env("LOKI_KEY_FILE")
+      min_version = "TLS12"
+    }
+  }
+}

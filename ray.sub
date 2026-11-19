@@ -34,8 +34,16 @@ log_phase() {
 log_phase "ray.sub started (job=${SLURM_JOB_ID:-?} nodes=${SLURM_JOB_NUM_NODES:-?} partition=${SLURM_JOB_PARTITION:-?} node=$(hostname))"
 
 # Log a final marker on exit; trap TERM/HUP/INT too so a scancel/time-limit kill is still stamped.
-_nrl_log_exit() { local rc=$?; trap - EXIT; log_phase "ray.sub exiting (exit_code=$rc)"; exit $rc; }
-trap _nrl_log_exit EXIT TERM HUP INT
+_nrl_log_exit() {
+  local rc=$?
+  trap - EXIT
+  if declare -F lustre_monitor_stop >/dev/null; then lustre_monitor_stop; fi
+  log_phase "ray.sub exiting (exit_code=$rc)"
+  exit "$rc"
+}
+trap _nrl_log_exit EXIT
+trap 'exit 143' TERM HUP
+trap 'exit 130' INT
 
 ########################################################
 # Function to detect if SLURM cluster uses GRES
@@ -324,6 +332,20 @@ if [[ -n "$RAY_HET_SIZE" && "$RAY_HET_SIZE" -gt 1 && "$DEDICATED_RAY_HEAD" == "1
   echo "[INFO] Heterogeneous job with a 1-node dedicated head component: probing GRES and CPUs from component 1 ($GPU_PROBE_PARTITION)."
 fi
 
+# Host counters remain accessible independently of the training container mounts.
+if [[ "${LUSTRE_MONITOR_MODE:-}" == off ]]; then
+  # The Ray polling loops still call this check when monitoring is disabled.
+  lustre_monitor_check() { return 0; }
+else
+  lustre_monitor_helper="$SUBMIT_DIR/tools/lustre_monitor/slurm.sh"
+  if [[ ! -f "$lustre_monitor_helper" || ! -r "$lustre_monitor_helper" ]]; then
+    echo "[ERROR] Required Lustre monitor helper is missing or unreadable: $lustre_monitor_helper" >&2
+    exit 1
+  fi
+  source "$lustre_monitor_helper"
+  lustre_monitor_start
+fi
+
 # Detect GRES support and set GRES_ARG
 log_phase "detecting GRES support (sinfo)"
 GRES_ARG=$(maybe_gres_arg)
@@ -552,6 +574,7 @@ declare -A SRUN_PIDS
 
 # Verify all backgrounded srun client processes are still alive; exit fast if any died
 check_srun_processes() {
+  lustre_monitor_check || exit 1
   for name in "${!SRUN_PIDS[@]}"; do
     pid="${SRUN_PIDS[$name]}"
     # Check if the process is still running
@@ -1379,6 +1402,7 @@ if [[ -n "$COMMAND" ]]; then
   # here because it also watches the head, whose exit is the normal success path.
   set +e
   while kill -0 "${SRUN_PIDS["ray-head"]}" 2>/dev/null; do
+    lustre_monitor_check || exit 1
     for _name in "${!SRUN_PIDS[@]}"; do
       [[ "$_name" != ray-head ]] || continue
       _pid="${SRUN_PIDS[$_name]:-}"
@@ -1455,5 +1479,7 @@ EOF
     echo "     bash $SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh 1  # to attach to worker 1"
     echo "     bash $SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh 2  # to attach to worker 2, etc."
   fi
-  sleep infinity
+  while sleep 5; do
+    lustre_monitor_check || exit 1
+  done
 fi
