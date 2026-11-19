@@ -29,6 +29,7 @@ from ray.util.placement_group import (
 )
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+import nemo_rl
 from nemo_rl.models.megatron.mimo import mimo_batch_parallel_size, mimo_total_ranks
 from nemo_rl.telemetry.instrumentation import (
     safe_set_span_attributes,
@@ -443,6 +444,8 @@ def init_ray(log_dir: Optional[str] = None) -> None:
     booting a fresh one differ by tens of seconds, and that difference is the
     usual reason two otherwise identical runs disagree on time-to-first-step.
     """
+    # Check on the driver before Ray starts workers or handles connection errors.
+    nemo_rl._check_container_fingerprint()
     with setup_span("ray_init") as span:
         outcome = _init_ray(log_dir)
         safe_set_span_attributes(span, {RAY_CLUSTER_SOURCE_ATTR: outcome})

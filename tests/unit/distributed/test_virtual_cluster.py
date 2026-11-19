@@ -171,6 +171,42 @@ def test_env_max_retries_exhausted():
         mock_sleep.assert_any_call(8)  # 2^3
 
 
+def test_init_ray_checks_fingerprint_before_connecting() -> None:
+    """Driver validation precedes Ray setup and preserves the container marker."""
+    events = []
+    with (
+        patch.dict(os.environ, {"NRL_CONTAINER": "1"}),
+        patch(
+            "nemo_rl._check_container_fingerprint",
+            side_effect=lambda: events.append("check"),
+        ) as check,
+        patch.object(
+            virtual_cluster,
+            "_init_ray",
+            side_effect=lambda log_dir: events.append("ray") or RAY_CLUSTER_EXTERNAL,
+        ) as ray_init,
+    ):
+        virtual_cluster.init_ray(log_dir="/tmp/ray-test")
+        assert os.environ["NRL_CONTAINER"] == "1"
+    assert events == ["check", "ray"]
+    check.assert_called_once_with()
+    ray_init.assert_called_once_with("/tmp/ray-test")
+
+
+def test_init_ray_propagates_fingerprint_failure_before_connecting() -> None:
+    """A strict mismatch must stop startup before Ray connection handling."""
+    with (
+        patch(
+            "nemo_rl._check_container_fingerprint",
+            side_effect=RuntimeError("Container/Code Version Mismatch"),
+        ),
+        patch.object(virtual_cluster, "_init_ray") as ray_init,
+    ):
+        with pytest.raises(RuntimeError, match="Container/Code Version Mismatch"):
+            virtual_cluster.init_ray()
+    ray_init.assert_not_called()
+
+
 def test_ray_reinit_on_cuda_devices_change():
     """Test that Ray cluster is reinitialized when CUDA_VISIBLE_DEVICES changes."""
 
