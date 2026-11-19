@@ -15,7 +15,7 @@
 import json
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import tokenizers
@@ -53,19 +53,14 @@ def byte_vocab(config: dict[str, Any]) -> dict[int, bytes]:
 
 
 class HFBytes:
-    def __init__(self, backend: Any, compiled: bool = False) -> None:
+    def __init__(self, backend: Any) -> None:
         self.backend = backend
-        self.compiled = compiled
-
-    def ids(self, text: str) -> list[int]:
-        if self.compiled:
-            return self.backend.encode(
-                text, add_special_tokens=False, padding=None, truncation=None
-            ).ids
-        return self.backend.encode_batch_fast([text], add_special_tokens=False)[0].ids
 
     def encode(self, text: bytes) -> NDArray[np.uint32]:
-        return np.asarray(self.ids(text.decode("utf-8")), dtype=np.uint32)
+        encoded = self.backend.encode_batch_fast(
+            [text.decode("utf-8")], add_special_tokens=False
+        )[0]
+        return np.asarray(encoded.ids, dtype=np.uint32)
 
     def decode(self, ids: NDArray[np.uint32]) -> bytes:
         return self.backend.decode(ids.tolist(), skip_special_tokens=False).encode(
@@ -76,13 +71,28 @@ class HFBytes:
 def create_raw_tokenizer(
     tokenizer: Any,
     reference: Callable[[list[dict[str, Any]], Any], tuple[torch.Tensor, torch.Tensor]],
+    *,
+    tokenizer_backend: Literal["installed", "gigatoken"] = "installed",
 ) -> ByteBoundaries | None:
     """Build an encoder-owned fast path without changing the tokenizer or module.
 
-    Unsupported tokenizer configurations retain the reference implementation.
+    Unsupported tokenizer configurations retain the reference implementation for
+    the installed backend; explicitly selecting Gigatoken requires eligibility.
     Configure the tokenizer before constructing the encoder; rebuild the encoder
     after changing its vocabulary or normalization settings.
     """
+    if tokenizer_backend == "gigatoken":
+        # The native backend is loaded only when selected.
+        from nemo_rl.data.energon.startup_optimizations.gigatoken_tokenizer import (
+            create_gigatoken_raw_tokenizer,
+        )
+
+        return create_gigatoken_raw_tokenizer(tokenizer, reference)
+    if tokenizer_backend != "installed":
+        raise ValueError(
+            f"Unsupported tokenizer_backend {tokenizer_backend!r}; "
+            "expected 'installed' or 'gigatoken'."
+        )
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         logger.info(
             "Raw tokenization fast path disabled: not a Hugging Face fast tokenizer"

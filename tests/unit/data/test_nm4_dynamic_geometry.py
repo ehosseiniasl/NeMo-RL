@@ -447,6 +447,11 @@ _LEGACY = {"prompt_format": "nemotron6-moe"}
             {**_TEMPLATE, "visual_geometry": "dynamic"},
         ),
         ("nemotron4_multimodal", {**_TEMPLATE, "visual_geometry": "hf"}, _TEMPLATE),
+        (
+            "nemotron4_multimodal",
+            {**_TEMPLATE, "tokenizer_backend": "gigatoken"},
+            {**_TEMPLATE, "visual_geometry": "dynamic"},
+        ),
         # Legacy prompt formats and the other encoders keep the plain dump.
         ("nemotron4_multimodal", _LEGACY, _LEGACY),
         ("nemotron_multimodal", _TEMPLATE, _TEMPLATE),
@@ -696,3 +701,32 @@ def test_loader_forwards_media_thread_option_to_nm4(monkeypatch) -> None:
     )
     inspect.signature(Nemotron4MultiModalTaskEncoder.__init__).bind_partial(**kwargs)
     assert kwargs["media_preprocessing_num_threads"] == 4
+
+
+@pytest.mark.parametrize(
+    "name,encoder_type,backend",
+    [
+        ("nemotron_multimodal", NemotronMultiModalTaskEncoder, None),
+        ("nemotron4_multimodal", Nemotron4MultiModalTaskEncoder, "installed"),
+        ("nemotron4_multimodal", Nemotron4MultiModalTaskEncoder, "gigatoken"),
+    ],
+)
+def test_loader_kwargs_bind_to_real_encoder_signature(
+    monkeypatch: pytest.MonkeyPatch, name: str, encoder_type: type, backend: str | None
+) -> None:
+    options = {"prompt_format": "nemotron6-moe"}
+    if backend is not None:
+        options["tokenizer_backend"] = backend
+    kwargs = _loader_encoder_kwargs(monkeypatch, name, options)
+    inspect.signature(encoder_type.__init__).bind(None, **kwargs)
+
+
+def test_loader_rejects_gigatoken_for_older_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValidationError, match="tokenizer_backend"):
+        _loader_encoder_kwargs(
+            monkeypatch,
+            "nemotron_multimodal",
+            {"tokenizer_backend": "gigatoken"},
+        )

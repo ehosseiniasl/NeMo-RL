@@ -39,6 +39,38 @@ the vocabulary (for example, with `add_tokens`) or normalization settings. Each
 encoder owns its fast path and serializes it together with its tokenizer for
 spawned workers.
 
+### Gigatoken for raw conversations
+
+Select Gigatoken for the raw-conversation path described above:
+
+| Key under `data.energon.task_encoder.options` | Values and default |
+|---|---|
+| `tokenizer_backend` | `installed` (default) or `gigatoken`. |
+
+```yaml
+data:
+  backend: energon
+  energon:
+    task_encoder:
+      name: nemotron4_multimodal
+      options:
+        tokenizer_backend: gigatoken
+```
+
+Gigatoken 0.11.0 is pinned in the base runtime dependencies and `uv.lock`.
+Normal environment setup (`uv sync --locked`) installs it for the driver and
+workers. The adapter owns the native engine and rebuilds it from its tokenizer
+configuration in spawned workers. Shared HF tokenizer methods, template-rendered
+conversations and unsupported sample boundaries retain the installed tokenizer.
+
+An explicit Gigatoken selection requires a fast HF tokenizer with a lossless
+ByteLevel BPE configuration and a matching byte vocabulary. Unsupported settings
+fail during setup; unsupported per-sample boundaries use the reference path.
+Checkpoint restoration permits enabling or disabling Gigatoken. Keep the tokenizer
+assets unchanged; processor, dataset, packing and topology checks still apply.
+Run `tests/unit/data/test_gigatoken_tokenizer.py` for native-engine, shared-tokenizer
+isolation and spawned-worker coverage.
+
 ## Nemotron 4
 
 ### Patch older vision rows to the V7 render (`patch_conversation`)

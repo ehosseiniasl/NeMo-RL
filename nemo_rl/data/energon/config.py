@@ -131,6 +131,8 @@ class NemotronMultimodalTaskEncoderOptions(BaseModel, extra="forbid"):
 class EnergonTaskEncoderOptions(NemotronMultimodalTaskEncoderOptions):
     """Settings specific to the Nemotron4 multimodal task encoder."""
 
+    tokenizer_backend: Literal["installed", "gigatoken"] = "installed"
+
     # Image and video-frame geometry. None means "dynamic" (patch budget) for every
     # prompt format; "hf" (processor longest_edge resize) needs processor_chat_template.
     # dynamic_image_budget overrides the budget; without it, processor_chat_template
