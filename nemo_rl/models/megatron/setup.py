@@ -2717,6 +2717,12 @@ def _create_megatron_config(
             overlap_grad_reduce=config["megatron_cfg"][
                 "distributed_data_parallel_config"
             ]["overlap_grad_reduce"],
+            bucket_size=config["megatron_cfg"]["distributed_data_parallel_config"].get(
+                "bucket_size"
+            ),
+            num_buckets=config["megatron_cfg"]["distributed_data_parallel_config"].get(
+                "num_buckets"
+            ),
             overlap_param_gather=overlap_param_gather,
             # we need to set average_in_collective=False with calculate_per_token_loss=T
             # otherwise, mcore throws an assertion error.

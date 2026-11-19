@@ -355,6 +355,10 @@ class MegatronSchedulerConfig(TypedDict):
 
 
 class MegatronDDPConfig(TypedDict):
+    # Approximate bucket size in elements, or a target count; mutually exclusive.
+    # Omit both or use null to retain the backend's automatic sizing.
+    bucket_size: NotRequired[int | None]
+    num_buckets: NotRequired[int | None]
     grad_reduce_in_fp32: bool
     overlap_grad_reduce: bool
     overlap_param_gather: bool
