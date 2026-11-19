@@ -1493,6 +1493,36 @@ class TestCounterRestore:
         assert info["current_step"] == 4
         assert info["consumed_samples"] == 4 + 2 * 2
 
+    def test_commit_stays_in_progress_until_trainer_version_catches_up(self, tmp_path):
+        """The commit stays open while _train_steps is ahead of _trainer_version."""
+
+        class _RecordingTrainer(_FakeTrainer):
+            def __init__(self) -> None:
+                super().__init__()
+                self.actor: Any = None
+                self.during_offload: list[tuple[int, int, bool]] = []
+
+            def offload_before_refit(self) -> None:
+                self.during_offload.append(
+                    (
+                        self.actor._train_steps,
+                        self.actor._trainer_version,
+                        self.actor._rollout_snapshots._optimizer_commit_in_progress,
+                    )
+                )
+
+        mc = _actor_master_config(tmp_path, max_num_steps=2, save_period=2)
+        trainer = _RecordingTrainer()
+
+        def _bind(actor: Any) -> None:
+            trainer.actor = actor
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=_bind)
+
+        assert trainer.during_offload == [(1, 0, True), (2, 1, True)]
+        assert actor._train_steps == actor._trainer_version == 2
+        assert not actor._rollout_snapshots._optimizer_commit_in_progress
+
 
 # ── save trigger + write path ────────────────────────────────────────────────
 
@@ -1663,6 +1693,9 @@ class TestSaveTrigger:
         )
 
         assert actor._train_steps == expected_steps
+        # The deferred-save steps published their version and ended the commit too.
+        assert actor._trainer_version == actor._train_steps
+        assert not actor._rollout_snapshots._optimizer_commit_in_progress
         assert _step_dir_names(tmp_path / "checkpoints") == expected_dirs
         assert events == expected_events
         # The gate was closed during every save and never reopened after the
@@ -2933,6 +2966,37 @@ class TestPeriodicRolloutCheckpoint:
             assert len(paths) == 1
             state = torch.load(paths[0], weights_only=True)
             assert state["batch_shortfall"] == {0: 1, 1: 2}
+        finally:
+            actor._checkpointer.shutdown()
+
+    def test_snapshot_skips_a_commit_that_starts_during_finalize(self, tmp_path: Path):
+        """A commit that starts while the attempt waits on finalize_pending skips it."""
+        actor = self._actor(tmp_path)
+        snapshots = actor._rollout_snapshots
+
+        async def step_starts_committing() -> None:
+            await snapshots.begin_optimizer_commit(drain_snapshot=False)
+            actor._train_steps += 1
+
+        async def attempt() -> RolloutCheckpointSaveResult:
+            loop = asyncio.get_running_loop()
+
+            def finalize_pending() -> None:
+                # The train pump runs on the event loop while this thread blocks.
+                asyncio.run_coroutine_threadsafe(step_starts_committing(), loop).result(
+                    timeout=30
+                )
+
+            with patch.object(
+                actor._checkpointer, "finalize_pending", finalize_pending
+            ):
+                return await snapshots.save_snapshot(force=True)
+
+        try:
+            result = asyncio.run(attempt())
+            assert not result.saved
+            assert result.reason == "optimizer_commit_in_progress"
+            assert actor._dp_client.save_calls == []
         finally:
             actor._checkpointer.shutdown()
 
