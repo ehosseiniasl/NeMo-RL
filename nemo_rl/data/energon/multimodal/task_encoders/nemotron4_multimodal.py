@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -958,6 +959,20 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         )
 
 
+def _uses_explicit_loss_cooker(cooker_functions: Sequence[SFTCooker]) -> bool:
+    """Whether a configured cooker is the NM4 explicit assistant-turn loss cooker."""
+    # Imported here: the cooker module imports from this package.
+    from nemo_rl.data.energon.multimodal.cookers.nemotron4 import (
+        cook_general_conversations_jsonl_explicit_loss_v1,
+    )
+
+    target = inspect.unwrap(cook_general_conversations_jsonl_explicit_loss_v1)
+    return any(
+        inspect.unwrap(getattr(cooker, "cook", cooker)) is target
+        for cooker in cooker_functions
+    )
+
+
 @supports_model_families("nemotron")
 class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
     """Run the reference Nemotron image, video, and optional audio lifecycle."""
@@ -1038,6 +1053,14 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
             raise ImportError(
                 "processor_chat_template with dynamic image geometry resizes images "
                 "like the NM4 export processor and needs opencv-python-headless (cv2)."
+            )
+        if prompt_format != "processor_chat_template" and _uses_explicit_loss_cooker(
+            cooker_functions
+        ):
+            # Fail at startup: at encode time every row with tools would be skipped.
+            raise ValueError(
+                "nemotron4_general_conversations_jsonl_explicit_loss_v1 rows carry "
+                "tools, which only prompt_format=processor_chat_template renders."
             )
         if isinstance(adapter, Nemotron4MultiModalProcessorAdapter):
             if (
