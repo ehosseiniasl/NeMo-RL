@@ -1438,7 +1438,6 @@ class TQWorkerMixin:
             mbs=mbs,
         )
 
-    @accepts_trace_context
     def _add_step_phase(self, name: str, seconds: float) -> None:
         """Accumulate one worker-local phase into the active training step."""
         state = getattr(self, "_train_step_state", None)
@@ -1447,6 +1446,7 @@ class TQWorkerMixin:
         phases = state.setdefault("step_phases", {})
         phases[name] = float(phases.get(name, 0.0)) + float(seconds)
 
+    @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/train_microbatch_presharded")
     def train_microbatch_presharded(
         self,

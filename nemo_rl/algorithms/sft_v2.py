@@ -485,6 +485,7 @@ class SFTSingleControllerActor:
                 ],
                 placement_fingerprint=self._placement_plan.placement_hash,
                 only_unmask_final=config.sft.only_unmask_final,
+                **trace_context_kwargs(),
             )
             results = ray.get(futures)
             if results != [True] * self._placement_plan.logical_world_size:
