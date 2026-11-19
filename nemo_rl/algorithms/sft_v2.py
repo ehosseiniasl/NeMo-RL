@@ -35,8 +35,12 @@ from nemo_rl.algorithms.metric_utils import SETUP_TIMING_PREFIX, SetupTimingMetr
 from nemo_rl.algorithms.sft import SFTConfig
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data import DataConfig
-from nemo_rl.data.energon.config import EnergonSourceConfig
+from nemo_rl.data.energon.config import EnergonLoaderConfig, EnergonSourceConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
+from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+    ConstructionSnapshot,
+    construction_recipe_identity,
+)
 from nemo_rl.data.energon.topology import (
     DataLoaderPlacementPlan,
     LoaderCopy,
@@ -422,48 +426,13 @@ class SFTSingleControllerActor:
             tracer=self._tracer,
             **_energon_fanout_attributes(config.data),
         ):
-            if self._loader_states is None:
-                futures = self._trainer.worker_group.run_all_workers_single_data(
-                    "setup_sft_dataloader",
-                    run_rank_0_only_axes=(
-                        list(REPLICATED_AXES)
-                        if self._trainer.mimo_config is None
-                        else None
-                    ),
-                    **common_kwargs,
-                    **trace_context_kwargs(),
-                )
+            snapshot_config = EnergonLoaderConfig.model_validate(
+                config.data["energon"]
+            ).construction_snapshot
+            if snapshot_config is not None and snapshot_config.mode != "off":
+                self._setup_snapshot_loaders(common_kwargs)
             else:
-                if len(self._loader_states) != len(self._placement_plan.copies):
-                    raise ValueError(
-                        "The checkpoint must contain one state per loader owner."
-                    )
-                restored_by_rank: list[dict[str, Any] | None] = [None] * (
-                    self._train_cluster.world_size()
-                )
-                for copy, state in zip(
-                    self._placement_plan.copies, self._loader_states, strict=True
-                ):
-                    restored_by_rank[copy.owner_rank] = state
-                futures = self._trainer.worker_group.run_all_workers_multiple_data(
-                    "setup_sft_dataloader",
-                    run_rank_0_only_axes=(
-                        list(REPLICATED_AXES)
-                        if self._trainer.mimo_config is None
-                        else None
-                    ),
-                    restored_state=(
-                        self._loader_states
-                        if self._trainer.mimo_config is None
-                        else restored_by_rank
-                    ),
-                    common_kwargs={**common_kwargs, **trace_context_kwargs()},
-                )
-            results = self._ordered_owner_results(
-                ray.get(futures), operation="loader setup"
-            )
-            if results != [True] * len(self._placement_plan.copies):
-                raise RuntimeError(f"Unexpected SFT loader setup results: {results!r}.")
+                self._setup_parallel_loaders(common_kwargs)
         if config.data.get("validation") is not None:
             val_global_batch_size = config.sft.val_global_batch_size
             if val_global_batch_size % self._placement_plan.logical_world_size:
@@ -509,6 +478,160 @@ class SFTSingleControllerActor:
         ) and not self._should_save(save_by_timeout=False, step=self._block_end):
             self._block_end += 1
         return self._block_end - step + 1
+
+    def _setup_parallel_loaders(self, common_kwargs: dict[str, Any]) -> None:
+        """Construct all owners using the original parallel setup path."""
+        if self._loader_states is None:
+            futures = self._trainer.worker_group.run_all_workers_single_data(
+                "setup_sft_dataloader",
+                run_rank_0_only_axes=(
+                    list(REPLICATED_AXES) if self._trainer.mimo_config is None else None
+                ),
+                **common_kwargs,
+                **trace_context_kwargs(),
+            )
+        else:
+            if len(self._loader_states) != len(self._placement_plan.copies):
+                raise ValueError(
+                    "The checkpoint must contain one state per loader owner."
+                )
+            restored_by_rank: list[dict[str, Any] | None] = [None] * (
+                self._train_cluster.world_size()
+            )
+            for copy, state in zip(
+                self._placement_plan.copies, self._loader_states, strict=True
+            ):
+                restored_by_rank[copy.owner_rank] = state
+            futures = self._trainer.worker_group.run_all_workers_multiple_data(
+                "setup_sft_dataloader",
+                run_rank_0_only_axes=(
+                    list(REPLICATED_AXES) if self._trainer.mimo_config is None else None
+                ),
+                restored_state=(
+                    self._loader_states
+                    if self._trainer.mimo_config is None
+                    else restored_by_rank
+                ),
+                common_kwargs={**common_kwargs, **trace_context_kwargs()},
+            )
+        results = self._ordered_owner_results(
+            ray.get(futures), operation="loader setup"
+        )
+        if results != [True] * len(self._placement_plan.copies):
+            raise RuntimeError(f"Unexpected SFT loader setup results: {results!r}.")
+
+    def _setup_snapshot_loaders(self, common_kwargs: dict[str, Any]) -> None:
+        """Prepare and share one immutable snapshot with the loader owners."""
+        loader_config = EnergonLoaderConfig.model_validate(
+            self._master_config.data["energon"]
+        )
+        config = loader_config.construction_snapshot
+        assert config is not None
+        identity = config.recipe_identity or construction_recipe_identity(
+            self._master_config.data
+        )
+        copies = self._placement_plan.copies
+        if not copies or len({copy.owner_rank for copy in copies}) != len(copies):
+            raise ValueError("Snapshot construction requires distinct loader owners.")
+        if self._loader_states is not None and len(self._loader_states) != len(copies):
+            raise ValueError("The checkpoint must contain one state per loader owner.")
+        states = (
+            self._loader_states
+            if self._loader_states is not None
+            else [None] * len(copies)
+        )
+        group = self._trainer.worker_group
+        # Reject stale inputs before creating groups or dispatching replay.
+        package = None
+        package_ref = None
+        if config.mode == "provided":
+            assert config.path is not None and config.sha256 is not None
+            package = ConstructionSnapshot.read(
+                config.path, sha256=config.sha256, recipe_identity=identity
+            )
+            package_ref = ray.put(package)
+            ray.get(
+                group.run_single_worker_single_data(
+                    "verify_sft_dataloader_snapshot",
+                    worker_idx=copies[0].owner_rank,
+                    snapshot=package_ref,
+                    nvdataset_cache_dir=loader_config.nvdataset_cache_dir,
+                    **trace_context_kwargs(),
+                ),
+                timeout=config.timeout_seconds,
+            )
+        submitted = []
+        try:
+            ray.get(
+                group.run_all_workers_single_data(
+                    "setup_sft_dataloader_groups",
+                    single_owner=common_kwargs["single_owner"],
+                    **trace_context_kwargs(),
+                ),
+                timeout=config.timeout_seconds,
+            )
+            first_replay = 0
+            if config.mode == "auto":
+                submitted.append(copies[0].owner_rank)
+                package = ray.get(
+                    group.run_single_worker_single_data(
+                        "setup_sft_dataloader_snapshot",
+                        worker_idx=copies[0].owner_rank,
+                        setup_kwargs={**common_kwargs, "restored_state": states[0]},
+                        recipe_identity=identity,
+                        snapshot=None,
+                        **trace_context_kwargs(),
+                    ),
+                    timeout=config.timeout_seconds,
+                )
+                if not isinstance(package, ConstructionSnapshot):
+                    raise RuntimeError(
+                        "Capture owner did not return a construction snapshot."
+                    )
+                package.document()
+                first_replay = 1
+            assert package is not None
+            print(
+                f"SFT construction snapshot: mode={config.mode} bytes={len(package.payload)} "
+                f"sha256={package.sha256} recipe_identity={identity}",
+                flush=True,
+            )
+            # Ray resolves a top-level ObjectRef and reuses the object on each node.
+            if package_ref is None:
+                package_ref = ray.put(package)
+            futures = []
+            for copy, state in zip(
+                copies[first_replay:], states[first_replay:], strict=True
+            ):
+                submitted.append(copy.owner_rank)
+                futures.append(
+                    group.run_single_worker_single_data(
+                        "setup_sft_dataloader_snapshot",
+                        worker_idx=copy.owner_rank,
+                        setup_kwargs={**common_kwargs, "restored_state": state},
+                        recipe_identity=identity,
+                        snapshot=package_ref,
+                        **trace_context_kwargs(),
+                    )
+                )
+            results = ray.get(futures, timeout=config.timeout_seconds)
+            if any(result is not None for result in results):
+                raise RuntimeError("Unexpected construction snapshot replay result.")
+        except Exception:
+            # Cleanup is best-effort; preserve the original setup/timeout failure.
+            try:
+                ray.get(
+                    [
+                        group.run_single_worker_single_data(
+                            "close_sft_dataloader", worker_idx=rank
+                        )
+                        for rank in submitted
+                    ],
+                    timeout=config.timeout_seconds,
+                )
+            except Exception as error:
+                warnings.warn(f"Snapshot loader cleanup failed: {error}", stacklevel=2)
+            raise
 
     def _load_envelopes(self) -> list[StepEnvelope]:
         futures = self._trainer.worker_group.run_all_workers_single_data(

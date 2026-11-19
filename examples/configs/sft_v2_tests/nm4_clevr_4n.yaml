@@ -260,6 +260,7 @@ data:
   shuffle: true
   num_workers: 0
   energon:
+    construction_snapshot: null  # SFTv2: set {mode: auto} to capture once per job.
     num_workers: 1
     prefetch_factor: 2
     cache_pool_num_workers: 4

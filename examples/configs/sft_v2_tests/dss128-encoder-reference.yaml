@@ -230,6 +230,7 @@ data:
   shuffle: true
   num_workers: 2
   energon:
+    construction_snapshot: null  # SFTv2: set {mode: auto} to capture once per job.
     model_family: nemotron
     num_workers: 2   # this was initially 1 which introduced loader wait times. making it 4 leads to cpu oom. setting it to 2 for now.
     shuffle_buffer_size: 1000

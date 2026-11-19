@@ -209,12 +209,43 @@ class EnergonCookerConfig(_EnergonComponentConfig):
     has_subflavors: dict[str, str | int | float | bool | None] | None = None
 
 
+class EnergonConstructionSnapshotConfig(BaseModel, extra="forbid"):
+    """Opt-in SFTv2 construction sharing; provided snapshots override capture."""
+
+    mode: Literal["off", "auto", "provided"] = "auto"
+    path: str | None = None
+    sha256: str | None = None
+    recipe_identity: str | None = None
+    timeout_seconds: Annotated[float, Field(gt=0)] = 600.0
+
+    @model_validator(mode="after")
+    def _validate_snapshot(self) -> Self:
+        supplied = self.path is not None or self.sha256 is not None
+        if self.mode == "provided":
+            if not self.path or not self.sha256:
+                raise ValueError(
+                    "Provided construction snapshots require path and sha256."
+                )
+            if len(self.sha256) != 64 or any(
+                c not in "0123456789abcdef" for c in self.sha256
+            ):
+                raise ValueError(
+                    "Construction snapshot sha256 must be 64 lowercase hex characters."
+                )
+        elif supplied:
+            raise ValueError("Construction snapshot path/sha256 require mode=provided.")
+        if self.recipe_identity is not None and not self.recipe_identity:
+            raise ValueError("Construction snapshot recipe_identity cannot be empty.")
+        return self
+
+
 class EnergonLoaderConfig(BaseModel, extra="allow"):
     """Shared Energon settings for driver- and worker-owned SFT loaders."""
 
     model_family: ModelFamily = Field(
         description="Model family used to validate cooker and task-encoder support."
     )
+    construction_snapshot: EnergonConstructionSnapshotConfig | None = None
     num_workers: Annotated[int, Field(ge=0)] = 8
     shuffle_buffer_size: Annotated[int, Field(ge=0)] = 1000
     max_samples_per_sequence: (

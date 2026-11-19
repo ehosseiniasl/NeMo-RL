@@ -38,9 +38,16 @@ from nemo_rl.data.energon.mimo_microbatch_balance import (
 )
 from nemo_rl.data.energon.sft_dataloader import (
     EnergonSFTDataLoader,
+    _set_nvdataset_cache_dir,
     build_energon_sft_loader,
 )
 from nemo_rl.data.energon.sft_types import StepEnvelope
+from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+    ConstructionSnapshot,
+    MetadataCapture,
+    load_replay_api,
+    replay_metadata,
+)
 from nemo_rl.data.energon.topology import build_mimo_data_loader_placement
 from nemo_rl.data_plane.adapters.local import (
     LocalDataPlaneClient,
@@ -113,6 +120,57 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         return super()._require_dp_client()
 
     @accepts_trace_context
+    def setup_sft_dataloader_groups(self, *, single_owner: bool) -> None:
+        """Create groups on all ranks before any serialized construction RPC."""
+        if self._sft_single_owner is not None:
+            raise RuntimeError("SFT dataloader groups are already configured.")
+        if self.mimo_runtime is not None:
+            self._sft_balance_group = self._create_balance_group(single_owner)
+        self._sft_single_owner = single_owner
+
+    @accepts_trace_context
+    def verify_sft_dataloader_snapshot(
+        self, *, snapshot: ConstructionSnapshot, nvdataset_cache_dir: str | None
+    ) -> None:
+        """Verify a provided snapshot using the loader's storage settings."""
+        if nvdataset_cache_dir is not None:
+            _set_nvdataset_cache_dir(nvdataset_cache_dir)
+        snapshot.verify_inputs()
+
+    @accepts_trace_context
+    def setup_sft_dataloader_snapshot(
+        self,
+        *,
+        setup_kwargs: dict[str, Any],
+        recipe_identity: str,
+        snapshot: ConstructionSnapshot | None,
+    ) -> ConstructionSnapshot | None:
+        """Construct one owner's loader, capturing or replaying metadata in memory."""
+        if self._sft_single_owner is None:
+            raise RuntimeError("Collective dataloader group setup must finish first.")
+        capture = None
+        if snapshot is None:
+            load_replay_api()
+            capture = MetadataCapture(recipe_identity, allow_partial=True)
+            context = capture.activate()
+        else:
+            if snapshot.recipe_identity != recipe_identity:
+                raise ValueError("Construction snapshot recipe identity mismatch.")
+            context = replay_metadata(snapshot)
+        with context:
+            result = self.setup_sft_dataloader(
+                **setup_kwargs, defer_iterator=True, groups_prepared=True
+            )
+            if result is not True:
+                raise RuntimeError(
+                    "Snapshot construction was dispatched to a non-owner."
+                )
+        # Exit capture/replay before iterator creation or worker startup.
+        assert self._sft_loader is not None
+        self._sft_loader_iterator = iter(self._sft_loader)
+        return capture.package() if capture is not None else None
+
+    @accepts_trace_context
     def setup_sft_dataloader(
         self,
         *,
@@ -124,9 +182,22 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         only_unmask_final: bool,
         single_owner: bool,
         restored_state: Optional[dict[str, Any]] = None,
+        defer_iterator: bool = False,
+        groups_prepared: bool = False,
     ) -> bool | None:
-        """Build one native V2 loader when this rank is a placement owner."""
-        self._sft_single_owner = single_owner
+        """Build one native V2 loader when this rank is a placement owner.
+
+        With ``groups_prepared`` enabled, ``single_owner`` must match the value used
+        by ``setup_sft_dataloader_groups``. With ``defer_iterator`` enabled, the
+        caller creates the iterator after the capture or replay context exits.
+        """
+        if groups_prepared:
+            if self._sft_single_owner != single_owner:
+                raise ValueError("SFT loader ownership differs from group setup.")
+        else:
+            self._sft_single_owner = single_owner
+            if self.mimo_runtime is not None:
+                self._sft_balance_group = self._create_balance_group(single_owner)
         mimo_runtime = self.mimo_runtime
         encoder_shard = None
         if mimo_runtime is None:
@@ -138,7 +209,6 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             logical_world_size = parallel_state.get_data_parallel_world_size()
             mimo_role = None
         else:
-            self._sft_balance_group = self._create_balance_group(single_owner)
             mimo_role = self._mimo_loader_role()
             if mimo_role is None:
                 if restored_state is not None:
@@ -205,6 +275,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             restored_state=restored_state,
             mimo_role=mimo_role,
             encoder_shard=encoder_shard,
+            defer_iterator=defer_iterator,
         )
         return True
 
@@ -222,6 +293,7 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
         restored_state: Optional[dict[str, Any]],
         mimo_role: MIMORole | None,
         encoder_shard: EncoderShard | None = None,
+        defer_iterator: bool = False,
     ) -> None:
         """Configure the existing V2 Energon loader for one logical owner."""
         if self._sft_loader is not None:
@@ -293,7 +365,8 @@ class SFTMegatronPolicyWorker(OrderedTrainStepMixin, MegatronPolicyWorkerImpl):
             )
             if restored_state is not None:
                 self._sft_loader.load_state_dict(restored_state)
-            self._sft_loader_iterator = iter(self._sft_loader)
+            if not defer_iterator:
+                self._sft_loader_iterator = iter(self._sft_loader)
         self._sft_logical_rank = logical_rank
         self._sft_logical_world_size = logical_world_size
         self._sft_mimo_role = mimo_role
