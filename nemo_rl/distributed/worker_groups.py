@@ -16,9 +16,10 @@ import math
 import os
 import pickle
 import sys
+import threading
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Union
 
 import ray
@@ -60,6 +61,210 @@ def _inline_or_put(value: Any) -> Any:
     return value if size <= _MAX_INLINE_KWARG_BYTES else ray.put(value)
 
 
+@dataclass(frozen=True)
+class _ForwardedArguments:
+    """Shared constructor ObjectRefs an initializer hands to its workers unresolved.
+
+    Ray resolves only top-level ObjectRefs, so wrapping them keeps the initializer
+    from fetching and unpickling arguments it only passes on. That also means an
+    initializer can start, and import the worker module, before the arguments exist.
+    """
+
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+
+
+def _prestart_initializers() -> bool:
+    """Whether prestart_worker_initializers starts initializers (NRL_INITIALIZER_PRESTART=0 turns it off)."""
+    return os.environ.get("NRL_INITIALIZER_PRESTART", "1") != "0"
+
+
+@dataclass
+class _PrestartedInitializer:
+    """An initializer started before its worker group exists."""
+
+    ray_actor_class_fqn: str
+    runtime_env: dict[str, Any]
+    handle: ray.actor.ActorHandle
+
+
+@dataclass
+class _Prestart:
+    """One prestart_worker_initializers call, keyed by the placement groups it covers.
+
+    The worker group built on any of these placement groups closes it: it adopts
+    the initializers that match its worker class and runtime_env and kills the
+    rest, and the prestart thread kills any initializer it starts after that.
+    """
+
+    placement_group_ids: frozenset[str]
+    done: threading.Event = field(default_factory=threading.Event)
+    closed: bool = False
+    initializers: dict[str, _PrestartedInitializer] = field(default_factory=dict)
+
+
+G_PRESTARTS: list[_Prestart] = []
+G_PRESTART_LOCK = threading.Lock()
+PRESTART_WAIT_S = 600.0
+
+
+def _initializer_runtime_env(
+    py_executable: str, env_vars: dict[str, str]
+) -> dict[str, Any]:
+    runtime_env: dict[str, Any] = {}
+    if py_executable != sys.executable:
+        runtime_env["py_executable"] = py_executable
+    initializer_env_vars = _get_initializer_env_vars(env_vars)
+    if initializer_env_vars:
+        runtime_env["env_vars"] = initializer_env_vars
+    return runtime_env
+
+
+def _resolve_py_executable(ray_actor_class_fqn: str) -> str:
+    actor_python_env = get_actor_python_env(ray_actor_class_fqn)
+    if not actor_python_env.startswith("uv"):
+        return actor_python_env
+    # A uv command means a local venv (under NEMO_RL_VENV_DIR) must be created first.
+    return create_local_venv_on_each_node(
+        py_executable=actor_python_env, venv_name=ray_actor_class_fqn
+    )
+
+
+def _start_initializer(
+    ray_actor_class_fqn: str,
+    runtime_env: dict[str, Any],
+    placement_group: PlacementGroup,
+    bundle_index: int,
+    forwarded: _ForwardedArguments,
+) -> ray.actor.ActorHandle:
+    """Start an initializer on the node of one of its workers' bundles.
+
+    num_cpus=0 so the initializer doesn't consume a CPU slot: it sits idle after
+    creating workers and only exists for GC lifetime. Placing it on its workers'
+    node keeps initializers off nodes busy with other components, one per node,
+    and its import of the worker module warms that node's file cache for the
+    workers' own import.
+    """
+    return RayWorkerBuilder.IsolatedWorkerInitializer.options(  # type: ignore
+        num_cpus=0,
+        runtime_env=runtime_env,
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=placement_group,
+            placement_group_bundle_index=bundle_index,
+        ),
+    ).remote(ray_actor_class_fqn, forwarded)
+
+
+def prestart_worker_initializers(
+    cluster: RayVirtualCluster, ray_actor_class_fqn: str, *, env_vars: dict[str, str]
+) -> None:
+    """Start one initializer per node placement group of ``cluster`` in the background.
+
+    The worker group later built for ``ray_actor_class_fqn`` on these placement
+    groups takes them over, so the initializers' import of the worker module
+    overlaps the setup that runs before the worker group is created. Clusters
+    with a single placement group have no per-node groups to start on.
+
+    ``env_vars`` must be the ``env_vars`` that worker group will get: it adopts
+    only initializers started with the same runtime_env. The placement groups are
+    claimed (or read from the cluster's cache) here, on the calling thread, never
+    on the background thread, so the two can never create a set each.
+    """
+    if not _prestart_initializers():
+        return
+    placement_groups = cluster.get_placement_groups()
+    if len(placement_groups) < 2:
+        return
+    prestart = _Prestart(frozenset(pg.id.hex() for pg in placement_groups))
+    with G_PRESTART_LOCK:
+        G_PRESTARTS.append(prestart)
+
+    def run() -> None:
+        try:
+            py_executable = _resolve_py_executable(ray_actor_class_fqn)
+            runtime_env = _initializer_runtime_env(
+                py_executable, {**os.environ, **env_vars}
+            )
+            for pg in placement_groups:
+                handle = _start_initializer(
+                    ray_actor_class_fqn,
+                    runtime_env,
+                    pg,
+                    0,
+                    _ForwardedArguments((), {}),
+                )
+                _register_prestarted_initializer(
+                    prestart,
+                    pg.id.hex(),
+                    _PrestartedInitializer(ray_actor_class_fqn, runtime_env, handle),
+                )
+        except Exception as error:  # noqa: BLE001
+            # Best effort: without prestarted initializers the worker group
+            # starts its own, as it would with the prestart turned off.
+            print(f"Initializer prestart for {ray_actor_class_fqn} failed: {error!r}")
+        finally:
+            prestart.done.set()
+
+    threading.Thread(target=run, name="initializer-prestart", daemon=True).start()
+
+
+def _prestart_mismatch(
+    entry: _PrestartedInitializer,
+    ray_actor_class_fqn: str,
+    runtime_env: dict[str, Any],
+) -> Optional[str]:
+    """What keeps a worker group from adopting a prestarted initializer, or None."""
+    if entry.ray_actor_class_fqn != ray_actor_class_fqn:
+        return f"worker class ({entry.ray_actor_class_fqn})"
+    if entry.runtime_env == runtime_env:
+        return None
+    keys = sorted(
+        key
+        for key in set(entry.runtime_env.get("env_vars", {}))
+        | set(runtime_env.get("env_vars", {}))
+        if entry.runtime_env.get("env_vars", {}).get(key)
+        != runtime_env.get("env_vars", {}).get(key)
+    )
+    if entry.runtime_env.get("py_executable") != runtime_env.get("py_executable"):
+        keys.insert(0, "py_executable")
+    return f"runtime_env ({', '.join(keys)})"
+
+
+def _register_prestarted_initializer(
+    prestart: _Prestart, placement_group_id: str, initializer: _PrestartedInitializer
+) -> None:
+    """Record a prestarted initializer, or kill it if its worker group already passed."""
+    with G_PRESTART_LOCK:
+        if not prestart.closed:
+            prestart.initializers[placement_group_id] = initializer
+            return
+    ray.kill(initializer.handle)
+
+
+def _take_prestarted_initializers(
+    placement_groups: list[PlacementGroup],
+) -> dict[str, _PrestartedInitializer]:
+    """Close the prestarts covering these placement groups and return their initializers.
+
+    Keyed by placement group id. The caller owns every returned initializer: it
+    adopts the ones that fit and must kill the rest.
+    """
+    group_ids = {pg.id.hex() for pg in placement_groups}
+    with G_PRESTART_LOCK:
+        prestarts = [p for p in G_PRESTARTS if p.placement_group_ids & group_ids]
+        for prestart in prestarts:
+            G_PRESTARTS.remove(prestart)
+    for prestart in prestarts:
+        prestart.done.wait(PRESTART_WAIT_S)
+    taken: dict[str, _PrestartedInitializer] = {}
+    with G_PRESTART_LOCK:
+        for prestart in prestarts:
+            prestart.closed = True
+            taken.update(prestart.initializers)
+            prestart.initializers = {}
+    return taken
+
+
 @ray.remote(num_cpus=0, num_gpus=0)
 def _log_gpu_state_on_bundle(label: str, local_rank: int) -> None:
     """Read one bundle's GPU from the node that holds it. See log_worker_gpu_state.
@@ -88,14 +293,16 @@ def _share_arguments(
     """Put each top-level argument in the object store once and return ObjectRefs in its place.
 
     Every initializer then gets a small ObjectRef instead of its own pickled copy (the tokenizer is megabytes and
-    slow to pickle). Ray resolves top-level ObjectRef arguments before an actor's ``__init__`` runs, so the
-    receiving code sees the original values, and it keeps each object alive until those actors are created, so the
-    refs need not be kept. ``ray.put`` pickles inside Ray, so an actor handle in an argument (the ``RayQueue``) is
-    still freed normally.
+    slow to pickle). The initializers receive the refs nested in ``_ForwardedArguments``, so they stay unresolved
+    there; each worker's ``.remote()`` call passes them at the top level, and Ray resolves them before the worker's
+    ``__init__`` runs. Each initializer holds the refs for the life of the worker group, as a borrower in Ray's
+    reference counting, which keeps the objects alive for ``recreate_worker`` too, so the driver need not keep
+    them. ``ray.put`` pickles inside Ray, so an actor handle in an argument (the ``RayQueue``) is still freed
+    normally.
     """
 
     def share(value: Any) -> Any:
-        # ray.put rejects an ObjectRef; pass it as before and Ray resolves it.
+        # ray.put rejects an ObjectRef; pass it through as is.
         return value if isinstance(value, ray.ObjectRef) else ray.put(value)
 
     return (
@@ -123,7 +330,7 @@ def _check_dp_leader_worker_indices(
 
 
 def _get_initializer_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
-    """Build the environment needed to unpickle worker constructor arguments."""
+    """Build the environment an initializer needs to import the worker module and unpickle arguments."""
     initializer_env_vars = {
         key: env_vars[key] if key in env_vars else os.environ[key]
         for key in ("HF_HOME", "HF_MODULES_CACHE", "PYTHONPATH")
@@ -234,6 +441,20 @@ class RayWorkerBuilder:
             self.ray_actor_class_fqn = ray_actor_class_fqn
             self.init_args = init_args
             self.init_kwargs = init_kwargs
+            if (
+                len(init_args) == 1
+                and isinstance(init_args[0], _ForwardedArguments)
+                and not init_kwargs
+            ):
+                self.init_args = init_args[0].args
+                self.init_kwargs = init_args[0].kwargs
+                # Nothing to unpickle, so the import starts as soon as the actor does.
+                importlib.import_module(ray_actor_class_fqn.rsplit(".", 1)[0])
+
+        def set_forwarded_arguments(self, forwarded: _ForwardedArguments) -> None:
+            """Give a prestarted initializer its workers' shared constructor arguments."""
+            self.init_args = forwarded.args
+            self.init_kwargs = forwarded.kwargs
 
         def create_worker(
             self,
@@ -543,6 +764,66 @@ class RayWorkerGroup:
             )
             self.dp_leader_worker_indices = dp_leader_worker_indices
 
+    @staticmethod
+    def _start_initializer_pool(
+        ray_actor_class_fqn: str,
+        runtime_env: dict[str, Any],
+        placement_groups: list[PlacementGroup],
+        bundle_indices_list: list[tuple[int, list[int]]],
+        forwarded: _ForwardedArguments,
+    ) -> dict[int, ray.actor.ActorHandle]:
+        """One initializer per pg_idx, on the node of that pg_idx's first bundle.
+
+        Pooling per node instead of per worker reduces GCS actor registrations
+        from N_workers to N_nodes. All workers on a node share the same
+        py_executable, so the initializer only needs that in its runtime_env;
+        per-worker env_vars are passed through create_worker(). The constructor
+        arguments go into the object store once and reach each worker as
+        references that the worker resolves; the initializer never unpickles them.
+
+        Takes over the initializers prestart_worker_initializers started for these
+        placement groups when they were started for this worker class with the
+        same runtime_env, kills the other prestarted ones, and starts the rest.
+        """
+        prestarted = _take_prestarted_initializers(placement_groups)
+        adopted = 0
+        unmatched: dict[str, int] = {}
+        first_bundle: dict[int, int] = {}
+        for pg_idx, local_bundle_indices in bundle_indices_list:
+            first_bundle.setdefault(pg_idx, local_bundle_indices[0])
+        pool: dict[int, ray.actor.ActorHandle] = {}
+        for pg_idx, bundle_idx in first_bundle.items():
+            per_node_pgs = len(placement_groups) > 1
+            pg = placement_groups[pg_idx] if per_node_pgs else placement_groups[0]
+            entry = prestarted.pop(pg.id.hex(), None) if per_node_pgs else None
+            if entry is not None:
+                mismatch = _prestart_mismatch(entry, ray_actor_class_fqn, runtime_env)
+                if mismatch is None:
+                    pool[pg_idx] = entry.handle
+                    pool[pg_idx].set_forwarded_arguments.remote(forwarded)
+                    adopted += 1
+                    continue
+                unmatched[mismatch] = unmatched.get(mismatch, 0) + 1
+                ray.kill(entry.handle)
+            pool[pg_idx] = _start_initializer(
+                ray_actor_class_fqn, runtime_env, pg, bundle_idx, forwarded
+            )
+        for entry in prestarted.values():
+            ray.kill(entry.handle)
+        if adopted:
+            print(
+                f"  ✓ {ray_actor_class_fqn.rsplit('.', 1)[-1]}: took over {adopted} "
+                "prestarted initializer(s)",
+                flush=True,
+            )
+        for mismatch, count in unmatched.items():
+            print(
+                f"  ⚠ {ray_actor_class_fqn.rsplit('.', 1)[-1]}: killed {count} prestarted "
+                f"initializer(s) started with a different {mismatch}; started new ones",
+                flush=True,
+            )
+        return pool
+
     def get_dp_leader_worker_idx(self, dp_shard_idx: int) -> int:
         """Returns the index of the primary worker for a given data parallel shard."""
         if not 0 <= dp_shard_idx < len(self.dp_leader_worker_indices):
@@ -571,26 +852,17 @@ class RayWorkerGroup:
             self.cluster.get_master_address_and_port()
         )
 
+        # A copy: the caller's dict (or the shared default) must not collect os.environ.
+        env_vars = dict(env_vars)
         # Update env_vars with the current environment variables
         for k, v in os.environ.items():
             if k not in env_vars:
                 env_vars[k] = v
 
         # Get the python environment for the actor
-        actor_python_env = get_actor_python_env(
+        py_executable = _resolve_py_executable(
             remote_worker_builder.ray_actor_class_fqn
         )
-        if actor_python_env.startswith("uv"):
-            # If the py_executable begins with uv it signals that we need to create a
-            #  local venv first and then replace the py_executable with the local venv's python.
-            #  The directory the venv will be created in is controlled by the env var
-            #  NEMO_RL_VENV_DIR and defaults to $GIT_ROOT/venvs/.
-            py_executable = create_local_venv_on_each_node(
-                py_executable=actor_python_env,
-                venv_name=remote_worker_builder.ray_actor_class_fqn,
-            )
-        else:
-            py_executable = actor_python_env
         # Resolved interpreter for this group's workers, kept so sidecar actors
         # that must import the same packages (e.g. the TRT-LLM disagg server)
         # can join the venv instead of landing in the driver's environment.
@@ -619,39 +891,20 @@ class RayWorkerGroup:
         available_addresses = [addr for addr, _ in addr_port_results]
         available_ports = [port for _, port in addr_port_results]
 
-        # Pool one IsolatedWorkerInitializer per unique pg_idx instead of one
-        # per worker. All workers on a node share the same py_executable, so
-        # the initializer mostly needs only that in its runtime_env — per-worker
-        # env_vars are passed through create_worker(). This reduces GCS actor
-        # registrations from N_workers to N_nodes. The initializer does unpickle
-        # constructor arguments before it can create the real worker, so the
-        # import-related variables that trust_remote_code classes need to
-        # resolve their generated modules have to travel with it.
-        unique_pg_indices = sorted({pg_idx for pg_idx, _ in bundle_indices_list})
-        initializer_env_vars = _get_initializer_env_vars(env_vars)
-        initializer_runtime_env = {}
-        if py_executable != sys.executable:
-            initializer_runtime_env["py_executable"] = py_executable
-        if initializer_env_vars:
-            initializer_runtime_env["env_vars"] = initializer_env_vars
-        self._initializer_pool: dict[int, ray.actor.ActorHandle] = {}
-        # Put in the object store once for all initializers instead of pickled once per initializer.
+        # One IsolatedWorkerInitializer per pg_idx; see _start_initializer_pool.
+        initializer_runtime_env = _initializer_runtime_env(py_executable, env_vars)
         initializer_args, initializer_kwargs = _share_arguments(
             remote_worker_builder.args, remote_worker_builder.kwargs
         )
-        for pg_idx in unique_pg_indices:
-            # num_cpus=0 so the initializer doesn't consume a CPU slot — it
-            # sits idle after creating workers and only exists for GC lifetime.
-            self._initializer_pool[pg_idx] = (
-                RayWorkerBuilder.IsolatedWorkerInitializer.options(  # type: ignore
-                    num_cpus=0,
-                    runtime_env=initializer_runtime_env,
-                ).remote(
-                    remote_worker_builder.ray_actor_class_fqn,
-                    *initializer_args,
-                    **initializer_kwargs,
-                )
+        self._initializer_pool: dict[int, ray.actor.ActorHandle] = (
+            self._start_initializer_pool(
+                remote_worker_builder.ray_actor_class_fqn,
+                initializer_runtime_env,
+                placement_groups,
+                bundle_indices_list,
+                _ForwardedArguments(initializer_args, initializer_kwargs),
             )
+        )
 
         for group_idx, (pg_idx, local_bundle_indices) in enumerate(bundle_indices_list):
             current_group = []

@@ -174,6 +174,25 @@ def resolve_policy_worker_cls(default_cls: str, config: dict) -> str:
     return POLICY_WORKER_OVERRIDES.get(default_cls, default_cls)
 
 
+def resolve_policy_worker_fqn(
+    config: dict, *, megatron_enabled: bool, extension_fqn: Optional[str]
+) -> str:
+    """Return the FQN of the worker class ``Policy`` builds for ``config``.
+
+    The worker extension class when one is set, otherwise the backend's worker,
+    quantized when ``quant_cfg`` is set. Callers that start work for the policy's
+    workers ahead of ``Policy`` (initializer prestart) must key it by this name.
+    """
+    if extension_fqn is not None:
+        return extension_fqn
+    return resolve_policy_worker_cls(
+        "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker"
+        if megatron_enabled
+        else "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker",
+        config,
+    )
+
+
 def validate_fp32_lm_head_config(
     config: "PolicyConfig",
     *,
