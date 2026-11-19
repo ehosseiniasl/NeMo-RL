@@ -674,6 +674,13 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 )
             else:
                 await asyncio.to_thread(self._checkpointer.finalize_pending)
+                # A step may have started committing during the wait; its train
+                # step and trainer version disagree until the version is published.
+                if self._optimizer_commit_in_progress:
+                    return RolloutCheckpointSaveResult(
+                        saved=False,
+                        reason="optimizer_commit_in_progress",
+                    )
                 anchor = await self._resolve_anchor()
                 if anchor is None:
                     return RolloutCheckpointSaveResult(

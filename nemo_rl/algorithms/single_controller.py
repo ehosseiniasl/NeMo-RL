@@ -3730,18 +3730,21 @@ class SingleControllerActor:
                         )
                     self._train_data_dump_receipts = []
 
-                if not early_refit_done:
-                    self._trainer_version += 1
+                # _trainer_version advances in the refit block below
+                # (_publish_trainer_version); the early refit already advanced it.
                 self._train_steps += 1
                 self._rollout_trace.emit(
                     "step_trained",
                     step=self._train_steps,
-                    trainer_version=self._trainer_version,
+                    # The version this step publishes. _trainer_version has not
+                    # advanced yet, except after an early refit.
+                    trainer_version=version_during_step + 1,
                     # The policy version the optimizer step updated.
                     trained_version=version_during_step,
                     group_ids=sorted(step_finalizer_group_ids),
                 )
-                self._rollout_snapshots.end_optimizer_commit()
+                if early_refit_done:
+                    self._rollout_snapshots.end_optimizer_commit()
                 dropped_prompt_groups = self._rollout_runtime.batch_shortfall.get(
                     version_during_step, 0
                 )
@@ -3819,6 +3822,7 @@ class SingleControllerActor:
                             pass
                         with self._timer.time("offload_before_refit"):
                             await asyncio.to_thread(self._trainer.offload_before_refit)
+                        self._publish_trainer_version()
                     else:
                         # The refit has to stage weights into a packed broadcast
                         # buffer on a rank that just finished a training step, so
@@ -3828,6 +3832,9 @@ class SingleControllerActor:
                         # offload_optimizer_for_refit.
                         with self._timer.time("offload_before_refit"):
                             await asyncio.to_thread(self._trainer.offload_before_refit)
+                        # The refit stamps vLLM with this version, so it must advance
+                        # before _sync_weights.
+                        self._publish_trainer_version()
                         # Named to match async GRPO's refit phase: training cannot
                         # proceed and generation is serving stale weights, so the
                         # same seconds are idle on both fleets.
@@ -3843,6 +3850,8 @@ class SingleControllerActor:
                             aborted_stale_inflight_groups = await self._sync_weights(
                                 calibration_data=calibration_data,
                             )
+                elif not early_refit_done:
+                    self._publish_trainer_version()
                 if not early_refit_done:
                     self._retune_lookahead_versions()
                     self._rollout_manager.set_weight_version(self._trainer_version)
@@ -5568,6 +5577,17 @@ class SingleControllerActor:
             self._train_data_dump_receipts.append(outcome.train_data_dump_receipt)
 
     # ── utility helpers ────────────────────────────────────────────────────
+
+    def _publish_trainer_version(self) -> None:
+        """Advance the trainer version and end the optimizer commit.
+
+        On a refit step, call after ``offload_before_refit`` and before
+        ``_sync_weights``: the sampler gate admits the next batch by this
+        version, so advancing it before the park adds a version of lag.
+        """
+        self._trainer_version += 1
+        self._rollout_snapshots.end_optimizer_commit()
+
     def _retune_lookahead_versions(self) -> None:
         """Widen the sampler's lookahead while the policy is frozen, then shrink it back.
 

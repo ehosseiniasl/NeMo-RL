@@ -255,6 +255,7 @@ def test_the_controller_traces_steps_weight_syncs_and_checkpoints(
     events = _events(path)
     steps = [event for event in events if event["event"] == "step_trained"]
     assert [event["step"] for event in steps] == [1, 2, 3, 4]
+    assert [event["trainer_version"] for event in steps] == [1, 2, 3, 4]
     assert all(isinstance(event["group_ids"], list) for event in steps)
     synced = [event for event in events if event["event"] == "weights_synced"]
     assert [event["weight_version"] for event in synced] == [1, 2, 3, 4]
