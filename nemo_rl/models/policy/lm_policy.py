@@ -67,7 +67,7 @@ from nemo_rl.models.policy.interfaces import (
 from nemo_rl.models.policy.utils import (
     DETERMINISTIC_ENV_VARS,
     aggregate_per_sample_handles,
-    resolve_policy_worker_cls,
+    resolve_policy_worker_fqn,
     validate_fp32_lm_head_config,
     validate_lora_refit_policy_config,
 )
@@ -363,10 +363,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                     "checkpoint-engine transport ('nixl' / 'module:ClassName')."
                 )
         if megatron_enabled:
-            worker_builder_cls_fqn = resolve_policy_worker_cls(
-                "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker",
-                config,
-            )
             tp_size = config["megatron_cfg"]["tensor_model_parallel_size"]
             pp_size = config["megatron_cfg"]["pipeline_model_parallel_size"]
             cp_size = config["megatron_cfg"]["context_parallel_size"]
@@ -392,10 +388,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         else:
             # automodel_enabled is guaranteed here: both-enabled and
             # neither-enabled are already rejected above.
-            worker_builder_cls_fqn = resolve_policy_worker_cls(
-                "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker",
-                config,
-            )
             if "TORCH_CUDA_ARCH_LIST" not in os.environ:
                 warnings.warn(
                     "TORCH_CUDA_ARCH_LIST is not set. This is needed if using DeepEP in AutomodelPolicyWorker. This variable is set in our container, but "
@@ -409,12 +401,17 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             if config["automodel_cfg"].get("deterministic"):
                 env_vars = {**(env_vars or {}), **DETERMINISTIC_ENV_VARS}
 
-        # If a worker extension class is provided, use it instead of the default worker builder class
+        # A worker extension class, if provided, replaces the default worker builder class.
+        worker_builder_cls_fqn = resolve_policy_worker_fqn(
+            config, megatron_enabled=megatron_enabled, extension_fqn=extension_fqn
+        )
         if extension_fqn is not None:
-            print(
-                f"Using worker extension class: {extension_fqn}, please make sure it is a subclass of {worker_builder_cls_fqn}."
+            base_worker_cls_fqn = resolve_policy_worker_fqn(
+                config, megatron_enabled=megatron_enabled, extension_fqn=None
             )
-            worker_builder_cls_fqn = extension_fqn
+            print(
+                f"Using worker extension class: {extension_fqn}, please make sure it is a subclass of {base_worker_cls_fqn}."
+            )
 
         # Validate world_size compatibility with parallelism configuration
         model_parallel_size = pp_size * cp_size * tp_size * gtp_size

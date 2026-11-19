@@ -12,13 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import os
 import sys
 import threading
+import time
+import uuid
+from collections.abc import Iterable
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 import ray
 
+import nemo_rl.distributed.worker_groups as worker_groups_module
 from nemo_rl.distributed.batched_data_dict import SlicedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.ray_actor_environment_registry import (
@@ -33,6 +40,7 @@ from nemo_rl.distributed.worker_groups import (
     _check_dp_leader_worker_indices,
     _get_initializer_env_vars,
     _inline_or_put,
+    prestart_worker_initializers,
 )
 
 
@@ -1484,3 +1492,242 @@ def test_large_init_args_reach_every_worker_through_the_object_store(
             assert kwargs["small"] == 1
     finally:
         worker_group.shutdown(force=True)
+
+
+class _RecordsWhereItIsUnpickled:
+    """Appends the pid of every process that unpickles it to a file."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        with open(self.path, "a") as f:
+            f.write(f"{os.getpid()}\n")
+
+
+def test_initializers_hand_arguments_to_workers_without_unpickling_them(
+    register_test_actor, virtual_cluster_4_bundles, tmp_path
+):
+    record = tmp_path / "unpickled_by"
+    builder = RayWorkerBuilder(
+        register_test_actor, tracked=_RecordsWhereItIsUnpickled(str(record))
+    )
+    worker_group = RayWorkerGroup(
+        cluster=virtual_cluster_4_bundles,
+        remote_worker_builder=builder,
+        workers_per_node=None,
+        sharding_annotations=NamedSharding(layout=[[0, 1], [2, 3]], names=["dp", "tp"]),
+    )
+    try:
+        worker_pids = set(ray.get([w.get_pid.remote() for w in worker_group.workers]))
+        unpickled_by = set(int(pid) for pid in record.read_text().split())
+    finally:
+        worker_group.shutdown(force=True)
+    assert unpickled_by == worker_pids
+
+
+def _prestarted_initializers(cluster: RayVirtualCluster) -> list[Any]:
+    """Wait for the prestart covering ``cluster`` and return its initializer handles."""
+    group_ids = {pg.id.hex() for pg in cluster.get_placement_groups()}
+    (prestart,) = [
+        p for p in worker_groups_module.G_PRESTARTS if p.placement_group_ids & group_ids
+    ]
+    assert prestart.done.wait(60)
+    return [entry.handle for entry in prestart.initializers.values()]
+
+
+def _ids(handles: Iterable[Any]) -> set[str]:
+    return {handle._actor_id.hex() for handle in handles}
+
+
+def _wait_until_dead(handle: Any) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            ray.get(handle.__ray_ready__.remote(), timeout=10)
+        except ray.exceptions.RayActorError:
+            return
+        time.sleep(0.5)
+    pytest.fail(f"{handle} is still alive")
+
+
+def _build_worker_group(cluster: RayVirtualCluster, builder: RayWorkerBuilder):
+    return RayWorkerGroup(
+        cluster=cluster,
+        remote_worker_builder=builder,
+        workers_per_node=None,
+        sharding_annotations=NamedSharding(layout=[[0, 1], [2, 3]], names=["dp", "tp"]),
+    )
+
+
+def test_worker_group_takes_over_prestarted_initializers(
+    register_test_actor, virtual_cluster_4_bundles
+):
+    prestart_worker_initializers(
+        virtual_cluster_4_bundles, register_test_actor, env_vars={}
+    )
+    prestarted = _prestarted_initializers(virtual_cluster_4_bundles)
+    assert len(prestarted) == 2
+
+    worker_group = _build_worker_group(
+        virtual_cluster_4_bundles, RayWorkerBuilder(register_test_actor, 7, k="v")
+    )
+    try:
+        assert _ids(worker_group._initializer_pool.values()) == _ids(prestarted)
+        assert not worker_groups_module.G_PRESTARTS
+        for worker in worker_group.workers:
+            args, kwargs = ray.get(worker.get_init_args_kwargs.remote())
+            assert args == (7,)
+            assert kwargs["k"] == "v"
+    finally:
+        worker_group.shutdown(force=True)
+
+
+@pytest.mark.parametrize("mismatch", ["runtime_env", "worker_class"])
+def test_unmatched_prestarted_initializers_are_killed_not_adopted(
+    register_test_actor,
+    register_precedence_actor,
+    virtual_cluster_4_bundles,
+    monkeypatch,
+    capsys,
+    mismatch: str,
+):
+    prestart_fqn = register_test_actor
+    if mismatch == "runtime_env":
+        monkeypatch.setenv("HF_MODULES_CACHE", "/prestart/modules")
+    else:
+        prestart_fqn = register_precedence_actor
+    prestart_worker_initializers(virtual_cluster_4_bundles, prestart_fqn, env_vars={})
+    prestarted = _prestarted_initializers(virtual_cluster_4_bundles)
+    assert len(prestarted) == 2
+    monkeypatch.setenv("HF_MODULES_CACHE", "/worker_group/modules")
+
+    worker_group = _build_worker_group(
+        virtual_cluster_4_bundles, RayWorkerBuilder(register_test_actor)
+    )
+    try:
+        assert len(worker_group.workers) == 4
+        assert _ids(worker_group._initializer_pool.values()).isdisjoint(
+            _ids(prestarted)
+        )
+        assert not worker_groups_module.G_PRESTARTS
+        for handle in prestarted:
+            _wait_until_dead(handle)
+    finally:
+        worker_group.shutdown(force=True)
+    expected = (
+        "different runtime_env (HF_MODULES_CACHE"
+        if mismatch == "runtime_env"
+        else "different worker class"
+    )
+    assert f"killed 2 prestarted initializer(s) started with a {expected}" in (
+        capsys.readouterr().out
+    )
+
+
+def test_prestarted_initializers_on_unused_placement_groups_are_killed(
+    register_test_actor, virtual_cluster_4_bundles
+):
+    prestart_worker_initializers(
+        virtual_cluster_4_bundles, register_test_actor, env_vars={}
+    )
+    prestarted = _prestarted_initializers(virtual_cluster_4_bundles)
+    assert len(prestarted) == 2
+
+    # Both workers on the first placement group: the second one's initializer is unused.
+    worker_group = RayWorkerGroup(
+        cluster=virtual_cluster_4_bundles,
+        remote_worker_builder=RayWorkerBuilder(register_test_actor),
+        bundle_indices_list=[(0, [0]), (0, [1])],
+        sharding_annotations=NamedSharding(layout=[0, 1], names=["data"]),
+    )
+    try:
+        adopted = _ids(worker_group._initializer_pool.values())
+        assert len(adopted) == 1 and adopted < _ids(prestarted)
+        for handle in prestarted:
+            if handle._actor_id.hex() not in adopted:
+                _wait_until_dead(handle)
+    finally:
+        worker_group.shutdown(force=True)
+
+
+def test_prestarted_initializers_import_the_worker_module_before_workers_are_requested(
+    virtual_cluster_4_bundles, tmp_path, monkeypatch
+):
+    record = tmp_path / "imported_by"
+    module = f"nrl_prestart_probe_{uuid.uuid4().hex}"
+    (tmp_path / f"{module}.py").write_text(
+        "import os\n"
+        f"with open({str(record)!r}, 'a') as record:\n"
+        "    record.write(f'{os.getpid()}\\n')\n"
+        "class ProbeWorker:\n"
+        "    pass\n"
+    )
+    actor_fqn = f"{module}.ProbeWorker"
+    monkeypatch.setitem(ACTOR_ENVIRONMENT_REGISTRY, actor_fqn, PY_EXECUTABLES.SYSTEM)
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(filter(None, [str(tmp_path), os.environ.get("PYTHONPATH")])),
+    )
+
+    prestart_worker_initializers(virtual_cluster_4_bundles, actor_fqn, env_vars={})
+    prestarted = _prestarted_initializers(virtual_cluster_4_bundles)
+    try:
+        assert len(prestarted) == 2
+        deadline = time.monotonic() + 60
+        importers: set[str] = set()
+        while len(importers) < 2 and time.monotonic() < deadline:
+            if record.exists():
+                importers = set(record.read_text().split())
+            time.sleep(0.5)
+        assert len(importers) == 2, (
+            f"initializers that imported the module: {importers}"
+        )
+    finally:
+        taken = worker_groups_module._take_prestarted_initializers(
+            virtual_cluster_4_bundles.get_placement_groups()
+        )
+        for entry in taken.values():
+            ray.kill(entry.handle)
+
+
+def test_recreate_worker_replays_the_forwarded_arguments(
+    register_test_actor, virtual_cluster_4_bundles
+):
+    big_arg = b"a" * (2 << 20)
+    worker_group = _build_worker_group(
+        virtual_cluster_4_bundles, RayWorkerBuilder(register_test_actor, big_arg, k="v")
+    )
+    try:
+        # The driver holds no ref to the shared arguments; the initializers do.
+        gc.collect()
+        replacement = worker_group.recreate_worker(0)
+        args, kwargs = ray.get(replacement.get_init_args_kwargs.remote())
+        assert args == (big_arg,)
+        assert kwargs["k"] == "v"
+    finally:
+        worker_group.shutdown(force=True)
+
+
+def test_an_initializer_prestarted_after_its_group_took_over_is_killed():
+    prestart = worker_groups_module._Prestart(frozenset({"pg"}), closed=True)
+    handle = MagicMock(name="late_initializer")
+    with patch.object(worker_groups_module.ray, "kill") as kill:
+        worker_groups_module._register_prestarted_initializer(
+            prestart,
+            "pg",
+            worker_groups_module._PrestartedInitializer("fqn", "env", handle),
+        )
+    kill.assert_called_once_with(handle)
+    assert not prestart.initializers
+
+
+def test_prestart_can_be_turned_off(
+    register_test_actor, virtual_cluster_4_bundles, monkeypatch
+):
+    monkeypatch.setenv("NRL_INITIALIZER_PRESTART", "0")
+    prestart_worker_initializers(
+        virtual_cluster_4_bundles, register_test_actor, env_vars={}
+    )
+    assert not worker_groups_module.G_PRESTARTS

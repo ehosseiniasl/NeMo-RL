@@ -100,6 +100,7 @@ from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
+from nemo_rl.models.policy.utils import resolve_policy_worker_fqn
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import (
     load_config,
@@ -2190,6 +2191,105 @@ class TestSetup:
 
         assert events[0] == "reserve_train"
         train_cluster.get_placement_groups.assert_called_once_with()
+
+    @staticmethod
+    def _topology_constrained_config(
+        *,
+        colocated: bool = False,
+        segment_size: Optional[int] = 1,
+        megatron: bool = True,
+    ) -> MasterConfig:
+        # SC runs colocated generation only on the Megatron backend.
+        mc = _make_master_config(
+            colocated=colocated,
+            backend="megatron" if colocated else "vllm",
+            megatron_enabled=megatron,
+        )
+        mc.cluster = ClusterConfig(
+            num_nodes=2, gpus_per_node=8, segment_size=segment_size
+        )
+        mc.policy["generation"]["colocated"]["resources"] = {
+            "gpus_per_node": 4,
+            "num_nodes": 1,
+        }
+        return mc
+
+    @pytest.mark.parametrize(
+        ("policy_overrides", "expected_fqn"),
+        [
+            (
+                {},
+                "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker",
+            ),
+            (
+                {"quant_cfg": {"quant_cfg": "FP8_DEFAULT_CFG"}},
+                "nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker."
+                "MegatronQuantPolicyWorker",
+            ),
+            (
+                {"worker_extension_cls_fqn": "research.project.ExtendedPolicyWorker"},
+                "research.project.ExtendedPolicyWorker",
+            ),
+        ],
+        ids=["plain", "quant_cfg", "worker_extension"],
+    )
+    def test_prestarts_initializers_for_the_worker_class_the_policy_builds(
+        self, patched_factories, policy_overrides: dict, expected_fqn: str
+    ):
+        """The prestart is adopted only under the FQN the policy's worker group
+        uses, so the call site must pass the same class Policy resolves."""
+        mc = self._topology_constrained_config()
+        mc.policy.update(policy_overrides)
+        train_cluster = patched_factories["_build_clusters"].return_value[0]
+
+        with patch.object(sc_setup_mod, "prestart_worker_initializers") as prestart:
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        prestart.assert_called_once_with(train_cluster, expected_fqn, env_vars={})
+        assert expected_fqn == resolve_policy_worker_fqn(
+            mc.policy,
+            megatron_enabled=True,
+            extension_fqn=policy_overrides.get("worker_extension_cls_fqn"),
+        )
+
+    def test_prestart_gets_the_env_vars_of_the_policy_worker_group(
+        self, patched_factories
+    ):
+        """The worker group adopts only initializers started with its own runtime_env,
+        which includes HF_HOME, HF_MODULES_CACHE and PYTHONPATH from these env_vars."""
+        mc = self._topology_constrained_config()
+        mc.policy["megatron_cfg"]["env_vars"] = {"HF_MODULES_CACHE": "/hf/modules"}
+
+        with patch.object(sc_setup_mod, "prestart_worker_initializers") as prestart:
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert prestart.call_args.kwargs["env_vars"] == {
+            "HF_MODULES_CACHE": "/hf/modules"
+        }
+
+    @pytest.mark.parametrize(
+        ("colocated", "segment_size", "megatron"),
+        [(True, 1, True), (False, None, True), (False, 1, False)],
+        ids=["colocated", "no_segment_size", "not_megatron"],
+    )
+    def test_no_prestart_without_early_per_node_training_placement_groups(
+        self, patched_factories, colocated: bool, segment_size, megatron: bool
+    ):
+        mc = self._topology_constrained_config(
+            colocated=colocated, segment_size=segment_size, megatron=megatron
+        )
+
+        with contextlib.ExitStack() as stack:
+            prestart = stack.enter_context(
+                patch.object(sc_setup_mod, "prestart_worker_initializers")
+            )
+            if colocated:
+                # Colocated Megatron generation wraps the trainer's own workers.
+                stack.enter_context(patch.object(sc_setup_mod, "MegatronGeneration"))
+                stack.enter_context(patch.object(sc_setup_mod, "ray"))
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        prestart.assert_not_called()
 
     def test_effort_levels_reach_the_rollout_manager(self, patched_factories):
         """env.nemo_gym.effort_levels is resolved into RolloutManager's kwarg.

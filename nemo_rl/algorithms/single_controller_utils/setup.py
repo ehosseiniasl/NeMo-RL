@@ -121,6 +121,7 @@ from nemo_rl.distributed.virtual_cluster import (
     prepare_segment_topology,
     reserve_disjoint_clusters,
 )
+from nemo_rl.distributed.worker_groups import prestart_worker_initializers
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     NemoGymShardSet,
@@ -162,7 +163,10 @@ from nemo_rl.models.megatron.router_replay import (
 )
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
-from nemo_rl.models.policy.utils import configure_lora_refit
+from nemo_rl.models.policy.utils import (
+    configure_lora_refit,
+    resolve_policy_worker_fqn,
+)
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.utils.checkpoint import (
     CheckpointManager,
@@ -1862,6 +1866,19 @@ def setup_single_controller(
         reserve_disjoint_clusters(train_cluster, value_cluster)
     elif not colocated and segment_size is not None:
         train_cluster.get_placement_groups()
+        if "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]:
+            # The trainer's Policy gets no worker_extension_cls_fqn argument here,
+            # so the config key is the only extension source.
+            prestart_worker_initializers(
+                train_cluster,
+                resolve_policy_worker_fqn(
+                    policy_config,
+                    megatron_enabled=True,
+                    extension_fqn=policy_config.get("worker_extension_cls_fqn"),
+                ),
+                # The same env_vars Policy gives its Megatron worker group.
+                env_vars=dict(policy_config["megatron_cfg"].get("env_vars") or {}),
+            )
 
     # Claim teacher placement groups before deferred generation starts NeMo-Gym,
     # whose resource servers may otherwise opportunistically consume those GPUs.
