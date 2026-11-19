@@ -46,6 +46,7 @@ from typing import Any, Optional
 import ray
 
 from nemo_rl.models.generation.megatron.config import merged_inference_megatron_cfg
+from nemo_rl.models.megatron.mimo import resolve_mimo_sft_config
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 from nemo_rl.weight_sync.membership import (
@@ -54,6 +55,7 @@ from nemo_rl.weight_sync.membership import (
     should_rebuild,
 )
 from nemo_rl.weight_sync.nccl_reshard_utils import (
+    build_bulk_group_layout,
     check_trtllm_nccl_reshard_bulk_params,
     make_nccl_reshard_refit_info_wire_safe,
 )
@@ -215,6 +217,19 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
             f"{backend!r}."
         )
 
+    def _bulk_source_ranks(self, train_world_size: int) -> range:
+        """Trainer ranks whose weights take the bulk reshard.
+
+        A MIMO trainer hosts the language model on some ranks and the encoder on
+        the rest. Only the language ranks hold bulk (FFN and expert) weights, and
+        ``_train_parallelism`` describes the language module, so the bulk groups
+        and the plan cover the language ranks alone. The encoder ranks send every
+        weight through the misc broadcast over ``model_update_group``.
+        """
+        if resolve_mimo_sft_config(self._policy.cfg) is None:
+            return range(train_world_size)
+        return self._policy.mimo_language_ranks()
+
     def sync_weights(
         self,
         *,
@@ -342,12 +357,12 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
         futures_inference = self._generation.rebuild_collective(membership, ip, port)
         ray.get(futures_train + futures_inference)
 
-        # Build per-layout/stage bulk groups; finish bulk before misc to avoid communicator deadlocks.
+        # Build per-layout/stage bulk groups, each spanning that stage's bulk-source
+        # train ranks + the layout's gen ranks; finish bulk before misc to avoid
+        # communicator deadlocks.
         pp_size = train_parallelism["pp_size"]
         train_gpus_per_node = self._train_cluster.num_gpus_per_node
-        train_ranks_per_stage = train_world_size // pp_size
-        pp_stages = [r // train_ranks_per_stage for r in range(train_world_size)]
-        ranks_in_group = [r % train_ranks_per_stage for r in range(train_world_size)]
+        bulk_source_ranks = self._bulk_source_ranks(train_world_size)
         layouts = self._gen_layouts()
         layout_worlds = [
             inference_world_size
@@ -363,12 +378,19 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
         for layout_index, (layout, layout_world) in enumerate(
             zip(layouts, layout_worlds)
         ):
-            sub_world_size = train_ranks_per_stage + layout_world
-            # An IP and free port for each stage's group (one when non-PP).
+            bulk_layout = build_bulk_group_layout(
+                train_world_size=train_world_size,
+                source_ranks=bulk_source_ranks,
+                pp_size=pp_size,
+                inference_world_size=layout_world,
+            )
+            sub_world_size = bulk_layout.sub_world_size
+            # An IP and free port for each stage's group (one when non-PP), on the
+            # node of the trainer rank that is the group's rank 0.
             pp_ips: list[str] = []
             pp_ports: list[int] = []
-            for stage in range(pp_size):
-                node_idx = stage * train_ranks_per_stage // train_gpus_per_node
+            for stage_leader in bulk_layout.stage_leaders:
+                node_idx = stage_leader // train_gpus_per_node
                 stage_ip, stage_port = (
                     self._train_cluster.get_available_address_and_port(
                         pg_idx=node_idx, bundle_idx=0
@@ -379,16 +401,18 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
             print(
                 f"nccl_reshard bulk comm group IPs/ports (layout {layout_index}"
                 f"{' ' + layout['role'] if 'role' in layout else ''}, {pp_size} stage(s), "
-                f"sub_world_size {sub_world_size}): {list(zip(pp_ips, pp_ports))}",
+                f"sub_world_size {sub_world_size}, "
+                f"train ranks [{bulk_source_ranks.start}, {bulk_source_ranks.stop})): "
+                f"{list(zip(pp_ips, pp_ports))}",
                 flush=True,
             )
             futures_train = self._policy.init_nccl_reshard_comm_group(
                 pp_ips=pp_ips,
                 pp_ports=pp_ports,
                 pp_size=pp_size,
-                pp_stages=pp_stages,
+                pp_stages=bulk_layout.pp_stages,
                 sub_world_size=sub_world_size,
-                ranks_in_group=ranks_in_group,
+                ranks_in_group=bulk_layout.ranks_in_group,
                 layout_index=layout_index,
             )
             futures_inference = self._generation.rebuild_nccl_reshard_comm_group(
@@ -396,7 +420,7 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
                 pp_ips=pp_ips,
                 pp_ports=pp_ports,
                 pp_size=pp_size,
-                train_ranks_per_stage=train_ranks_per_stage,
+                train_ranks_per_stage=bulk_layout.train_ranks_per_stage,
                 sub_world_size=sub_world_size,
                 layout_index=layout_index,
             )
@@ -413,7 +437,7 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
             nccl_reshard_refit_info = self._policy.prepare_nccl_reshard_refit_info(
                 train_parallelism,
                 gen_parallelism,
-                train_world_size,
+                len(bulk_source_ranks),
                 layout_world,
                 layout_index=layout_index,
             )

@@ -1020,6 +1020,63 @@ class TestNcclReshardWeightSynchronizer:
                 for placement in p["src_placements"] + p["dst_placements"]:
                     assert isinstance(placement, dict)
 
+    @patch("nemo_rl.weight_sync.nccl_reshard_weight_synchronizer.ray")
+    def test_init_communicator_keeps_mimo_encoder_ranks_out_of_the_bulk(self, mock_ray):
+        # A 12-rank MIMO trainer: 8 language ranks (EP8), then 4 encoder ranks.
+        language_ranks = range(0, 8)
+        mock_ray.get.return_value = [True]
+        policy = _mock_policy(
+            cfg={
+                "megatron_cfg": {
+                    "tensor_model_parallel_size": 1,
+                    "expert_model_parallel_size": 8,
+                    "pipeline_model_parallel_size": 1,
+                    "mimo": {"parallelism": {"module_parallelisms": {}}},
+                },
+                "generation": {
+                    "backend": "vllm",
+                    "vllm_cfg": {"tensor_parallel_size": 2},
+                },
+            },
+        )
+        policy.mimo_language_ranks.return_value = language_ranks
+        policy.init_nccl_reshard_comm_group.return_value = [MagicMock()]
+        policy.prepare_nccl_reshard_refit_info.return_value = {"per_layer_params": {}}
+        gen = _mock_generation(cfg={"backend": "vllm"})
+        gen.worker_group.dp_size = 2
+        gen.worker_group.workers = [MagicMock() for _ in range(4)]
+        train_cluster = _mock_cluster(world_size=12)
+        train_cluster.num_gpus_per_node = 4
+        train_cluster.get_available_address_and_port.return_value = (
+            "10.0.0.1",
+            12345,
+        )
+
+        NcclReshardWeightSynchronizer(
+            policy, gen, train_cluster, _mock_cluster(world_size=4)
+        ).init_communicator()
+
+        # The misc broadcast still spans every trainer rank.
+        assert policy.init_collective.call_args.kwargs["train_world_size"] == 12
+        bulk = policy.init_nccl_reshard_comm_group.call_args.kwargs
+        assert bulk["sub_world_size"] == 8 + 4
+        assert bulk["pp_stages"] == [
+            0 if rank in language_ranks else None for rank in range(12)
+        ]
+        assert bulk["ranks_in_group"] == [
+            rank - language_ranks.start if rank in language_ranks else None
+            for rank in range(12)
+        ]
+        # The rendezvous runs on the node of the bulk group's rank 0.
+        train_cluster.get_available_address_and_port.assert_called_once_with(
+            pg_idx=language_ranks.start // 4, bundle_idx=0
+        )
+        gen_bulk = gen.rebuild_nccl_reshard_comm_group.call_args.kwargs
+        assert gen_bulk["train_ranks_per_stage"] == 8
+        assert gen_bulk["sub_world_size"] == 8 + 4
+        # The plan covers the language ranks only.
+        assert policy.prepare_nccl_reshard_refit_info.call_args.args[2:] == (8, 4)
+
     def test_shutdown_drops_the_generation_handle(self):
         sync = NcclReshardWeightSynchronizer(
             _mock_policy(),

@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 import numpy as np
@@ -339,6 +340,66 @@ def mimo_rank_to_lane(parallelism: Mapping[str, Any], *, world_size: int) -> lis
             "block does not cover the world."
         )
     return cast(list[int], lanes)
+
+
+@dataclass(frozen=True)
+class MimoRefitLayout:
+    """The order every MIMO trainer rank walks one refit stream in.
+
+    No MIMO rank exports the whole model: each hosts one module, while a refit
+    broadcast needs every member of its group to walk the same parameter
+    sequence. This is that sequence: each module's parameters in its exporter's
+    order, modules ordered by the first rank that hosts them.
+
+    Attributes:
+        param_info: Metadata of every parameter in the stream, keyed by HF name
+            and in stream order.
+        module_params: Each module's parameter names, in stream order.
+        module_owner: The first rank hosting each module.
+    """
+
+    param_info: dict[str, Any]
+    module_params: dict[str, list[str]]
+    module_owner: dict[str, int]
+
+
+def merge_mimo_refit_param_info(
+    gathered: Sequence[Optional[tuple[str, Mapping[str, Any]]]],
+) -> MimoRefitLayout:
+    """Merge per-rank ``(module_name, param_info)`` reports into one layout.
+
+    ``gathered`` is indexed by trainer rank. The first report of each module
+    wins, so the module rank 0 hosts comes first. ``None`` marks a rank that
+    did not report.
+
+    Raises:
+        RuntimeError: if two modules export the same parameter, so refit could
+            not tell which rank owns it.
+    """
+    param_info: dict[str, Any] = {}
+    module_params: dict[str, list[str]] = {}
+    module_owner: dict[str, int] = {}
+    for rank, entry in enumerate(gathered):
+        if entry is None:
+            continue
+        module_name, module_param_info = entry
+        if module_name in module_owner:
+            continue
+        module_owner[module_name] = rank
+        module_params[module_name] = list(module_param_info)
+        collisions = param_info.keys() & module_param_info.keys()
+        if collisions:
+            raise RuntimeError(
+                f"MIMO module {module_name!r} exports parameters another "
+                f"module already claimed, so refit cannot tell which rank "
+                f"owns them: {sorted(collisions)[:5]}"
+            )
+        param_info.update(module_param_info)
+    return MimoRefitLayout(
+        param_info=param_info,
+        module_params=module_params,
+        module_owner=module_owner,
+    )
 
 
 def _replica_size(module: Mapping[str, Any]) -> int:

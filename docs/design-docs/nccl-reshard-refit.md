@@ -21,6 +21,7 @@ At setup, `check_nccl_reshard_refit_support()` validates the configuration and r
 * **Megatron training backend** — `policy.megatron_cfg.enabled=true` (the Automodel training backend is not supported yet.).
 * **vLLM, Megatron or TensorRT-LLM generation backend** — `policy.generation.backend` must be `vllm`, `megatron` or `trtllm` (SGLang is not supported yet). TensorRT-LLM moves only routed MoE experts shard-to-shard, needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, `pipeline_parallel_size: 1`) on every engine role, and rejects models with dense MLP layers. Generation-side expert TP is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131).
 * Training-side Megatron supports expert tensor parallelism when the generation destination is Megatron. A vLLM or TensorRT-LLM destination still requires `expert_tensor_parallel_size: 1`. Custom PP layouts (`pipeline_model_parallel_layout`, virtual PP > 1, embedding/loss pipeline-split accounting) are not supported yet.
+* **GTP-sharded weights take the misc path** until the bulk path supports GTP, and GTP (`model_overrides.gtp_weight_remat_size` or `expert_gtp_weight_remat_size` > 1) requires training PP 1.
 * **Generation-side ETP with `inference_optimized` is pinned to 1.** Those MoE layers do not implement expert tensor parallelism and raise whenever the *resolved* ETP exceeds 1 — and an omitted ETP resolves to TP, not 1. So `merged_inference_megatron_cfg` pins generation-side `expert_tensor_parallel_size` to 1 for that transformer implementation, which is what lets generation-side TP > 1 work; the reshard then handles the train-ETP → gen-ETP=1 gather. Other transformer implementations retain their configured ETP. An explicitly requested generation-side ETP > 1 with `inference_optimized` is rejected by config key name rather than surfacing as a raw MCore assert at model build.
 * **Supported precisions** are listed in the table below.
 * Megatron generation accepts unquantized or supported Transformer Engine FP8 training parameter storage, including blockwise FP8 and MXFP8 with `fp8_param=true`.
@@ -146,6 +147,30 @@ Every training step (with in-flight weight updates, concurrently with generation
 After the bulk reshard completes, the misc parameters are transferred.
 This part is reusing the same code implementation as the conventional packed_tensor refit.
 Its representation is unchanged. Only source scale entries belonging to quantized bulk weights are removed; the receiver must retain its newly generated scales for those weights. This also keeps unrelated weight scales and KV-cache scales on their existing load path.
+
+### MIMO Trainers
+
+A MIMO trainer (`policy.megatron_cfg.mimo`) hosts the language model on some ranks and
+the encoder on the rest. Only the language ranks hold bulk weights:
+
+* The bulk groups and the training-side meshes cover the language ranks alone, the span
+  Bridge's finalized layout reports (`rank_offset`, `total_ranks`). Encoder ranks join no
+  bulk group, because xferdtensor needs every member to send on every call.
+* `model_update_group` still spans every trainer rank. The encoder weights ride the misc
+  broadcast after the language module's misc weights, in one merged `misc_meta`.
+* Before the bulk transfer, the encoder weights are staged onto rank 0 over the
+  trainer's default group, while only trainer ranks take part: no refit watchdog can
+  abort that group.
+* Rank 0 must host the language module, because generation receives rank 0's plan.
+  Config validation rejects a nonzero `language.rank_offset`.
+* At preparation, every rank's bulk/misc split is compared with its module's first rank.
+  A mismatch raises instead of hanging the first collective.
+* MIMO refit speed has only been measured on small 8-node runs, which do not reflect the
+  overhead at scale. On NT4 Nano MIMO GRPO (vLLM TP2, no vLLM EP), `weight_sync` took
+  2.88 s with this transport vs 2.52 s with `refit_transport=null`, and 2.87 vs 2.44 s
+  with `gtp_weight_remat_size: 2`. All four runs had a `token_mult_prob_error` of 1.03
+  over steps 2-5. Measure at your scale before switching an existing MIMO recipe to
+  this transport.
 
 Quantized destination handling stays in the bulk hooks.
 Megatron's packed collective imports, including `refit_transport=null` and misc weights, retain their existing destination `copy_` behavior. vLLM keeps its MXFP8 receiver hook separate from the blockwise FP8 hook, which uses the existing square-block FP8 quantizer. The MXFP8 hook passes BF16/FP16 receive buffers directly to its quantizer. For blockwise FP8, fused gate/up boundaries are block-aligned; the hook converts only those intermediate-dimension offsets from weight rows to scale rows, preserving any leading expert dimension.

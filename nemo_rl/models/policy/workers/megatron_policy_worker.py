@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 import ray
 import torch
+from megatron.bridge.models.conversion.gtp import _is_gtp_param
 from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
 from megatron.bridge.training.checkpointing import (
     is_empty_async_queue,
@@ -115,7 +116,11 @@ from nemo_rl.models.megatron.draft.step_state import (
 )
 from nemo_rl.models.megatron.hybridep import uses_hybridep_flex_dispatcher
 from nemo_rl.models.megatron.manual_gc import ManualGCMixin
-from nemo_rl.models.megatron.mimo import resolve_mimo_sft_config
+from nemo_rl.models.megatron.mimo import (
+    MimoRefitLayout,
+    merge_mimo_refit_param_info,
+    resolve_mimo_sft_config,
+)
 from nemo_rl.models.megatron.pipeline_parallel import (
     broadcast_loss_metrics_from_last_stage,
     broadcast_obj_from_pp_rank,
@@ -205,6 +210,8 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     build_nccl_reshard_refit_info,
     is_blockwise_fp8_param_storage,
     is_nccl_reshard_param,
+    mimo_nccl_reshard_module_owners,
+    nccl_reshard_metadata_digest,
 )
 
 TokenizerType = TypeVar("TokenizerType", bound=PreTrainedTokenizerBase)
@@ -726,12 +733,18 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     name stream this set is matched against is EP-global, so a purely local set
     would classify the same expert differently on different EP ranks. The
     support map is therefore AND-reduced across the EP group before filtering.
+
+    GTP-sharded parameters count as having no local views, so they ride the
+    misc broadcast, whose Bridge export gathers them.
     """
     support_by_name: dict[str, bool] = {}
     for task in conversion_tasks:
         if task is None:
             continue
-        has_local_views = bool(task.local_hf_param_specs())
+        # A GTP weight holds a row shard of the TP-local view the bulk plan describes.
+        has_local_views = bool(task.local_hf_param_specs()) and not _is_gtp_param(
+            _get_refit_task_source(task)
+        )
         for name in task.hf_param_names:
             support_by_name[name] = support_by_name.get(name, True) and has_local_views
 
@@ -753,17 +766,24 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     return {name for name, supported in support_by_name.items() if supported}
 
 
+# TODO: replace this patch list with Bridge's metadata_only_conversion(), which skips
+# the GTP gather and raises on real tensors; check the MIMO export on GPUs first.
 @contextmanager
 def _meta_tensor_alloc_context():
-    """Skip real GPU work during metadata enumeration.
+    """Skip the collectives and most allocations of metadata enumeration.
 
-    Bridge's ``export_hf_weights`` does PP/TP/EP gathers to materialize
+    Bridge's ``export_hf_weights`` does PP/TP/EP/GTP gathers to materialize
     full unsharded tensors, but the refit-info builders only need shape+dtype.
-    Patch the allocators to redirect to ``meta`` and turn the collectives into
-    no-ops.  Subsequent shape-only ops on meta tensors propagate correctly,
-    while peak memory stays at zero extra GiB.
+    Redirect ``torch.empty_like`` / ``torch.zeros_like`` to ``meta`` and turn
+    ``all_gather``, ``all_gather_into_tensor`` and ``broadcast`` into no-ops.
+    Subsequent shape-only ops on meta tensors propagate correctly.
+
+    Bare ``torch.empty`` stays real. Bridge's GTP gather allocates its gathered
+    buffer that way (after dequantizing a native-FP8 shard), so a GTP model
+    holds one gathered parameter at a time during this pass.
     """
     real_all_gather = torch.distributed.all_gather
+    real_all_gather_into_tensor = torch.distributed.all_gather_into_tensor
     real_broadcast = torch.distributed.broadcast
     real_empty_like = torch.empty_like
     real_zeros_like = torch.zeros_like
@@ -777,10 +797,14 @@ def _meta_tensor_alloc_context():
     def _noop_all_gather(tensor_list, tensor, *a, **k):
         return None
 
+    def _noop_all_gather_into_tensor(output_tensor, input_tensor, *a, **k):
+        return None
+
     def _noop_broadcast(tensor, src, *a, **k):
         return None
 
     torch.distributed.all_gather = _noop_all_gather
+    torch.distributed.all_gather_into_tensor = _noop_all_gather_into_tensor
     torch.distributed.broadcast = _noop_broadcast
     torch.empty_like = _meta_empty_like
     torch.zeros_like = _meta_zeros_like
@@ -788,6 +812,7 @@ def _meta_tensor_alloc_context():
         yield
     finally:
         torch.distributed.all_gather = real_all_gather
+        torch.distributed.all_gather_into_tensor = real_all_gather_into_tensor
         torch.distributed.broadcast = real_broadcast
         torch.empty_like = real_empty_like
         torch.zeros_like = real_zeros_like
@@ -1430,9 +1455,9 @@ class MegatronPolicyWorkerImpl(
         self.nccl_reshard_refit_infos: dict[int, dict[str, Any]] = {}
         # MIMO refit: the union of every role's exported parameters, in the order
         # all trainer ranks agree to walk it, plus the rank that owns each role.
-        self._mimo_refit_param_info = None
-        self._mimo_refit_module_params = None
-        self._mimo_refit_module_owner = None
+        # The nccl_reshard transport keeps a second one for its misc broadcast.
+        self._mimo_refit_layout: Optional[MimoRefitLayout] = None
+        self._mimo_misc_refit_layout: Optional[MimoRefitLayout] = None
 
         ## used for streaming update inference engine weights
         self._held_gather_buffer = None
@@ -4535,28 +4560,8 @@ class MegatronPolicyWorkerImpl(
         torch.distributed.all_gather_object(
             gathered, (self.mimo_runtime.active_module_name, local_param_info)
         )
-
-        param_info: dict[str, tuple[torch.Size, torch.dtype]] = {}
-        module_params: dict[str, list[str]] = {}
-        module_owner: dict[str, int] = {}
-        for rank, (module_name, module_param_info) in enumerate(gathered):
-            if module_name in module_owner:
-                continue
-            module_owner[module_name] = rank
-            module_params[module_name] = list(module_param_info)
-            collisions = param_info.keys() & module_param_info.keys()
-            if collisions:
-                raise RuntimeError(
-                    f"MIMO module {module_name!r} exports parameters another "
-                    f"module already claimed, so refit cannot tell which rank "
-                    f"owns them: {sorted(collisions)[:5]}"
-                )
-            param_info.update(module_param_info)
-
-        self._mimo_refit_param_info = param_info
-        self._mimo_refit_module_params = module_params
-        self._mimo_refit_module_owner = module_owner
-        return param_info
+        self._mimo_refit_layout = merge_mimo_refit_param_info(gathered)
+        return self._mimo_refit_layout.param_info
 
     def prepare_refit_info(
         self,
@@ -5077,6 +5082,11 @@ class MegatronPolicyWorkerImpl(
                 continue
             source = _get_refit_task_source(task)
             assert source is not None
+            if _is_gtp_param(source):
+                # Bridge's export gathers GTP shards and decodes native FP8 ones;
+                # a decoded plain tensor would lose the GTP attributes it needs.
+                yield task
+                continue
             logical_weight = _dequantize_refit_source(source)
             yield (
                 replace(task, param_weight=logical_weight)
@@ -5216,12 +5226,13 @@ class MegatronPolicyWorkerImpl(
         materializes the current parameter in canonical HF layout, using BF16
         for quantized storage and retaining unquantized dtypes. EP:
         ``_bulk_refit_conversion_tasks`` holds only this rank's local experts;
-        PP non-local params have ``param_weight is None``.
+        PP non-local params have ``param_weight is None``. GTP-sharded params
+        ride the misc broadcast (see ``_collect_local_refit_hf_names``).
         """
         for task in self._bulk_refit_conversion_tasks:
             local_tensor = _get_refit_task_source(task)
-            if local_tensor is None:
-                continue  # Non-local PP rank.
+            if local_tensor is None or _is_gtp_param(local_tensor):
+                continue  # Non-local PP rank, or a GTP shard.
 
             for hf_spec in task.local_hf_param_specs():
                 if is_nccl_reshard_param(hf_spec.name):
@@ -5502,30 +5513,25 @@ class MegatronPolicyWorkerImpl(
         component's ranks -- and fills the rest with buffers of the right size
         that nobody reads.
         """
-        if self._mimo_refit_param_info is None:
+        if self._mimo_refit_layout is None:
             raise RuntimeError(
                 "MIMO collective refit needs the unified parameter metadata that "
                 "prepare_refit_info publishes, and it has not run yet."
             )
 
+        layout = self._mimo_refit_layout
         rank = torch.distributed.get_rank()
         local_module = self.mimo_runtime.active_module_name
-        producer_module = next(iter(self._mimo_refit_module_params))
-        if self._mimo_refit_module_owner[producer_module] != 0:
-            raise RuntimeError(
-                "MIMO collective refit expects the parameters rank 0 exports to "
-                f"come first in the agreed order, but {producer_module!r} is "
-                f"owned by rank {self._mimo_refit_module_owner[producer_module]}."
-            )
+        producer_module = self._mimo_producer_module(layout)
 
         local_weights = self._iter_params_with_optional_kv_scales(kv_scales=kv_scales)
         staged = self._stage_mimo_foreign_weights(
-            rank, local_module, producer_module, local_weights
+            layout, rank, local_module, producer_module, local_weights
         )
 
         packed_broadcast_producer(
             iterator=self._iter_mimo_union_weights(
-                rank, local_module, producer_module, local_weights, staged
+                layout, rank, local_module, producer_module, local_weights, staged
             ),
             group=self.model_update_group,
             src=0,
@@ -5535,8 +5541,21 @@ class MegatronPolicyWorkerImpl(
             num_buffers=num_buffers,
         )
 
+    @staticmethod
+    def _mimo_producer_module(layout: MimoRefitLayout) -> str:
+        """Return the module whose parameters lead the agreed order: rank 0's."""
+        producer_module = next(iter(layout.module_params))
+        if layout.module_owner[producer_module] != 0:
+            raise RuntimeError(
+                "MIMO refit expects the parameters rank 0 exports to come first "
+                f"in the agreed order, but {producer_module!r} is owned by rank "
+                f"{layout.module_owner[producer_module]}."
+            )
+        return producer_module
+
     def _stage_mimo_foreign_weights(
         self,
+        layout: MimoRefitLayout,
         rank: int,
         local_module: str,
         producer_module: str,
@@ -5552,13 +5571,13 @@ class MegatronPolicyWorkerImpl(
         component resident.
         """
         staged: dict[str, torch.Tensor] = {}
-        for module_name, names in self._mimo_refit_module_params.items():
+        for module_name, names in layout.module_params.items():
             if module_name == producer_module:
                 continue
-            owner = self._mimo_refit_module_owner[module_name]
+            owner = layout.module_owner[module_name]
             hosts_module = module_name == local_module
             for name in names:
-                shape, dtype = self._mimo_refit_param_info[name]
+                shape, dtype = layout.param_info[name]
                 if hosts_module:
                     tensor = self._next_exported_mimo_weight(
                         local_weights, name, module_name
@@ -5572,6 +5591,7 @@ class MegatronPolicyWorkerImpl(
 
     def _iter_mimo_union_weights(
         self,
+        layout: MimoRefitLayout,
         rank: int,
         local_module: str,
         producer_module: str,
@@ -5586,7 +5606,7 @@ class MegatronPolicyWorkerImpl(
         was staged onto it; everything else comes from the exporter, which every
         rank of the hosting component has to drive together.
         """
-        for module_name, names in self._mimo_refit_module_params.items():
+        for module_name, names in layout.module_params.items():
             exports_module = (
                 module_name == producer_module and module_name == local_module
             )
@@ -5601,7 +5621,7 @@ class MegatronPolicyWorkerImpl(
                 elif rank == 0:
                     yield name, staged[name]
                 else:
-                    shape, dtype = self._mimo_refit_param_info[name]
+                    shape, dtype = layout.param_info[name]
                     yield name, torch.empty(shape, dtype=dtype, device="cuda")
 
     @staticmethod
@@ -5715,6 +5735,78 @@ class MegatronPolicyWorkerImpl(
         # Embeddings and the final lm_head are taking misc path, we can ignore them here.
         return layer_to_pp_stage
 
+    def mimo_language_ranks(self) -> range:
+        """Return the trainer ranks that host the MIMO language module."""
+        if self.mimo_parallelism_config is None:
+            raise ValueError(
+                "mimo_language_ranks requires a MIMO policy (policy.megatron_cfg.mimo)."
+            )
+        language = self.mimo_parallelism_config.get_parallelism(
+            MIMO_LANGUAGE_MODULE_KEY
+        )
+        return range(language.rank_offset, language.rank_offset + language.total_ranks)
+
+    def _sends_nccl_reshard_bulk(self) -> bool:
+        """Whether this rank's weights take the bulk reshard; under MIMO, only the language module's."""
+        return (
+            self.mimo_runtime is None
+            or self.mimo_runtime.active_module_name == MIMO_LANGUAGE_MODULE_KEY
+        )
+
+    def _unify_mimo_nccl_reshard_metadata(
+        self,
+        bulk_meta: dict[str, dict[str, Any]],
+        misc_meta: OrderedDict[str, dict[str, Any]],
+    ) -> OrderedDict[str, dict[str, Any]]:
+        """Check that the MIMO ranks agree on the bulk/misc split, then merge misc metadata.
+
+        Every language rank must build the same bulk plan, and every trainer rank
+        walks one misc broadcast sequence, which needs each module's misc metadata.
+        A disagreement in either would hang a collective, so one digest per rank is
+        compared first. Then each module's first rank shares its misc metadata.
+        Stores the merged layout, with torch dtypes, for the misc broadcast.
+
+        Returns:
+            The merged misc metadata in the agreed order: the language module's
+            parameters first, then the encoder's.
+        """
+        assert self.mimo_runtime is not None
+        rank = torch.distributed.get_rank()
+        world_size = torch.distributed.get_world_size()
+        module_name = self.mimo_runtime.active_module_name
+        digests: list[Any] = [None] * world_size
+        torch.distributed.all_gather_object(
+            digests,
+            (module_name, nccl_reshard_metadata_digest(bulk_meta, misc_meta)),
+        )
+        owners = mimo_nccl_reshard_module_owners(
+            digests, bulk_module=MIMO_LANGUAGE_MODULE_KEY
+        )
+        owned: list[Any] = [None] * world_size
+        torch.distributed.all_gather_object(
+            owned, (module_name, misc_meta) if owners[module_name] == rank else None
+        )
+        layout = merge_mimo_refit_param_info(owned)
+        self._mimo_misc_refit_layout = replace(
+            layout,
+            param_info={
+                name: (tuple(meta["shape"]), _STR_TO_DTYPE[meta["dtype"]])
+                for name, meta in layout.param_info.items()
+            },
+        )
+        if rank == 0:
+            print(
+                f"[nccl_reshard] MIMO: bulk plan of {len(bulk_meta)} params on the "
+                "language ranks; misc broadcast of "
+                + ", ".join(
+                    f"{len(names)} {name} params (owner rank "
+                    f"{layout.module_owner[name]})"
+                    for name, names in layout.module_params.items()
+                ),
+                flush=True,
+            )
+        return OrderedDict(layout.param_info)
+
     @torch.no_grad()
     def _prepare_source_nccl_reshard_refit_info(
         self,
@@ -5729,7 +5821,19 @@ class MegatronPolicyWorkerImpl(
         HF entries (gate_proj/up_proj/down_proj); the gen backend maps those into
         its own fused layout (e.g., vLLM w13/w2) gen-side, so this train worker
         stays agnostic to any gen backend's MoE-fusion layout.
+
+        Under MIMO the bulk plan covers the language ranks only, so
+        ``train_world_size`` is their count; the encoder ranks route every
+        weight to misc, and all ranks merge one misc sequence.
         """
+        if self.mimo_runtime is not None:
+            language_ranks = self.mimo_language_ranks()
+            if train_world_size != len(language_ranks):
+                raise ValueError(
+                    "MIMO nccl_reshard plans the bulk reshard over the "
+                    f"{len(language_ranks)} language ranks {language_ranks}, but "
+                    f"was given train_world_size={train_world_size}."
+                )
         self.refit_param_info_mcore = self._calculate_refit_param_info()
         self._bulk_refit_conversion_tasks = self._build_bulk_refit_conversion_tasks()
 
@@ -5750,21 +5854,30 @@ class MegatronPolicyWorkerImpl(
         mtp_hf_layers_names = _collect_mtp_hf_layer_names(
             self._bulk_refit_conversion_tasks
         )
-        local_refit_hf_names = _collect_local_refit_hf_names(
-            self._bulk_refit_conversion_tasks
+        # A rank outside the bulk groups (a MIMO encoder rank) sends it all as misc.
+        local_refit_hf_names = (
+            _collect_local_refit_hf_names(self._bulk_refit_conversion_tasks)
+            if self._sends_nccl_reshard_bulk()
+            else set()
         )
 
         layer_prefix = None
         with _meta_tensor_alloc_context():
             # Standard Bridge tasks describe logical HF weights, independent of
             # the physical FP8 data/scale tasks used by other transports.
-            for name, tensor in self.megatron_bridge.export_hf_weights(
-                [self.model],
-                show_progress=False,
-                conversion_tasks=self._iter_logical_refit_conversion_tasks(
-                    self._bulk_refit_conversion_tasks
-                ),
-            ):
+            logical_tasks = self._iter_logical_refit_conversion_tasks(
+                self._bulk_refit_conversion_tasks
+            )
+            # MIMO has no single bridge to export from; drive the route-local ones.
+            if self.mimo_runtime is not None:
+                bulk_iter = self._iter_mimo_hf_weights(logical_tasks)
+            else:
+                bulk_iter = self.megatron_bridge.export_hf_weights(
+                    [self.model],
+                    show_progress=False,
+                    conversion_tasks=logical_tasks,
+                )
+            for name, tensor in bulk_iter:
                 if (
                     is_nccl_reshard_param(name)
                     and name in local_refit_hf_names
@@ -5809,6 +5922,12 @@ class MegatronPolicyWorkerImpl(
             flush=True,
         )
 
+        if self.mimo_runtime is not None:
+            # Outside _meta_tensor_alloc_context, which turns collectives into no-ops.
+            misc_meta = self._unify_mimo_nccl_reshard_metadata(
+                state_dict_metadata, misc_meta
+            )
+
         pp_size = train_parallelism.get("pp_size", 1)
         # Construct a dict[layer_name:str] -> pp_stage:int.
         layer_to_pp_stage = None
@@ -5828,12 +5947,23 @@ class MegatronPolicyWorkerImpl(
             gen_world_size,
             layer_to_pp_stage=layer_to_pp_stage,
         )
-        # Build HFToLocalParamMap (see nccl_reshard_utils)
-        self.hf_to_local_param_map = self.build_hf_to_local_param_map(refit_info)
+        # Build HFToLocalParamMap (see nccl_reshard_utils); a rank outside the
+        # bulk groups has an empty plan and no bulk sources.
+        self.hf_to_local_param_map = (
+            self.build_hf_to_local_param_map(refit_info)
+            if self._sends_nccl_reshard_bulk()
+            else HFToLocalParamMap()
+        )
 
         # Keep the misc_meta in the nccl_reshard_refit_info
         # misc_meta[hf_name] -> [shape, dtype]
         refit_info["misc_meta"] = misc_meta
+        if self.mimo_runtime is not None:
+            assert self._mimo_misc_refit_layout is not None
+            # Module order of misc_meta; lets the controller check rank 0's plan.
+            refit_info["mimo_misc_modules"] = list(
+                self._mimo_misc_refit_layout.module_params
+            )
         # Filter conversion_tasks to the misc subset.
         _misc_names = set(misc_meta.keys())
 
@@ -6123,21 +6253,29 @@ class MegatronPolicyWorkerImpl(
         # refits.
         from nemo_rl.distributed.refit_watchdog import sync_stream_within
 
-        # Materialization runs on the current stream; one layout sends there too,
-        # several get a stream each so prefill and decode transfers overlap.
-        materialize_stream = torch.cuda.current_stream()
-        layout_indices = self._nccl_reshard_layout_indices()
-        if len(layout_indices) == 1:
-            streams = {layout_indices[0]: materialize_stream}
-        else:
-            streams = {idx: torch.cuda.Stream() for idx in layout_indices}
-        self._send_bulk_params(layout_indices, streams, materialize_stream)
-        for idx in layout_indices:
-            sync_stream_within(
-                streams[idx],
-                refit_timeout_s,
-                f"the bulk parameter transfer (generation layout {idx})",
-            )
+        staged = (
+            self._stage_mimo_misc_weights(kv_scales=kv_scales)
+            if self.mimo_runtime is not None
+            else None
+        )
+        # A rank outside the bulk groups (a MIMO encoder rank) has an empty plan
+        # and no bulk communicator, so it skips the bulk transfer.
+        if self._sends_nccl_reshard_bulk():
+            # Materialization runs on the current stream; one layout sends there too,
+            # several get a stream each so prefill and decode transfers overlap.
+            materialize_stream = torch.cuda.current_stream()
+            layout_indices = self._nccl_reshard_layout_indices()
+            if len(layout_indices) == 1:
+                streams = {layout_indices[0]: materialize_stream}
+            else:
+                streams = {idx: torch.cuda.Stream() for idx in layout_indices}
+            self._send_bulk_params(layout_indices, streams, materialize_stream)
+            for idx in layout_indices:
+                sync_stream_within(
+                    streams[idx],
+                    refit_timeout_s,
+                    f"the bulk parameter transfer (generation layout {idx})",
+                )
         # TRT-LLM reuses cached allocations for the following misc broadcast.
         if (
             not self._refit_is_trtllm_nccl_reshard()
@@ -6145,7 +6283,7 @@ class MegatronPolicyWorkerImpl(
         ):
             torch.cuda.empty_cache()
         misc_t0 = time.perf_counter()
-        self._broadcast_misc_params_packed(kv_scales=kv_scales)
+        self._broadcast_misc_params_packed(kv_scales=kv_scales, staged=staged)
         sync_stream_within(
             torch.cuda.current_stream(), refit_timeout_s, "the misc broadcast"
         )
@@ -6250,13 +6388,12 @@ class MegatronPolicyWorkerImpl(
                     spec.post(ctx)
             layer_ctxs.clear()
 
-    def _broadcast_misc_params_packed(self, kv_scales=None) -> None:
-        """Broadcast misc params via the existing packed_broadcast machinery."""
+    def _iter_misc_params(
+        self, kv_scales: Optional[dict[str, float]] = None
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Export this rank's misc-path weights, in the order prepare recorded."""
         misc_meta = self.nccl_reshard_refit_infos[0]["misc_meta"]
-        if not misc_meta:
-            return
-
-        misc_iter = (
+        return (
             (name, tensor)
             for name, tensor in self._iter_params_with_optional_kv_scales(
                 kv_scales=kv_scales,
@@ -6264,6 +6401,58 @@ class MegatronPolicyWorkerImpl(
             )
             if name in misc_meta
         )
+
+    def _stage_mimo_misc_weights(
+        self, kv_scales: Optional[dict[str, float]] = None
+    ) -> dict[str, torch.Tensor]:
+        """Stage the misc weights rank 0 does not host onto it, before the bulk.
+
+        Staging broadcasts over the trainer's default group, which the refit
+        watchdog cannot abort, so it runs while only trainer ranks take part.
+        Run after the bulk, a generation rank that stalled the bulk would leave
+        the encoder ranks, which skip it, in a broadcast nothing can break.
+        """
+        layout = self._mimo_misc_refit_layout
+        assert layout is not None
+        return self._stage_mimo_foreign_weights(
+            layout,
+            torch.distributed.get_rank(),
+            self.mimo_runtime.active_module_name,
+            self._mimo_producer_module(layout),
+            self._iter_misc_params(kv_scales),
+        )
+
+    def _broadcast_misc_params_packed(
+        self,
+        kv_scales: Optional[dict[str, float]] = None,
+        staged: Optional[dict[str, torch.Tensor]] = None,
+    ) -> None:
+        """Broadcast misc params via the existing packed_broadcast machinery.
+
+        Under MIMO every trainer rank walks the merged misc sequence, with the
+        encoder weights coming from ``staged``, which ``_stage_mimo_misc_weights``
+        moved onto rank 0 before the bulk transfer.
+        """
+        misc_meta = self.nccl_reshard_refit_infos[0]["misc_meta"]
+        if not misc_meta:
+            return
+
+        misc_iter = self._iter_misc_params(kv_scales)
+        if self.mimo_runtime is not None:
+            layout = self._mimo_misc_refit_layout
+            if layout is None or staged is None:
+                raise RuntimeError(
+                    "MIMO misc broadcast needs the merged misc layout from "
+                    "prepare_nccl_reshard_refit_info and the weights staged on rank 0."
+                )
+            misc_iter = self._iter_mimo_union_weights(
+                layout,
+                torch.distributed.get_rank(),
+                self.mimo_runtime.active_module_name,
+                self._mimo_producer_module(layout),
+                misc_iter,
+                staged,
+            )
 
         packed_broadcast_producer(
             iterator=misc_iter,
