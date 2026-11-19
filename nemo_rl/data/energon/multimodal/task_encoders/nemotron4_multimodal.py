@@ -79,6 +79,9 @@ from nemo_rl.data.energon.multimodal.types import (
     MediaRef,
     PackedSFTSample,
 )
+from nemo_rl.data.energon.startup_optimizations.jinja_lookup import (
+    prepare_chat_template_lookup,
+)
 from nemo_rl.data.multimodal_utils import IMAGE_TOKEN_PLACEMENT_KEY, PackedTensor
 from nemo_rl.data.packing import SequencePacker
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -445,6 +448,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         patch_dim: int = 16,
         temporal_patch_size: int = 2,
         prompt_format: str = "nemotron-h-5p5-reasoning",
+        fast_chat_template_lookup: bool | None = None,
         thinking_trace_format: str = "normalized",
         relax_thinking_trace_check: bool = False,
         video_min_num_frames: int = 8,
@@ -478,6 +482,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             patch_dim=patch_dim,
             temporal_patch_size=temporal_patch_size,
             prompt_format=prompt_format,
+            fast_chat_template_lookup=fast_chat_template_lookup,
             thinking_trace_format=thinking_trace_format,
             relax_thinking_trace_check=relax_thinking_trace_check,
             video_min_num_frames=video_min_num_frames,
@@ -596,6 +601,10 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         processor chat-template path and is rejected before rendering on legacy
         prompt formats.
         """
+        if self.fast_chat_template_lookup:
+            prepare_chat_template_lookup(
+                self.processor, prompt_format=self.prompt_format
+            )
         video_selections = self._video_selections(sample)
         messages, occurrences = _render_omni_messages(
             sample,
@@ -993,6 +1002,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
         patch_dim: int = 16,
         temporal_patch_size: int = 2,
         prompt_format: str = "nemotron-h-5p5-reasoning",
+        fast_chat_template_lookup: bool | None = None,
         thinking_trace_format: str = "normalized",
         relax_thinking_trace_check: bool = False,
         video_min_num_frames: int = 8,
@@ -1030,6 +1040,13 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
                 "like the NM4 export processor and needs opencv-python-headless (cv2)."
             )
         if isinstance(adapter, Nemotron4MultiModalProcessorAdapter):
+            if (
+                fast_chat_template_lookup is not None
+                and bool(adapter.fast_chat_template_lookup) != fast_chat_template_lookup
+            ):
+                raise ValueError(
+                    "Adapter and task encoder disagree on fast Jinja lookup."
+                )
             omni_adapter = adapter
         elif isinstance(adapter, HFMultimodalSFTProcessorAdapter):
             omni_adapter = Nemotron4MultiModalProcessorAdapter(
@@ -1039,6 +1056,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
                 patch_dim=patch_dim,
                 temporal_patch_size=temporal_patch_size,
                 prompt_format=prompt_format,
+                fast_chat_template_lookup=fast_chat_template_lookup,
                 thinking_trace_format=thinking_trace_format,
                 relax_thinking_trace_check=relax_thinking_trace_check,
                 video_min_num_frames=video_min_num_frames,

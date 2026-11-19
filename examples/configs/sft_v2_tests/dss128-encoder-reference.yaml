@@ -246,6 +246,7 @@ data:
           balanced_knapsack_delta: 5
       options:
         prompt_format: nemotron6-moe
+        fast_chat_template_lookup: false
         thinking_trace_format: ultra
         allow_large_videos: true
         video_max_num_frames: 64

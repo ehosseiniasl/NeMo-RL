@@ -36,6 +36,8 @@ project-includes = [
 
   "nemo_rl/data/energon/startup_optimizations/gigatoken_tokenizer.py",
   "tests/unit/data/test_nm4_hf_processor_geometry.py",
+  "tests/unit/data/test_jinja_lookup.py",
+  "tests/unit/data/test_energon_jinja_lookup.py",
   "tests/unit/data/test_energon_nemotron4_mimo.py",
   "nemo_rl/data/captured_media.py",
   "nemo_rl/experience/reward_penalties.py",
@@ -185,6 +187,7 @@ project-includes = [
   "nemo_rl/data/energon/sft_dataloader.py",
   "nemo_rl/data/energon/sft_types.py",
   "nemo_rl/data/energon/sft_worker.py",
+  "nemo_rl/data/energon/startup_optimizations/jinja_lookup.py",
   "nemo_rl/data/energon/topology.py",
   "nemo_rl/data/interfaces.py",
   "nemo_rl/data/multimodal_utils.py",

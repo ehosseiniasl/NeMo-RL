@@ -132,6 +132,14 @@ class EnergonTaskEncoderOptions(NemotronMultimodalTaskEncoderOptions):
     """Settings specific to the Nemotron4 multimodal task encoder."""
 
     tokenizer_backend: Literal["installed", "gigatoken"] = "installed"
+    fast_chat_template_lookup: bool = Field(
+        default=False,
+        description=(
+            "Opt in to specialized standard Jinja lookups in nemotron4_multimodal "
+            "with processor_chat_template or nemotron6-moe. Benchmark the selected "
+            "template before enabling; fallback-heavy templates can be slower."
+        ),
+    )
 
     # Image and video-frame geometry. None means "dynamic" (patch budget) for every
     # prompt format; "hf" (processor longest_edge resize) needs processor_chat_template.
@@ -143,6 +151,14 @@ class EnergonTaskEncoderOptions(NemotronMultimodalTaskEncoderOptions):
 
     @model_validator(mode="after")
     def _validate_geometry(self) -> "EnergonTaskEncoderOptions":
+        if (
+            self.fast_chat_template_lookup
+            and self.prompt_format == "nemotron-h-5p5-reasoning"
+        ):
+            raise ValueError(
+                "fast_chat_template_lookup requires processor_chat_template or "
+                "nemotron6-moe; the default template cannot benefit."
+            )
         if (
             self.visual_geometry == "hf"
             and self.prompt_format != "processor_chat_template"
