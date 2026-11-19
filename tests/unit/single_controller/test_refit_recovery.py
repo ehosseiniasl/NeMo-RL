@@ -32,6 +32,7 @@ import concurrent.futures
 import gc
 import threading
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
@@ -253,6 +254,133 @@ def test_run_restores_controller_gc(
     assert calls == expected
 
 
+def test_parameter_sync_overlaps_generation_pause() -> None:
+    ctrl, _, sync = _make_controller(ABORTED)
+    syncing, pausing = threading.Event(), threading.Event()
+    completed = []
+
+    def prepare() -> None:
+        syncing.set()
+        assert pausing.wait(5), "pause waited for trainer preparation"
+        completed.append("params")
+
+    def pause(**kwargs) -> bool:
+        pausing.set()
+        assert syncing.wait(5), "trainer preparation waited for pause"
+        completed.append("pause")
+        return True
+
+    def transfer(**kwargs) -> None:
+        assert sorted(completed) == ["params", "pause"]
+
+    ctrl._trainer.sync_params_before_refit.side_effect = prepare
+    ctrl._gen.pause_generation_for_refit.side_effect = pause
+    sync.sync_weights = MagicMock(side_effect=transfer)
+
+    asyncio.run(ctrl._sync_weights())
+
+    ctrl._trainer.sync_params_before_refit.assert_called_once_with()
+    sync.sync_weights.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["params", "pause"])
+def test_cancelled_refit_never_transfers_weights(stage: str) -> None:
+    ctrl, _, sync = _make_controller(ABORTED)
+    started, release, finished = (threading.Event() for _ in range(3))
+
+    def blocked(**kwargs) -> None:
+        started.set()
+        assert release.wait(5)
+        finished.set()
+        raise RuntimeError("late worker failure")
+
+    if stage == "params":
+        ctrl._trainer.sync_params_before_refit.side_effect = blocked
+    else:
+        ctrl._gen.pause_generation_for_refit.side_effect = blocked
+    sync.sync_weights = MagicMock()
+
+    async def cancel_during_sync() -> None:
+        refit = asyncio.create_task(ctrl._sync_weights())
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            refit.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await refit
+        finally:
+            release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+
+    asyncio.run(cancel_during_sync())
+
+    sync.sync_weights.assert_not_called()
+    ctrl._gen.resume_generation_after_refit.assert_not_called()
+    assert not ctrl._rollout_permitted.is_set()
+
+
+def test_trainer_refit_failure_does_not_wait_for_generation_pause() -> None:
+    ctrl, _, sync = _make_controller(ABORTED)
+    release = threading.Event()
+    ctrl._trainer.sync_params_before_refit = MagicMock(
+        side_effect=RuntimeError("trainer")
+    )
+    ctrl._gen.pause_generation_for_refit.side_effect = lambda **_: release.wait(5)
+
+    async def refit() -> None:
+        try:
+            with pytest.raises(RuntimeError, match="trainer"):
+                await asyncio.wait_for(ctrl._sync_weights(), timeout=2)
+        finally:
+            release.set()
+
+    asyncio.run(refit())
+    assert sync.sync_calls == 0
+    ctrl._gen.resume_generation_after_refit.assert_not_called()
+    assert not ctrl._rollout_permitted.is_set()
+
+
+@pytest.mark.parametrize("pause_failed", [False, True], ids=["pending", "failed"])
+def test_trainer_failure_settles_generation_pause(
+    monkeypatch: pytest.MonkeyPatch, pause_failed: bool
+) -> None:
+    ctrl, _, sync = _make_controller(ABORTED)
+
+    async def refit() -> None:
+        pause_started, pause_finished = asyncio.Event(), asyncio.Event()
+
+        async def worker_call(
+            func: Callable[..., object], *args: object, **kwargs: object
+        ) -> object:
+            if func is ctrl._gen.pause_generation_for_refit:
+                pause_started.set()
+                try:
+                    if pause_failed:
+                        raise RuntimeError("pause failed")
+                    await asyncio.Future()
+                finally:
+                    pause_finished.set()
+            if func is ctrl._trainer.sync_params_before_refit:
+                await pause_started.wait()
+                raise RuntimeError("trainer failed")
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", worker_call)
+        unhandled = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: unhandled.append(context))
+        with pytest.raises(RuntimeError, match="trainer failed"):
+            await ctrl._sync_weights()
+        assert pause_finished.is_set()
+        gc.collect()
+        await asyncio.sleep(0)
+        assert not unhandled
+
+    asyncio.run(refit())
+    assert sync.sync_calls == 0
+    ctrl._gen.resume_generation_after_refit.assert_not_called()
+    assert not ctrl._rollout_permitted.is_set()
+
+
 @pytest.mark.parametrize("failure", [ABORTED, ray.exceptions.ActorDiedError()])
 def test_failed_pause_recovers_and_pauses_survivors_before_refit(failure):
     ctrl, monitor, sync = _make_controller(failure)
@@ -274,7 +402,9 @@ def test_failed_pause_recovers_and_pauses_survivors_before_refit(failure):
 
     asyncio.run(ctrl._sync_weights())
 
-    assert events == ["params", "pause", "pause", "sync"]
+    # Parameter sync and the first pause run concurrently.
+    assert sorted(events[:2]) == ["params", "pause"]
+    assert events[2:] == ["pause", "sync"]
     ctrl._trainer.sync_params_before_refit.assert_called_once_with()
     assert serving_at_pause == [[0, 1], [1]]
     assert ctrl._gen.pause_generation_for_refit.call_args_list == [
