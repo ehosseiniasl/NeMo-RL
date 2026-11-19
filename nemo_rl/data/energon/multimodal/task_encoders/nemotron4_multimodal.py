@@ -24,7 +24,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
@@ -457,6 +457,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         allow_large_videos: bool = False,
         tiling_augment_prob: float = 0.4,
         video_decode_thread_count: int = 8,
+        tokenizer_backend: Literal["installed", "gigatoken"] = "installed",
         mimo_role: str | None = None,
         media_preprocessing_num_threads: int | None = None,
         audio_subsampling_factor: int | None = None,
@@ -489,6 +490,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             allow_large_videos=allow_large_videos,
             tiling_augment_prob=tiling_augment_prob,
             video_decode_thread_count=video_decode_thread_count,
+            tokenizer_backend=tokenizer_backend,
             mimo_role=mimo_role,
             media_preprocessing_num_threads=media_preprocessing_num_threads,
             add_bos=add_bos,
@@ -959,13 +961,15 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
 
     @classmethod
     def loader_identity_config(cls, loader: dict[str, Any]) -> dict[str, Any]:
-        """Record the effective visual_geometry of processor_chat_template.
+        """Record semantic loader settings, excluding the tokenizer engine.
 
         A missing or null visual_geometry is recorded as "dynamic". An explicit "hf"
         is left out, so loader identities saved before the option existed still
         match and resume with HF geometry. Other prompt formats are unchanged.
         """
         options = (loader.get("task_encoder") or {}).get("options")
+        if isinstance(options, dict):
+            options.pop("tokenizer_backend", None)
         if (
             isinstance(options, dict)
             and options.get("prompt_format") == "processor_chat_template"
@@ -1001,6 +1005,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
         allow_large_videos: bool = False,
         tiling_augment_prob: float = 0.4,
         video_decode_thread_count: int = 8,
+        tokenizer_backend: Literal["installed", "gigatoken"] = "installed",
         mimo_role: str | None = None,
         media_preprocessing_num_threads: int | None = None,
         pixel_transport_dtype: torch.dtype | None = None,
@@ -1046,6 +1051,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
                 allow_large_videos=allow_large_videos,
                 tiling_augment_prob=tiling_augment_prob,
                 video_decode_thread_count=video_decode_thread_count,
+                tokenizer_backend=tokenizer_backend,
                 mimo_role=mimo_role,
                 media_preprocessing_num_threads=media_preprocessing_num_threads,
                 audio_subsampling_factor=audio_subsampling_factor,

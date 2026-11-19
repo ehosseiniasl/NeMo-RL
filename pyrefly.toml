@@ -32,6 +32,7 @@ project-includes = [
   "nemo_rl/algorithms/single_controller_utils/logical_advantage.py",
 
 
+  "nemo_rl/data/energon/startup_optimizations/gigatoken_tokenizer.py",
   "tests/unit/data/test_nm4_hf_processor_geometry.py",
   "tests/unit/data/test_energon_nemotron4_mimo.py",
   "nemo_rl/data/captured_media.py",

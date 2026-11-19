@@ -29,7 +29,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -687,6 +687,7 @@ class _NemotronVisualProcessorAdapter:
         allow_large_videos: bool = False,
         tiling_augment_prob: float = 0.4,
         video_decode_thread_count: int = 8,
+        tokenizer_backend: Literal["installed", "gigatoken"] = "installed",
         mimo_role: str | None = None,
         media_preprocessing_num_threads: int | None = None,
         add_bos: bool = False,
@@ -749,7 +750,9 @@ class _NemotronVisualProcessorAdapter:
             )
         self.processor = processor
         self._raw_tokenizer = raw_tokenization.create_raw_tokenizer(
-            processor.tokenizer, _raw_tokens_and_mask
+            processor.tokenizer,
+            _raw_tokens_and_mask,
+            tokenizer_backend=tokenizer_backend,
         )
         self.max_sequence_length = max_sequence_length
         self.packing_sequence_length = packing_sequence_length or max_sequence_length
