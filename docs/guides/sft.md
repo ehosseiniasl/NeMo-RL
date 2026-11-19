@@ -485,6 +485,37 @@ For the full reference — backend support, the Automodel vs Megatron schema com
 
 ## Optimizations
 
+### Energon chat-template lookups
+
+| Key | Values | Default | Purpose |
+|---|---|---|---|
+| `data.energon.task_encoder.options.fast_chat_template_lookup` | `true`, `false` | `false` | Specialize exact dictionary and Jinja Namespace lookups for `nemotron4_multimodal` with `processor_chat_template` or `nemotron6-moe`. |
+
+Enable this only after measuring your template: method-heavy templates can be slower.
+The default `nemotron-h-5p5-reasoning` format is excluded because it cannot benefit.
+This reduces rendering CPU time, not filesystem I/O.
+
+The adapter resolves the selected processor or tokenizer template inside each Ray
+policy worker, after processor creation and before Energon forks loader workers.
+Each loader worker checks again before preencoding a sample, restoring the shortcut
+after the Transformers compiled-template cache is cleared or its entry is evicted.
+That process-local LRU cache holds 128 entries in Transformers 5.16.1. Renderers of
+the same template string share its environment, including train and validation
+loaders. An eviction during a sample can temporarily use the standard renderer;
+the next sample reinstalls the shortcut. The patch does not add checkpoint payload
+or change tokenization, masking or RNG operations. An explicit `false` matches a
+checkpoint config that omitted this option. Enabling it changes the loader config
+identity, so resume still requires a matching saved configuration.
+
+Setting the option to `false` does not undo a hook installed by another loader
+sharing that cached environment. Compare enabled and disabled configurations in
+fresh worker processes.
+
+Only the standard `ImmutableSandboxedEnvironment` and its standard safety hooks
+are supported. Custom environments or replaced hooks raise an error at setup or
+at the next sample check. This is a scoped runtime patch to the cached environment;
+an upstream Jinja implementation remains preferable to this integration.
+
 ### Overlap Async Checkpoint Writes with Training (SFT v2)
 
 With `policy.megatron_cfg.checkpoint.async_save: true`, a save returns once the weights are staged in host memory and the disk write continues in a background process. By default the next training step still waits for that write: the finalize is queued on the policy workers right after the save. SFT v2 can instead finalize the save at a later step boundary, once every rank's write is done, so the write overlaps training:

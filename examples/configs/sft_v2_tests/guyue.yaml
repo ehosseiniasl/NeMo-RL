@@ -284,6 +284,7 @@ data:
       options:
         patch_dim: 14
         prompt_format: nemotron6-moe
+        fast_chat_template_lookup: false
         thinking_trace_format: ultra
         temporal_patch_size: 1
         allow_large_videos: true

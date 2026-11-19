@@ -68,6 +68,9 @@ from nemo_rl.data.energon.multimodal.types import (
     MediaRef,
 )
 from nemo_rl.data.energon.startup_optimizations import raw_tokenization
+from nemo_rl.data.energon.startup_optimizations.jinja_lookup import (
+    prepare_chat_template_lookup,
+)
 from nemo_rl.data.energon.startup_optimizations.raw_boundaries import ByteBoundaries
 from nemo_rl.data.multimodal_utils import (
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
@@ -675,6 +678,7 @@ class _NemotronVisualProcessorAdapter:
         patch_dim: int = 16,
         temporal_patch_size: int = 2,
         prompt_format: str = "nemotron-h-5p5-reasoning",
+        fast_chat_template_lookup: bool | None = None,
         thinking_trace_format: str = "normalized",
         relax_thinking_trace_check: bool = False,
         video_min_num_frames: int = 8,
@@ -759,6 +763,13 @@ class _NemotronVisualProcessorAdapter:
         self.patch_dim = patch_dim
         self.temporal_patch_size = temporal_patch_size
         self.prompt_format = prompt_format
+        self.fast_chat_template_lookup = fast_chat_template_lookup
+        if self.fast_chat_template_lookup:
+            if prompt_format == "nemotron-h-5p5-reasoning":
+                raise ValueError(
+                    "The default template cannot benefit from fast lookup."
+                )
+            prepare_chat_template_lookup(processor, prompt_format=prompt_format)
         # "dynamic" (the default for every prompt format) plans images and video
         # frames with the patch budget; "hf" resizes them to the processor's
         # longest_edge, which for the NM4 HF exports is far below eval resolution.
@@ -1485,6 +1496,10 @@ class _NemotronVisualProcessorAdapter:
         chat-template path, legacy image spellings are ordinary prose; legacy
         prompt formats still reject them before rendering.
         """
+        if self.fast_chat_template_lookup:
+            prepare_chat_template_lookup(
+                self.processor, prompt_format=self.prompt_format
+            )
         video_selections = self._video_selections(sample)
         messages, occurrences = _render_compact_messages(
             sample,
