@@ -111,6 +111,8 @@ class SetupTimingMetrics:
     # Non-colocated only. (grpo.py only)
     parallel_wall_time_s: Optional[float] = None
     parallel_init_enabled: Optional[float] = None
+    # Single-controller advantage/communicator overlap actually selected.
+    parallel_final_setup_enabled: Optional[float] = None
 
     # Optional setup phases. OPD teacher timings are shared by legacy GRPO and SC;
     # sparse refit and checkpoint-engine timings remain legacy-GRPO-only.

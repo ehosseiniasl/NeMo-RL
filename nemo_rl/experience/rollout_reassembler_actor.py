@@ -278,15 +278,16 @@ def create_rollout_reassembler_actors(
     runtime_env = make_actor_runtime_env(
         NEMO_GYM_ACTOR_FQN if same_env else ROLLOUT_REASSEMBLER_ACTOR_FQN
     )
-    actors = [
-        RolloutReassemblerActor.options(runtime_env=runtime_env).remote(
-            dp_config, config
-        )
-        for _ in range(num_workers)
-    ]
+    actors = []
     try:
+        for _ in range(num_workers):
+            actors.append(
+                RolloutReassemblerActor.options(runtime_env=runtime_env).remote(
+                    dp_config, config
+                )
+            )
         ray.get([actor.check_dependencies.remote() for actor in actors])
-    except ray.exceptions.RayError:
+    except BaseException:
         # Cleanup errors must not hide the startup failure or skip other actors.
         for actor in actors:
             try:
