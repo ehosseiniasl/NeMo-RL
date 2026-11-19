@@ -8103,3 +8103,44 @@ def test_apply_mtp_config_respects_teacher_provider_allowlist():
 
     assert model_cfg.mtp_num_layers == 1
     assert model_cfg.mtp_use_repeated_layer is True
+
+
+@pytest.mark.mcore
+class TestCreateMegatronConfigDDPBuckets:
+    """User bucket controls reach the actual Bridge DDP config."""
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_size", "expected_count"),
+        [
+            ({}, None, None),
+            ({"bucket_size": 64000000}, 64000000, None),
+            ({"num_buckets": 4}, None, 4),
+            ({"bucket_size": None, "num_buckets": None}, None, None),
+        ],
+    )
+    def test_bucket_controls_reach_bridge(
+        self, overrides, expected_size, expected_count
+    ):
+        from nemo_rl.models.megatron.setup import _create_megatron_config
+
+        config = _megatron_config()
+        config["megatron_cfg"]["distributed_data_parallel_config"].update(overrides)
+        with (
+            patch("nemo_rl.models.megatron.setup.ConfigContainer") as container,
+            patch("nemo_rl.models.megatron.setup.TrainingConfig"),
+            patch("nemo_rl.models.megatron.setup.OptimizerConfig"),
+            patch("nemo_rl.models.megatron.setup.SchedulerConfig"),
+            patch("nemo_rl.models.megatron.setup.TokenizerConfig"),
+            patch("nemo_rl.models.megatron.setup.LoggerConfig"),
+        ):
+            _create_megatron_config(
+                model_cfg=MagicMock(),
+                checkpoint_config=MagicMock(),
+                config=config,
+                hf_model_name="test-model",
+                dtype=torch.bfloat16,
+            )
+        ddp = container.call_args.kwargs["ddp"]
+        assert ddp.bucket_size == expected_size
+        assert ddp.num_buckets == expected_count
+        ddp.finalize()

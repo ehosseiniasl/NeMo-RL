@@ -375,6 +375,8 @@ policy:
       lr_warmup_init: 5.0e-7
 
     distributed_data_parallel_config:
+      bucket_size: null
+      num_buckets: null
       grad_reduce_in_fp32: false
       overlap_grad_reduce: true
       overlap_param_gather: true
