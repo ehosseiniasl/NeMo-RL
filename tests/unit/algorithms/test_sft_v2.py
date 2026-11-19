@@ -1789,3 +1789,296 @@ def test_independent_loader_resume_restores_both_owners_per_lane() -> None:
     assert call.kwargs["restored_state"] == [states[0], states[2], states[1], states[3]]
     assert call.kwargs["common_kwargs"]["batch_size"] == 1
     assert call.kwargs["common_kwargs"]["single_owner"] is False
+
+
+@pytest.mark.parametrize("owner_count", [4, 12])
+@pytest.mark.parametrize("mode", ["auto", "provided"])
+def test_construction_snapshot_orders_groups_capture_replay_and_restore(
+    monkeypatch, tmp_path, owner_count, mode
+):
+    from nemo_rl.data.energon.config import EnergonConstructionSnapshotConfig
+    from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+        MetadataCapture,
+    )
+
+    controller = _controller()
+    package = MetadataCapture("test-recipe").package()
+    path = tmp_path / "snapshot.json"
+    path.write_bytes(package.payload)
+    controller._master_config.data = {
+        "energon": EnergonLoaderConfig(
+            model_family="qwen",
+            nvdataset_cache_dir="/dataset-cache",
+            construction_snapshot=EnergonConstructionSnapshotConfig(
+                mode=mode,
+                recipe_identity="test-recipe",
+                path=str(path) if mode == "provided" else None,
+                sha256=package.sha256 if mode == "provided" else None,
+                timeout_seconds=17,
+            ),
+        ),
+    }
+    ranks = list(reversed(range(owner_count)))
+    controller._placement_plan.copies = [
+        SimpleNamespace(owner_rank=rank) for rank in ranks
+    ]
+    controller._loader_states = [{"rank_state": rank} for rank in ranks]
+    group = controller._trainer.worker_group
+    events = []
+    ref = object()
+
+    def all_workers(method, **kwargs):
+        assert method == "setup_sft_dataloader_groups"
+        events.append("groups submitted")
+        return ["group barrier"]
+
+    def get(value, *, timeout: float):
+        assert timeout == 17
+        if value == "verification barrier":
+            events.append("verified")
+            return None
+        if value == ["group barrier"]:
+            events.append("groups finished")
+            return [None]
+        return value
+
+    def single_worker(method, worker_idx, **kwargs):
+        if method == "verify_sft_dataloader_snapshot":
+            assert mode == "provided" and worker_idx == ranks[0]
+            assert kwargs["snapshot"] is ref
+            assert kwargs["nvdataset_cache_dir"] == "/dataset-cache"
+            events.append("verification submitted")
+            return "verification barrier"
+        assert method == "setup_sft_dataloader_snapshot"
+        assert "groups finished" in events
+        assert kwargs["setup_kwargs"]["restored_state"] == {"rank_state": worker_idx}
+        assert kwargs["setup_kwargs"]["batch_size"] == 4
+        assert kwargs["recipe_identity"] == "test-recipe"
+        if kwargs["snapshot"] is None:
+            assert mode == "auto" and worker_idx == ranks[0]
+            events.append("capture")
+            return package
+        assert kwargs["snapshot"] is ref
+        events.append("replay")
+        return None
+
+    group.run_all_workers_single_data.side_effect = all_workers
+    group.run_single_worker_single_data.side_effect = single_worker
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.get", get)
+    put = MagicMock(return_value=ref)
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.put", put)
+    controller._setup_snapshot_loaders({"single_owner": True, "batch_size": 4})
+    put.assert_called_once_with(package)
+    groups = ["groups submitted", "groups finished"]
+    if mode == "auto":
+        assert events == groups + ["capture"] + ["replay"] * (owner_count - 1)
+    else:
+        assert events == (
+            ["verification submitted", "verified"] + groups + ["replay"] * owner_count
+        )
+
+
+def test_construction_capture_failure_stops_replay_and_closes_owner(monkeypatch):
+    from nemo_rl.data.energon.config import EnergonConstructionSnapshotConfig
+
+    controller = _controller()
+    controller._master_config.data = {
+        "energon": EnergonLoaderConfig(
+            model_family="qwen",
+            construction_snapshot=EnergonConstructionSnapshotConfig(
+                recipe_identity="id"
+            ),
+        ),
+    }
+    controller._loader_states = None
+    group = controller._trainer.worker_group
+    group.run_all_workers_single_data.return_value = [None, None]
+    calls = []
+
+    def single_worker(method, worker_idx, **kwargs):
+        calls.append((method, worker_idx))
+        if method == "setup_sft_dataloader_snapshot":
+            raise RuntimeError("capture failed")
+        return None
+
+    group.run_single_worker_single_data.side_effect = single_worker
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.get", lambda value, **kw: value)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        controller._setup_snapshot_loaders({"single_owner": True})
+    assert calls == [("setup_sft_dataloader_snapshot", 0), ("close_sft_dataloader", 0)]
+
+
+def test_snapshot_replay_failure_closes_all_submitted_owners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemo_rl.data.energon.config import EnergonConstructionSnapshotConfig
+    from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+        MetadataCapture,
+    )
+
+    controller = _controller()
+    controller._master_config.data = {
+        "energon": EnergonLoaderConfig(
+            model_family="qwen",
+            construction_snapshot=EnergonConstructionSnapshotConfig(
+                mode="auto", recipe_identity="id", timeout_seconds=17
+            ),
+        ),
+    }
+    controller._loader_states = None
+    group = controller._trainer.worker_group
+    group.run_all_workers_single_data.return_value = ["groups"]
+    package = MetadataCapture("id").package()
+    cleanup_ranks = []
+
+    def submit(method: str, *, worker_idx: int, **kwargs: Any) -> str:
+        if method == "close_sft_dataloader":
+            cleanup_ranks.append(worker_idx)
+            return f"cleanup:{worker_idx}"
+        assert method == "setup_sft_dataloader_snapshot"
+        return "capture" if kwargs["snapshot"] is None else f"replay:{worker_idx}"
+
+    def get(value: Any, *, timeout: float) -> Any:
+        assert timeout == 17
+        if value == "capture":
+            return package
+        if value == ["replay:1"]:
+            raise RuntimeError("replay failed")
+        if value == ["cleanup:0", "cleanup:1"]:
+            raise RuntimeError("cleanup failed")
+        assert value == ["groups"]
+
+    group.run_single_worker_single_data.side_effect = submit
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.get", get)
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.put", lambda _: object())
+    with (
+        pytest.warns(UserWarning, match="cleanup failed"),
+        pytest.raises(RuntimeError, match="^replay failed$"),
+    ):
+        controller._setup_snapshot_loaders({"single_owner": True})
+    assert cleanup_ranks == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("invalid_stage", "error", "expected_ranks"),
+    [
+        ("capture", "Capture owner did not return a construction snapshot", [0]),
+        ("replay", "Unexpected construction snapshot replay result", [0, 1]),
+    ],
+)
+def test_invalid_snapshot_setup_result_closes_submitted_owners(
+    invalid_stage: str,
+    error: str,
+    expected_ranks: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemo_rl.data.energon.config import EnergonConstructionSnapshotConfig
+    from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+        MetadataCapture,
+    )
+
+    controller = _controller()
+    controller._master_config.data = {
+        "energon": EnergonLoaderConfig(
+            model_family="qwen",
+            construction_snapshot=EnergonConstructionSnapshotConfig(
+                mode="auto", recipe_identity="id"
+            ),
+        ),
+    }
+    controller._loader_states = None
+    group = controller._trainer.worker_group
+    group.run_all_workers_single_data.return_value = ["groups"]
+    package = MetadataCapture("id").package()
+    setup_ranks: list[int] = []
+    cleanup_ranks: list[int] = []
+
+    def submit(method: str, *, worker_idx: int, **kwargs: Any) -> str:
+        if method == "close_sft_dataloader":
+            cleanup_ranks.append(worker_idx)
+            return f"cleanup:{worker_idx}"
+        assert method == "setup_sft_dataloader_snapshot"
+        setup_ranks.append(worker_idx)
+        return "capture" if kwargs["snapshot"] is None else f"replay:{worker_idx}"
+
+    def get(value: Any, *, timeout: float) -> Any:
+        if value == "capture":
+            return None if invalid_stage == "capture" else package
+        if value == ["replay:1"]:
+            assert invalid_stage == "replay"
+            return [package]
+        return value
+
+    group.run_single_worker_single_data.side_effect = submit
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.get", get)
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.put", lambda _: object())
+    with pytest.raises(RuntimeError, match=error):
+        controller._setup_snapshot_loaders({"single_owner": True})
+    assert setup_ranks == cleanup_ranks == expected_ranks
+
+
+def test_invalid_provided_snapshot_fails_before_group_creation(monkeypatch, tmp_path):
+    from nemo_rl.data.energon.config import EnergonConstructionSnapshotConfig
+    from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+        MetadataCapture,
+    )
+
+    controller = _controller()
+    path = tmp_path / "snapshot.json"
+    path.write_bytes(MetadataCapture("id").package().payload)
+    controller._master_config.data = {
+        "energon": EnergonLoaderConfig(
+            model_family="qwen",
+            construction_snapshot=EnergonConstructionSnapshotConfig(
+                mode="provided", path=str(path), sha256="0" * 64, recipe_identity="id"
+            ),
+        ),
+    }
+    controller._loader_states = None
+    with pytest.raises(ValueError, match="SHA256"):
+        controller._setup_snapshot_loaders({"single_owner": True})
+    controller._trainer.worker_group.run_all_workers_single_data.assert_not_called()
+    controller._trainer.worker_group.run_single_worker_single_data.assert_not_called()
+
+
+def test_stale_provided_snapshot_stops_before_groups_and_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nemo_rl.data.energon.config import EnergonConstructionSnapshotConfig
+    from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+        MetadataCapture,
+    )
+
+    controller = _controller()
+    package = MetadataCapture("id").package()
+    path = tmp_path / "snapshot.json"
+    path.write_bytes(package.payload)
+    controller._master_config.data = {
+        "energon": EnergonLoaderConfig(
+            model_family="qwen",
+            construction_snapshot=EnergonConstructionSnapshotConfig(
+                mode="provided",
+                path=str(path),
+                sha256=package.sha256,
+                recipe_identity="id",
+            ),
+        ),
+    }
+    controller._loader_states = None
+    ref = object()
+    monkeypatch.setattr("nemo_rl.algorithms.sft_v2.ray.put", lambda _: ref)
+    monkeypatch.setattr(
+        "nemo_rl.algorithms.sft_v2.ray.get",
+        MagicMock(side_effect=ValueError("Construction snapshot is stale")),
+    )
+
+    with pytest.raises(ValueError, match="Construction snapshot is stale"):
+        controller._setup_snapshot_loaders({"single_owner": True})
+
+    group = controller._trainer.worker_group
+    group.run_all_workers_single_data.assert_not_called()
+    submit = group.run_single_worker_single_data
+    assert submit.call_count == 1
+    assert submit.call_args.args == ("verify_sft_dataloader_snapshot",)
+    assert submit.call_args.kwargs["worker_idx"] == 0
+    assert submit.call_args.kwargs["snapshot"] is ref

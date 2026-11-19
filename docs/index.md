@@ -319,6 +319,7 @@ guides/sft-openmathinstruct2.md
 adding-new-models.md
 guides/sft.md
 guides/sft-v2.md
+guides/energon-construction-snapshots.md
 guides/dpo.md
 guides/nemotron-omni-mpo.md
 guides/dapo.md

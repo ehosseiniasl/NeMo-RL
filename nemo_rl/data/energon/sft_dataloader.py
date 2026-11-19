@@ -128,7 +128,9 @@ def _identity_loader_config(loader_config: EnergonLoaderConfig) -> dict[str, Any
     encoder_cls = TASK_ENCODER_REGISTRY.resolve_configured(
         loader_config.task_encoder,
     )
-    return encoder_cls.loader_identity_config(loader_config.model_dump(mode="json"))
+    return encoder_cls.loader_identity_config(
+        loader_config.model_dump(mode="json", exclude={"construction_snapshot"})
+    )
 
 
 def _brief(value: Any) -> str:

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -896,3 +897,160 @@ def test_mimo_loader_requires_gtp_group(
         worker.mimo_parallelism_config.get_parallelism.assert_called_once_with(
             active_module
         )
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_snapshot_setup_ends_context_before_iterator_and_does_not_consume(
+    capture: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from megatron.energon.epathlib.metadata_snapshot import active_snapshot
+
+    from nemo_rl.data.energon import sft_worker
+    from nemo_rl.data.energon.startup_optimizations.metadata_snapshot import (
+        MetadataCapture,
+    )
+
+    worker_cls = sft_worker.SFTMegatronPolicyWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.mimo_runtime = None
+    worker._sft_single_owner = None
+    worker._sft_loader = None
+    worker._sft_loader_iterator = None
+    worker._is_replica_leader = lambda: True
+    worker._ensure_sft_processor = MagicMock()
+    monkeypatch.setattr(sft_worker.parallel_state, "get_data_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        sft_worker.parallel_state, "get_data_parallel_world_size", lambda: 1
+    )
+    worker.setup_sft_dataloader_groups(single_owner=False)
+    events = []
+    package = MetadataCapture("id").package()
+    state = {"state": "rank-specific"}
+
+    class Loader:
+        def load_state_dict(self, restored_state: dict[str, str]) -> None:
+            assert restored_state == state
+            assert (active_snapshot() is not None) == (not capture)
+            events.append("restore")
+
+        def __iter__(self):
+            assert active_snapshot() is None
+            events.append("iter")
+            return self
+
+        def __next__(self):
+            pytest.fail("Snapshot setup must not consume samples or fill buffers")
+
+    def build_loader(**kwargs: Any) -> Loader:
+        assert kwargs["logical_rank"] == 0
+        assert (active_snapshot() is not None) == (not capture)
+        events.append("build")
+        return Loader()
+
+    monkeypatch.setattr(sft_worker, "build_energon_sft_loader", build_loader)
+    result = worker.setup_sft_dataloader_snapshot(
+        setup_kwargs={
+            "data_config": {"train": {}},
+            "batch_size": 1,
+            "max_sequence_length": 128,
+            "placement_fingerprint": "test",
+            "only_unmask_final": False,
+            "single_owner": False,
+            "restored_state": state,
+        },
+        recipe_identity="id",
+        snapshot=None if capture else package,
+    )
+    assert events == ["build", "restore", "iter"]
+    assert (result is not None) == capture
+
+
+def test_snapshot_setup_requires_collective_groups():
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    worker_cls = SFTMegatronPolicyWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker._sft_single_owner = None
+    with pytest.raises(RuntimeError, match="Collective"):
+        worker.setup_sft_dataloader_snapshot(
+            setup_kwargs={}, recipe_identity="id", snapshot=None
+        )
+
+
+def test_snapshot_group_setup_rejects_duplicates_and_ownership_mismatch() -> None:
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    worker_cls = SFTMegatronPolicyWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker._sft_single_owner = None
+    worker.mimo_runtime = object()
+    worker._create_balance_group = MagicMock()
+    worker.setup_sft_dataloader_groups(single_owner=True)
+    with pytest.raises(RuntimeError, match="already configured"):
+        worker.setup_sft_dataloader_groups(single_owner=True)
+    worker._create_balance_group.assert_called_once_with(True)
+
+    with pytest.raises(ValueError, match="ownership differs"):
+        worker.setup_sft_dataloader(
+            data_config={},
+            batch_size=1,
+            max_sequence_length=128,
+            placement_fingerprint="test",
+            only_unmask_final=False,
+            single_owner=False,
+            groups_prepared=True,
+        )
+
+
+def test_snapshot_setup_rejects_non_owner() -> None:
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    worker_cls = SFTMegatronPolicyWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker.mimo_runtime = None
+    worker._sft_single_owner = False
+    worker._is_replica_leader = lambda: False
+    worker._configure_sft_dataloader = MagicMock()
+    with pytest.raises(RuntimeError, match="dispatched to a non-owner"):
+        worker.setup_sft_dataloader_snapshot(
+            setup_kwargs={
+                "data_config": {},
+                "batch_size": 1,
+                "max_sequence_length": 128,
+                "placement_fingerprint": "test",
+                "only_unmask_final": False,
+                "single_owner": False,
+            },
+            recipe_identity="id",
+            snapshot=None,
+        )
+    worker._configure_sft_dataloader.assert_not_called()
+
+
+def test_snapshot_preflight_fails_before_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemo_rl.data.energon.sft_worker import SFTMegatronPolicyWorker
+
+    worker_cls = SFTMegatronPolicyWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker._sft_single_owner = False
+    worker.setup_sft_dataloader = MagicMock()
+    monkeypatch.setitem(
+        sys.modules, "megatron.energon.epathlib.metadata_snapshot", None
+    )
+    with pytest.raises(RuntimeError, match="requires Megatron-Energon"):
+        worker.setup_sft_dataloader_snapshot(
+            setup_kwargs={}, recipe_identity="id", snapshot=None
+        )
+    worker.setup_sft_dataloader.assert_not_called()
+
+
+def test_snapshot_options_do_not_change_checkpoint_loader_identity():
+    from nemo_rl.data.energon.config import EnergonConstructionSnapshotConfig
+    from nemo_rl.data.energon.sft_dataloader import _identity_loader_config
+
+    config = EnergonLoaderConfig(model_family="qwen")
+    identity = _identity_loader_config(config)
+    config.construction_snapshot = EnergonConstructionSnapshotConfig(mode="auto")
+    assert _identity_loader_config(config) == identity

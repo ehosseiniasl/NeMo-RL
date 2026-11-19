@@ -529,3 +529,8 @@ policy:
 - This optimization applies to SFT training with `NLLLoss` and DPO training. See the [DPO guide](dpo.md#chunked-fused-linear-logprobs) for DPO-specific details.
 - Context parallelism is not supported when fused linear logprobs are enabled.
 - The `fused_linear_logprobs_chunk_size` parameter controls the trade-off between memory savings and compute throughput. The default value of 256 is a good starting point.
+
+### Energon construction snapshots (SFTv2)
+
+[Reuse construction metadata](energon-construction-snapshots.md) across loader
+owners. SFTv2 can capture it during setup or replay a snapshot prepared offline.

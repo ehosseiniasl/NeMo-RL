@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tokenization and preprocessing helpers for Energon task encoders."""
+"""Energon loader construction, tokenization, and preprocessing helpers."""
