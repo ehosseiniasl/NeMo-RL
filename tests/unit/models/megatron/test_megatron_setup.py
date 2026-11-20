@@ -6354,11 +6354,25 @@ class TestMimoDirectHfInit:
                 "megatron.bridge.models.megatron_mimo.MegatronMIMOBridge.from_hf_pretrained",
                 return_value=bridge,
             ) as from_hf,
+            patch(
+                "nemo_rl.models.megatron.setup.mcore_persistent_cache.prewarm_weighted_squared_relu",
+                side_effect=lambda *_: events.append("prewarm"),
+            ) as prewarm,
         ):
             setup_mimo_model_and_optimizer(
                 policy_cfg, megatron_cfg, load_optimizer=True, load_weights=True
             )
 
+        # The warmup needs free GPU memory, so it must run before the model is built.
+        model = megatron_cfg.model
+        prewarm.assert_called_once_with(
+            model.standard_provider,
+            model.megatron_mimo_parallelism_config.get_parallelism.return_value,
+        )
+        model.megatron_mimo_parallelism_config.get_parallelism.assert_called_once_with(
+            "language"
+        )
+        assert events.pop(0) == "prewarm"
         return events, from_hf, bridge, megatron_cfg
 
     def test_fresh_run_loads_hf_after_build_before_optimizer(self) -> None:
