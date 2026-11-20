@@ -675,6 +675,62 @@ def test_token_capture_top_logprobs_rejects_megatron_generation():
         validate_single_controller_config(mc)
 
 
+@pytest.mark.parametrize("capture,backend", [(False, "vllm"), (True, "megatron")])
+def test_prompt_image_file_urls_require_vllm_capture(capture, backend):
+    mc = _make_master_config(
+        backend=backend,
+        env={
+            "should_use_nemo_gym": True,
+            "nemo_gym": {"prompt_image_file_url_root": "/media"},
+        },
+    )
+    mc.token_capture.enabled = capture
+    mc.policy["generation"]["vllm_kwargs"] = {"allowed_local_media_path": "/media"}
+    with pytest.raises(ValueError, match="requires token_capture.enabled with vLLM"):
+        validate_single_controller_config(mc)
+
+
+@pytest.mark.parametrize(
+    "image_root,media_root",
+    [("/media", None), ("/outside", "/media"), ("relative", "/media")],
+)
+def test_prompt_image_file_urls_require_an_allowed_root(image_root, media_root):
+    mc = _make_master_config(
+        env={
+            "should_use_nemo_gym": True,
+            "nemo_gym": {"prompt_image_file_url_root": image_root},
+        },
+    )
+    mc.token_capture.enabled = True
+    mc.policy["generation"]["vllm_kwargs"] = {"allowed_local_media_path": media_root}
+    with pytest.raises(ValueError, match="prompt_image_file_url_root must be"):
+        validate_single_controller_config(mc)
+    mc.env["nemo_gym"]["prompt_image_file_url_root"] = "/media/images"
+    mc.policy["generation"]["vllm_kwargs"]["allowed_local_media_path"] = "/media"
+    validate_single_controller_config(mc)
+
+
+def test_prompt_image_file_urls_reject_root_symlink_escape(tmp_path: Path) -> None:
+    media_root = tmp_path / "media"
+    media_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    image_root = media_root / "images"
+    image_root.symlink_to(outside, target_is_directory=True)
+    mc = _make_master_config(
+        env={
+            "should_use_nemo_gym": True,
+            "nemo_gym": {"prompt_image_file_url_root": str(image_root)},
+        },
+    )
+    mc.token_capture.enabled = True
+    mc.policy["generation"]["vllm_kwargs"] = {
+        "allowed_local_media_path": str(media_root)
+    }
+    with pytest.raises(ValueError, match="must be under.*allowed_local_media_path"):
+        validate_single_controller_config(mc)
+
+
 @pytest.mark.parametrize(
     "target_level", [RecoveryTargetLevel.PREFIX, RecoveryTargetLevel.TURN]
 )

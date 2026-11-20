@@ -15,6 +15,7 @@
 import copy
 import json
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
@@ -68,8 +69,12 @@ def _encode_single_image_source(source: str) -> str:
         return image_to_data_url(image)
 
 
-def normalize_media_in_examples(nemo_gym_examples: list[dict]) -> list[dict]:
-    """Replace local media paths in NeMo Gym examples with data URLs."""
+def normalize_media_in_examples(
+    nemo_gym_examples: list[dict],
+    *,
+    image_encoder: Callable[[str], str] = _encode_single_image_source,
+) -> list[dict]:
+    """Replace local media paths in NeMo Gym examples with data or file URLs."""
     local_image_sources: dict[str, None] = {}
     local_video_sources: dict[str, None] = {}
     pending_mutations: list[
@@ -156,7 +161,7 @@ def normalize_media_in_examples(nemo_gym_examples: list[dict]) -> list[dict]:
             encoded_by_source = dict(
                 zip(
                     sources,
-                    executor.map(_encode_single_image_source, sources),
+                    executor.map(image_encoder, sources),
                     strict=True,
                 )
             )
@@ -934,3 +939,33 @@ def nemo_gym_example_to_video_datum_spec(
         "idx": idx,
         "task_name": task_name,
     }
+
+
+def _initial_image_request_url(
+    source: str, *, allowed_local_media_path: str | None
+) -> str:
+    """Return a file URL for a plain RGB PNG under vLLM's media root, else a data URL."""
+    # resolve_to_image unquotes file:// sources; this path does not.
+    if not allowed_local_media_path or "%" in source:
+        return _encode_single_image_source(source)
+    path = Path(source.removeprefix("file://")).resolve()
+    in_root = path.is_relative_to(Path(allowed_local_media_path).resolve())
+    if in_root and path.as_uri() == "file://" + str(path):
+        with closing(Image.open(path)) as image:
+            plain_rgb_png = image.format == "PNG" and image.mode == "RGB"
+        if plain_rgb_png:
+            # vLLM applies EXIF/XMP orientation (eXIf or text chunks); the
+            # base64 path drops it.
+            with path.open("rb") as stream:
+                stream.seek(8)
+                while header := stream.read(8):
+                    if len(header) != 8 or header[4:] not in (
+                        b"IHDR",
+                        b"IDAT",
+                        b"IEND",
+                    ):
+                        break
+                    if header[4:] == b"IEND":
+                        return "file://" + str(path)
+                    stream.seek(int.from_bytes(header[:4], "big") + 4, 1)
+    return _encode_single_image_source(source)

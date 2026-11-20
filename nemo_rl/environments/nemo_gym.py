@@ -27,7 +27,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Dict, List, NotRequired, Optional, Protocol, Self, TypedDict
@@ -80,6 +80,7 @@ from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym_multimodal import (
     _has_image_before_first_trainable_output,
     _index_per_turn_images,
+    _initial_image_request_url,
     _is_trainable_output_item,
     _without_initial_media_sources,
     normalize_media_in_examples,
@@ -737,6 +738,9 @@ class NemoGymConfig(TypedDict):
     # Opt-in recovery for token-prefix discontinuities in multi-turn rollouts.
     # The default is supplied by NemoGymPostprocessConfig.
     truncate_noncontiguous_episodes: bool
+    # Plain RGB PNG prompt images under this path go to vLLM as file URLs instead
+    # of base64. Requires token capture with vLLM generation.
+    prompt_image_file_url_root: NotRequired[Optional[str]]
     # Ledger-authoritative token capture (token_capture.enabled): the dumped
     # TokenCaptureConfig. Turns on external staging in Gym's policy model
     # server, switches run_rollouts to receipt mode, and assembles receipts
@@ -1386,6 +1390,15 @@ Depending on your data shape, you may want to change these values."""
         self._token_capture_enabled = bool(
             token_capture and token_capture.get("enabled")
         )
+        # Only token capture trains on the pixels vLLM read from these files.
+        if self.cfg.get("prompt_image_file_url_root") and not (
+            self._token_capture_enabled
+            and token_capture.get("generation_backend") == "vllm"
+        ):
+            raise ValueError(
+                "env.nemo_gym.prompt_image_file_url_root requires "
+                "token_capture.enabled with vLLM generation"
+            )
         self._server_client = None
         self._checkpoint_adapter = None
         self._control_headers = {}
@@ -1852,10 +1865,24 @@ Depending on your data shape, you may want to change these values."""
 
         maybe_patch_fastokens(bool(self.cfg.get("use_fastokens")))
 
+        # Ray preserves sibling aliases. Isolate task state on this actor while
+        # keeping each shared request intact for batch-wide media normalization.
+        request_rows = []
+        for example in nemo_gym_examples:
+            params = get_nemo_gym_task_input(example).get("responses_create_params")
+            request_rows.append(copy.deepcopy(example, memo={id(params): params}))
+        nemo_gym_examples = request_rows
+
         # Normalize local media before shipping requests to vLLM. Helper is a no-op
         # for text-only rows and already-qualified URLs.
         # Megatron's HTTP backend consumes the same normalized Responses payload.
-        normalize_media_in_examples(nemo_gym_examples)
+        normalize_media_in_examples(
+            nemo_gym_examples,
+            image_encoder=partial(
+                _initial_image_request_url,
+                allowed_local_media_path=self.cfg.get("prompt_image_file_url_root"),
+            ),
+        )
 
         if any(is_nemo_gym_task(row) for row in nemo_gym_examples):
             _prepare_materialized_nemo_gym_rows(
@@ -2142,6 +2169,9 @@ Depending on your data shape, you may want to change these values."""
         except (RuntimeError, OSError) as error:
             # An unfetchable manifest finalizes as a placeholder row.
             print(f"manifest({rollout_id}) fetch failed: {error}", flush=True)
+        # The request echo repeats every prompt image as base64; the controller
+        # already has the request.
+        nemo_gym_result.pop("responses_create_params", None)
         return {
             "message_log": [],
             "input_message_log": [],
@@ -3188,6 +3218,7 @@ def _build_gym_actor_config(
     tokenizer_config = nemo_gym_dict.pop("tokenizer_config", None)
     if nemo_gym_dict.pop("dynamo_dialect", False):
         _apply_dynamo_dialect(nemo_gym_dict)
+    prompt_image_file_url_root = nemo_gym_dict.pop("prompt_image_file_url_root", None)
     external_service_readiness = extract_external_service_readiness(nemo_gym_dict)
     port_range = {
         key: value
@@ -3273,6 +3304,7 @@ def _build_gym_actor_config(
         invalid_tool_call_patterns=postprocess_cfg.invalid_tool_call_patterns,
         thinking_tags=postprocess_cfg.thinking_tags,
         tokenizer_config=tokenizer_config,
+        prompt_image_file_url_root=prompt_image_file_url_root,
         require_routed_experts=enable_router_replay,
         routed_experts_dtype=routed_experts_dtype,
         use_fastokens=use_fastokens,

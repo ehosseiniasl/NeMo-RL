@@ -26,6 +26,7 @@ from nemo_rl.environments.nemo_gym_multimodal import (
     _extract_static_video_messages,
     _has_image_before_first_trainable_output,
     _index_per_turn_images,
+    _initial_image_request_url,
     _inject_vllm_mm_processor_kwargs,
     _make_overlength_filtered_video_example,
     _remove_vllm_mm_processor_kwargs,
@@ -404,3 +405,25 @@ def test_without_initial_media_sources_reports_unconsumed_sources():
 
 def test_without_initial_media_sources_passes_through_non_list_messages():
     assert _without_initial_media_sources("not-a-list", []) == ("not-a-list", False)
+
+
+def test_initial_image_request_url_sends_only_plain_rgb_pngs_as_file_urls(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    plain, tagged, rgba, jpeg = (root / f for f in ("a.png", "b.png", "c.png", "d.jpg"))
+    outside = tmp_path / "e.png"
+    escaped = root / "has #.png"
+    symlink = root / "outside.png"
+    symlink.symlink_to(outside)
+    for path in (plain, jpeg, outside, escaped):
+        Image.new("RGB", (2, 2)).save(path)
+    exif = Image.Exif()
+    exif[0x0112] = 6  # Orientation
+    Image.new("RGB", (2, 2)).save(tagged, exif=exif)
+    Image.new("RGBA", (2, 2)).save(rgba)
+    urls = [
+        _initial_image_request_url(str(path), allowed_local_media_path=str(root))
+        for path in (plain, tagged, rgba, jpeg, outside, escaped, symlink)
+    ]
+    assert urls[0] == plain.resolve().as_uri()
+    assert all(url.startswith("data:image/") for url in urls[1:])

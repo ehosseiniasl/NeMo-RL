@@ -339,10 +339,15 @@ def test_receipt_postprocess_fetches_manifest_and_selects_terminal_row() -> None
     result = asyncio.run(
         env._postprocess_receipt_mode(
             {"_ng_rollout_id": "r0"},
-            {"reward": 1.0, "terminal_response_id": "resp-c2"},
+            {
+                "reward": 1.0,
+                "terminal_response_id": "resp-c2",
+                "responses_create_params": {"input": []},
+            },
         )
     )
 
+    assert result["full_result"] == {"reward": 1.0, "terminal_response_id": "resp-c2"}
     call = env._control.await_args
     assert call.args == (
         "GET",
