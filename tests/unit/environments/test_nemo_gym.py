@@ -2257,6 +2257,61 @@ def test_nemo_gym_run_rollouts_normalizes_mixed_media_before_dispatch(tmp_path):
     asyncio.run(_run())
 
 
+def test_nemo_gym_capture_rollouts_send_png_file_urls(tmp_path):
+    image_path = tmp_path / "still.png"
+    Image.new("RGB", (2, 2)).save(image_path)
+    row = {
+        "_rowidx": 0,
+        "agent_ref": {"name": "agent"},
+        "responses_create_params": {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": str(image_path)}],
+                }
+            ]
+        },
+    }
+
+    class _RolloutCollectionHelper:
+        def run_examples(
+            self, examples, head_server_config, route_failures_to_sidecar=False
+        ):
+            del head_server_config, route_failures_to_sidecar
+            part = examples[0]["responses_create_params"]["input"][0]["content"][0]
+            assert part["image_url"] == image_path.resolve().as_uri()
+
+            async def _completed_result(row):
+                return row, {"reward": 1.0}
+
+            return [_completed_result(row) for row in examples]
+
+    class _MockSelf:
+        cfg = {"prompt_image_file_url_root": str(tmp_path)}
+        rch = _RolloutCollectionHelper()
+        head_server_config = object()
+        _token_capture_enabled = True
+        _forest_training = False
+        _tokenizer = object()
+        _stream_rollouts = NemoGym.__ray_metadata__.modified_class._stream_rollouts
+
+        def _require_spinup(self):
+            pass
+
+        async def _postprocess_receipt_mode(self, row, result):
+            return {"message_log": []}
+
+    async def _run():
+        return [
+            item
+            async for item in NemoGym.__ray_metadata__.modified_class.run_rollouts(
+                _MockSelf(), [row], "test"
+            )
+        ]
+
+    assert len(asyncio.run(_run())) == 1
+
+
 @pytest.mark.parametrize("modality", ["image", "video"])
 def test_nemo_gym_megatron_multimodal_response_round_trip(tmp_path, modality):
     """Round-trip normalized media and a mocked Megatron HTTP response through Gym."""

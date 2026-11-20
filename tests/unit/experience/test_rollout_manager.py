@@ -26,14 +26,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pickle
 import tempfile
 import uuid
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from PIL import Image
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneCheckpointBarrier,
@@ -47,7 +50,8 @@ from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.data.processors import nemo_gym_data_processor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentReturn
-from nemo_rl.environments.nemo_gym import NemoGymShardSet
+from nemo_rl.environments.nemo_gym import NemoGym, NemoGymShardSet
+from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
 from nemo_rl.experience.failures import (
     GenerationUnavailable,
     GymTerminalEpisodeFailure,
@@ -1647,8 +1651,153 @@ def test_nemo_gym_build_inputs_preserves_materialized_task_and_stamps_sampling()
         }
         assert "responses_create_params" not in row
     assert [row["_rowidx"] for row in rows] == [0, 1]
-    rows[0]["task_input"]["task_data"]["state"].append("meeting-2")
-    assert rows[1]["task_input"]["task_data"] == {"state": ["meeting-1"]}
+    assert (
+        rows[0]["task_input"]["responses_create_params"]
+        is rows[1]["task_input"]["responses_create_params"]
+    )
+    assert (
+        rows[0]["task_input"]["responses_create_params"]
+        is not input_sample["extra_env_info"]["task_input"]["responses_create_params"]
+    )
+    assert (
+        rows[0]["task_input"]["task_data"]
+        is rows[1]["task_input"]["task_data"]
+        is input_sample["extra_env_info"]["task_input"]["task_data"]
+    )
+
+
+def test_capture_controller_does_not_deepcopy_task_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _WorkerPayload(dict):
+        def __deepcopy__(self, memo: dict) -> dict:
+            raise AssertionError("task payload must only be copied on the Gym worker")
+
+    payload = _WorkerPayload(state=["initial"])
+    sample = {
+        "idx": 7,
+        "extra_env_info": {
+            "agent_ref": {"name": "agent"},
+            "responses_create_params": {},
+            "task_data": payload,
+        },
+    }
+    impl = _nemo_gym_impl(True)
+
+    async def run_rollouts(*args: object, **kwargs: object) -> tuple:
+        return (
+            [
+                Completion(
+                    message_log=[],
+                    env_extras={"ng_receipt": {"capture_key": "r0", "manifest": []}},
+                    reward=1.0,
+                    truncated=False,
+                )
+            ],
+            [],
+            {},
+        )
+
+    monkeypatch.setattr(impl, "_run_rollouts", run_rollouts)
+    record = asyncio.run(impl.run_rollout(sample))
+    assert record.extra_env_info["task_data"] is payload
+    assert record.extra_env_info["attribution_key"] == "agent"
+    assert "attribution_key" not in sample["extra_env_info"]
+    assert sample["extra_env_info"]["responses_create_params"] == {}
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("materialized", [False, True])
+@pytest.mark.parametrize("capture", [False, True])
+def test_nemo_gym_launch_isolates_task_state_on_worker(
+    materialized: bool, capture: bool, tmp_path: Path
+) -> None:
+    image_path = tmp_path / "prompt.png"
+    Image.new("RGB", (2, 2)).save(image_path)
+    task_input = {
+        "responses_create_params": {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": str(image_path)}],
+                }
+            ],
+        },
+        "task_data": {"state": ["initial"]},
+    }
+    extra_env_info = (
+        {
+            "task_id": {"taskset": "workplace:train", "task_id": "17"},
+            "task_input": task_input,
+        }
+        if materialized
+        else {"agent_ref": {"name": "agent"}, **task_input}
+    )
+    sample = {"extra_env_info": extra_env_info}
+    original = deepcopy(sample)
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    rows = impl._build_inputs(sample, task_index=7, rollout_ids=["r0", "r1"])
+    controller_rows = deepcopy(rows)
+    dispatched = []
+
+    class _RolloutCollectionHelper:
+        def run_examples(self, examples: list[dict], **kwargs: object) -> list:
+            del kwargs
+            inputs = [get_nemo_gym_task_input(row) for row in examples]
+            assert all(item["task_data"]["state"] == ["initial"] for item in inputs)
+            params = inputs[0]["responses_create_params"]
+            assert all(item["responses_create_params"] is params for item in inputs)
+            assert params["input"][0]["content"][0]["image_url"].startswith("data:")
+            inputs[0]["task_data"]["state"].append("worker-mutation")
+            if len(inputs) > 1:
+                assert inputs[1]["task_data"]["state"] == ["initial"]
+            dispatched.append(examples)
+
+            async def complete(row: dict) -> tuple[dict, dict]:
+                return row, {"response": {"output": []}, "reward": 1.0}
+
+            return [complete(row) for row in examples]
+
+    class _GymWorker:
+        cfg = {}
+        rch = _RolloutCollectionHelper()
+        head_server_config = object()
+        _tokenizer = object()
+        _token_capture_enabled = capture
+        _forest_training = False
+        _stream_rollouts = NemoGym.__ray_metadata__.modified_class._stream_rollouts
+
+        def _require_spinup(self) -> None:
+            pass
+
+        def list_environment_server_routes(self) -> dict[str, str]:
+            return {"workplace:train": "environment"}
+
+        async def _postprocess_receipt_mode(self, row: dict, result: dict) -> dict:
+            return {"message_log": []}
+
+        def _postprocess_nemo_gym_to_nemo_rl_result(
+            self, row: dict, result: dict, tokenizer: object, **kwargs: object
+        ) -> dict:
+            return {"message_log": []}
+
+    async def run(pending: list[dict]) -> list:
+        # A batch's shared references survive serialization across the actor boundary.
+        worker_rows = pickle.loads(pickle.dumps(pending))
+        return [
+            item
+            async for item in NemoGym.__ray_metadata__.modified_class.run_rollouts(
+                _GymWorker(), worker_rows, "test"
+            )
+        ]
+
+    assert len(asyncio.run(run(rows))) == 2
+    assert len(asyncio.run(run(rows[1:]))) == 1
+    assert [row["_ng_rollout_id"] for row in dispatched[0]] == ["r0", "r1"]
+    assert dispatched[1][0]["_ng_rollout_id"] == "r1"
+    assert sample == original
+    assert rows == controller_rows
 
 
 def test_nemo_gym_build_inputs_stamps_a_task_without_responses_create_params():
@@ -2696,9 +2845,15 @@ class TestGenerateForFinalizationFlow:
     def test_retries_infrastructure_failure_with_stable_logical_ids(self):
         buf = _FakeCaptureBuffer()
         attempts = 0
+        task_data = {"state": ["initial"]}
+        sample = {"prompt": "p", "idx": 4, "extra_env_info": {"task_data": task_data}}
+        original = deepcopy(sample)
+        attempt_inputs = []
 
         async def _fail_once(_sample):
             nonlocal attempts
+            assert _sample["extra_env_info"]["task_data"] is task_data
+            attempt_inputs.append(_sample)
             attempts += 1
             if attempts == 1:
                 raise GenerationUnavailable("worker disappeared")
@@ -2709,8 +2864,17 @@ class TestGenerateForFinalizationFlow:
             backoff_base_s=0.0,
         )
 
-        request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 4}))
+        request, _ = _run(mgr.generate_for_finalization(sample))
 
+        assert sample == original
+        assert (
+            attempt_inputs[0]["extra_env_info"]
+            is not attempt_inputs[1]["extra_env_info"]
+        )
+        assert [
+            item["extra_env_info"][NEMO_GYM_GROUP_ATTEMPT_KEY]
+            for item in attempt_inputs
+        ] == [0, 1]
         assert request.prompt_idx == 4
         assert attempts == 2
         assert len(buf.reserve_rollout_ids) == 2

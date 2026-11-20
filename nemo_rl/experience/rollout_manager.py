@@ -1214,7 +1214,13 @@ class AsyncNemoGymRolloutImpl:
             raise ValueError(
                 "NeMo-Gym resolved one prompt group to inconsistent attribution keys"
             )
-        record_extra_env_info = copy.deepcopy(input_sample["extra_env_info"])
+        source_extra_env_info = input_sample["extra_env_info"]
+        assert source_extra_env_info is not None
+        record_extra_env_info = (
+            source_extra_env_info.copy()
+            if receipt_mode
+            else copy.deepcopy(source_extra_env_info)
+        )
         record_extra_env_info["attribution_key"] = attribution_key
         resolved_agent_ref = rollout_inputs[0].get("agent_ref")
         if resolved_agent_ref is not None:
@@ -1261,8 +1267,8 @@ class AsyncNemoGymRolloutImpl:
         generation_indices: Optional[list[int]] = None,
     ) -> list[dict]:
         """Build N row dicts from input_sample, applying generation config params."""
-        # Build a template row from the input_sample's extra_env_info, applying generation params.
-        template_row: dict = copy.deepcopy(input_sample["extra_env_info"])  # type: ignore
+        # Copy only containers changed here; the Gym actor isolates nested task state.
+        template_row: dict = dict(input_sample["extra_env_info"])  # type: ignore
         # One fresh ID per run_rollout attempt, shared by all sibling rows.
         # Gym keys rollouts by task + rollout index (observability capture when
         # no _ng_rollout_id is set, Harbor job folders), so a repeated dataset
@@ -1307,7 +1313,7 @@ class AsyncNemoGymRolloutImpl:
             )
         rows = []
         for i in indices:
-            row = copy.deepcopy(template_row)
+            row = dict(template_row)
             row["_rowidx"] = i
             row[NEMO_GYM_GROUP_ID_KEY] = group_id
             row[NEMO_GYM_GROUP_ATTEMPT_KEY] = group_attempt
@@ -3079,9 +3085,11 @@ class RolloutManager:
         group_id = recovery_group.group_id
         start_version = recovery_group.start_weight_version
         rollout_ids = tuple(recovery_group.gate_rollout_ids)
-        attempt_input_sample = copy.deepcopy(input_sample)
-        attempt_extra_env_info = attempt_input_sample.get("extra_env_info")
+        attempt_input_sample = input_sample.copy()
+        attempt_extra_env_info = input_sample.get("extra_env_info")
         if isinstance(attempt_extra_env_info, dict):
+            attempt_extra_env_info = dict(attempt_extra_env_info)
+            attempt_input_sample["extra_env_info"] = attempt_extra_env_info
             attempt_extra_env_info[NEMO_GYM_GROUP_ID_KEY] = group_id
             attempt_extra_env_info[NEMO_GYM_GROUP_ATTEMPT_KEY] = (
                 max(len(sibling.attempts) for sibling in recovery_group.siblings) - 1

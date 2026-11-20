@@ -18,6 +18,7 @@ import math
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, cast
 
 from pydantic import (
@@ -2306,6 +2307,30 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     # ``env`` is required in production configs, but model_construct-based unit
     # configs can omit it. Only apply rollout-path validation when it is present.
     env_config = getattr(master_config, "env", None)
+    gym_config = (env_config or {}).get("nemo_gym") or {}
+    image_root = gym_config.get("prompt_image_file_url_root")
+    if image_root is not None:
+        # vLLM enforces the media allowlist when opening the file. Megatron's
+        # HTTP server setup does not configure an equivalent allowlist.
+        if not (token_capture_config.enabled and generation_cfg["backend"] == "vllm"):
+            raise ValueError(
+                "env.nemo_gym.prompt_image_file_url_root requires "
+                "token_capture.enabled with vLLM generation"
+            )
+        if not isinstance(image_root, str) or not Path(image_root).is_absolute():
+            raise ValueError(
+                "env.nemo_gym.prompt_image_file_url_root must be an absolute path"
+            )
+        media_root = (generation_cfg.get("vllm_kwargs") or {}).get(
+            "allowed_local_media_path"
+        )
+        if not media_root or not Path(image_root).resolve().is_relative_to(
+            Path(media_root).resolve()
+        ):
+            raise ValueError(
+                "env.nemo_gym.prompt_image_file_url_root must be under "
+                "policy.generation.vllm_kwargs.allowed_local_media_path"
+            )
 
     penalties_enabled = (
         algo_cfg.invalid_tool_call_advantage is not None
