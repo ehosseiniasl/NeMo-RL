@@ -46,6 +46,11 @@ EXP_VARIANT="${REFIT_TRANSPORT:-null}"
 if [[ "${KILL_DURING_REFIT:-false}" == "true" ]]; then EXP_VARIANT+="-refit"; fi
 if [[ "${FREEZE_VICTIM:-false}" == "true" ]]; then EXP_VARIANT+="-frozen"; fi
 if [[ "${RESTART_DEAD_SHARDS:-false}" == "true" ]]; then EXP_VARIANT+="-restart"; fi
+# This one is a config override rather than an environment variable, so it is read off
+# the argument list. Without it the refit-actor variant shares a folder with the plain
+# KILL_DURING_REFIT run above it in the lane and the `rm -rf` below wipes that run's
+# artifacts -- the same failure the comment above describes.
+if [[ "$*" == *refit_actor.enabled=true* ]]; then EXP_VARIANT+="-refitactor"; fi
 
 EXP_DIR=$SCRIPT_DIR/$EXP_NAME/$EXP_VARIANT
 LOG_DIR=$EXP_DIR/logs
