@@ -1979,7 +1979,7 @@ def setup_single_controller(
         if not is_ppo_run(master_config):
             validate_grpo_chunk_cap_alignment(
                 master_config,
-                trainer.sharding_annotations.get_axis_size("data_parallel"),
+                trainer.data_parallel_size,
             )
             return trainer, None, time_metrics
 

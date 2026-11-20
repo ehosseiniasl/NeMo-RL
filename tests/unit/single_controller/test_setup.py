@@ -4077,7 +4077,7 @@ def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
     mc.policy["dynamic_batching"] = {"enabled": True}
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
-    trainer.sharding_annotations.get_axis_size.return_value = 4
+    trainer.data_parallel_size = 4
     patched_factories["setup_response_data"].return_value = (list(range(8)), None)
 
     with (
