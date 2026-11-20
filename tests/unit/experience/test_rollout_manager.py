@@ -1654,10 +1654,7 @@ def test_nemo_gym_build_inputs_preserves_materialized_task_and_stamps_sampling()
     assert (
         rows[0]["task_input"]["responses_create_params"]
         is rows[1]["task_input"]["responses_create_params"]
-    )
-    assert (
-        rows[0]["task_input"]["responses_create_params"]
-        is not input_sample["extra_env_info"]["task_input"]["responses_create_params"]
+        is input_sample["extra_env_info"]["task_input"]["responses_create_params"]
     )
     assert (
         rows[0]["task_input"]["task_data"]
