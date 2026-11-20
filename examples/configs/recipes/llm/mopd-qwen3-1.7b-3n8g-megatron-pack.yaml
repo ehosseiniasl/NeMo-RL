@@ -107,16 +107,14 @@ env:
     # Use legacy agent orchestration.
     math_with_judge_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: math_with_judge_simple_agent
     code_gen_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
@@ -130,24 +128,21 @@ env:
             name: workplace_assistant_simple_agent
     mcqa_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: mcqa_simple_agent
     instruction_following_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: instruction_following_simple_agent
     structured_outputs_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents

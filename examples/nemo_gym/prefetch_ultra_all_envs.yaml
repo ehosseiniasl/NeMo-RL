@@ -11,49 +11,44 @@ defaults: legacy_environment_servers/ultra_rlvr.yaml
 env:
   should_use_nemo_gym: true
   nemo_gym:
-    # code_gen requires sandbox_config.image, and the dry run validates it. The dry run starts no
-    # sandbox, so any string works here.
+    # Dry-run prefetch validates this image without contacting the sandbox provider.
     code_gen:
       resources_servers:
         code_gen:
           sandbox_config:
-            image: prefetch-placeholder
+            image: 942195279341.dkr.ecr.us-east-2.amazonaws.com/yifuw@sha256:e70313d68f15a44b7ae5ea6a8f7f1a60ab903699a7be5c27ca7ed23b305a3d59
+
     swe_pivot_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: swe_pivot_tool_simulation_agent
     terminal_multi_harness_stirrup_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: terminal_multi_harness_stirrup_agent
     terminal_multi_harness_agent006_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: terminal_multi_harness_agent006_agent
     terminal_multi_harness_opencode_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: terminal_multi_harness_opencode_agent
     terminal_multi_harness_codex_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
@@ -74,8 +69,7 @@ env:
             name: swe_agents_val
     litmus_agent_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents

@@ -391,8 +391,7 @@ env:
   nemo_gym:
     abstention_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
@@ -413,24 +412,21 @@ env:
             name: genrm_simple_agent_reasoning_off
     instruction_following_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: instruction_following_simple_agent
     inverse_if_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: inverse_if_simple_agent
     multichallenge_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents

@@ -35,48 +35,42 @@ env:
       - resources_servers/sav_tracks/configs/sav_tracks.yaml
     math_with_judge_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: math_with_judge_simple_agent
     mcqa_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: mcqa_simple_agent
     gui_coordinate_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: gui_coordinate_simple_agent
     string_match_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: string_match_simple_agent
     circle_click_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
             name: circle_click_simple_agent
     circle_count_environment_server:
       environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
+        single_agent_turn_legacy:
           entrypoint: app.py
           agent_server:
             type: responses_api_agents
