@@ -658,13 +658,14 @@ class TQWorkerMixin:
             )
             if is_leader:
                 dp_client = self._require_dp_client()
+                shared_media = {}
                 if local_batch:
                     td = dp_client.get_data(
                         meta,
                         select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
                     )
                 else:
-                    td = fetch_columns(dp_client, meta, meta.fields)
+                    td, shared_media = fetch_columns(dp_client, meta, meta.fields)
                 data = _materialize_fetched(
                     td,
                     local_batch=local_batch,
@@ -673,6 +674,7 @@ class TQWorkerMixin:
                     pad_to_seqlen=pad_to_seqlen,
                     tags=meta.tags,
                 )
+                data.update(shared_media)
                 if ship_fragments:
                     fragments_by_row, _, _ = self._route_fragments_by_row(plans)
                     data[_ROUTE_BLOB], data[_ROUTE_INDEX] = _pack_route_fragments(
@@ -712,13 +714,14 @@ class TQWorkerMixin:
             return data
 
         dp_client = self._require_dp_client()
+        shared_media = {}
         if local_batch:
             td = dp_client.get_data(
                 meta,
                 select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
             )
         else:
-            td = fetch_columns(dp_client, meta, meta.fields)
+            td, shared_media = fetch_columns(dp_client, meta, meta.fields)
         data = _materialize_fetched(
             td,
             local_batch=local_batch,
@@ -727,6 +730,7 @@ class TQWorkerMixin:
             pad_to_seqlen=pad_to_seqlen,
             tags=meta.tags,
         )
+        data.update(shared_media)
         data = self._maybe_assemble_routed_experts(meta, data)
         attach_message_log_view(data)
         trace_tq_fetch_payload(

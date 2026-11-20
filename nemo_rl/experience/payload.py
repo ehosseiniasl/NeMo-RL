@@ -23,8 +23,10 @@ from tensordict import TensorDict
 
 from nemo_rl.data.interfaces import LLMMessageLogType, VLMMessageLogType
 from nemo_rl.data.multimodal_utils import (
+    MEDIA_OWNER_TAG,
     encode_multimodal_for_wire,
     multimodal_row_tags,
+    shared_media_owners,
 )
 from nemo_rl.data_plane.codec import pack_jagged_fields
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
@@ -198,6 +200,7 @@ def pack_payload(
     weight_version: int,
     group_id: str,
     prompt_idx: int,
+    share_identical_media: bool = False,
 ) -> tuple[list[str], TensorDict, list[dict[str, Any]]]:
     """Pack a producer batch into (sample_ids, fields, tags) for put_samples.
 
@@ -207,6 +210,7 @@ def pack_payload(
         group_id: Per-group identifier used as the sample_id prefix and stamped
             on every row's tag; the caller owns uniqueness.
         prompt_idx: Stable dataset prompt index stamped on every row's tag.
+        share_identical_media: Store identical packed media once per group.
 
     Returns:
         Sample IDs of the form ``{group_id}_g{i}``, a jagged-packed TensorDict
@@ -224,8 +228,9 @@ def pack_payload(
         or (isinstance(v, np.ndarray) and v.dtype == object)
     }
     multimodal = BatchedDataDict[Any](train_batch).get_multimodal_dict(as_tensors=False)
+    owners = shared_media_owners(multimodal, n) if share_identical_media else {}
     for key, value in multimodal.items():
-        wire_value = encode_multimodal_for_wire(key, value)
+        wire_value = encode_multimodal_for_wire(key, value, owners)
         if wire_value is not None:
             tensor_fields[key] = wire_value
     fields_td = pack_jagged_fields(
@@ -248,4 +253,6 @@ def pack_payload(
         }
         for i in range(n)
     ]
+    for row, owner in owners.items():
+        tags[row][MEDIA_OWNER_TAG] = sample_ids[owner]
     return sample_ids, fields_td, tags

@@ -10,9 +10,11 @@ import pytest
 import torch
 
 from nemo_rl.data.multimodal_utils import (
+    MEDIA_OWNER_TAG,
     PackedTensor,
     encode_multimodal_for_wire,
     multimodal_row_tags,
+    shared_media_owners,
 )
 from nemo_rl.data_plane.column_io import kv_first_write, read_columns, write_columns
 from nemo_rl.data_plane.schema import GLOBAL_FORWARD_PAD_SEQLEN
@@ -302,3 +304,89 @@ def test_prompt_group_producer_contract(tq_client, reader, dense_producer, produ
                 ]
     finally:
         tq_client.clear_samples(None, partition)
+
+
+@pytest.mark.parametrize("reader", ["driver", "worker"])
+@pytest.mark.parametrize(
+    ("indices", "physical", "counts"),
+    [
+        ([1, 2, 1], 3, [1, 2, 1]),
+        ([2, 3, 1, 2], 3, [2, 0, 1, 2]),
+        ([0, 1], 1, [1, 1]),
+        ([1, 0, 3], 1, [1, 1, 0]),
+        ([0, 1, 2], 3, [1, 1, 2]),
+    ],
+)
+def test_shared_prompt_media_reads_like_unshared(
+    tq_client_backends, reader, indices, physical, counts
+):
+    """Shared owners survive reordered/empty shards, packing and dtype casts."""
+    client = tq_client_backends
+    prompt = torch.arange(96.0).reshape(2, 3, 4, 4)
+    pixels = PackedTensor(
+        [prompt, prompt.clone(), prompt, torch.ones(1, 3, 4, 4)],
+        dim_to_pack=0,
+        _row_offsets=[0, 1, 2, 4, 4],
+        _segment_indices=[0, 1, 2, 3],
+    )
+    media = {"pixel_values": pixels, "imgs_sizes": pixels.to_dtype(torch.int32)}
+    batch = {
+        "input_ids": torch.arange(8).reshape(4, 2),
+        "input_lengths": torch.full((4,), 2),
+        "sample_mask": torch.ones(4),
+        **media,
+    }
+    ids, fields, tags = pack_payload(
+        batch,
+        weight_version=0,
+        group_id="group",
+        prompt_idx=0,
+        share_identical_media=True,
+    )
+    assert [tag.get(MEDIA_OWNER_TAG) for tag in tags] == [None, ids[0], None, None]
+    partition = f"shared-media-{uuid4().hex}"
+    try:
+        meta = client.put_samples(ids, partition, fields, tags=tags)
+        meta.sequence_lengths = [2] * 4
+        result = _read(client, meta.subset(indices), reader)
+        assert torch.equal(result["input_ids"], batch["input_ids"][indices])
+        for key, original in media.items():
+            packed = result[key]
+            assert len(packed.tensors) == physical
+            assert packed.logical_segment_counts_by_row() == counts
+            assert torch.equal(packed.as_tensor(), original.slice(indices).as_tensor())
+            repacked = PackedTensor.concat(
+                [packed.slice([i]) for i in range(len(indices))]
+            )
+            converted = repacked.to_dtype(torch.bfloat16)
+            assert len(converted.tensors) == physical
+            assert converted.logical_segment_counts_by_row() == counts
+            assert len({t.data_ptr() for t in converted.tensors}) == physical
+            assert torch.equal(
+                converted.as_tensor(), original.slice(indices).as_tensor().bfloat16()
+            )
+    finally:
+        client.clear_samples(None, partition)
+
+
+@pytest.mark.parametrize("case", ["empty", "segmentless", "mixed", "nonempty_sizes"])
+def test_shared_media_owners_skips_only_zero_element_rows(case: str) -> None:
+    empty = torch.empty(0, 12)
+    # Nonempty zero-valued tensors still contain a payload worth sharing.
+    image = torch.zeros(2, 12)
+    if case == "segmentless":
+        pixels = PackedTensor.empty_rows_like(PackedTensor([empty], dim_to_pack=0), 2)
+    else:
+        rows = (
+            [empty, image, empty.clone(), image.clone()]
+            if case == "mixed"
+            else [empty, empty]
+        )
+        pixels = PackedTensor(rows, dim_to_pack=0)
+    media = {"pixel_values": pixels}
+    expected = {3: 1} if case == "mixed" else {}
+    if case == "nonempty_sizes":
+        sizes = torch.zeros(1, 2, dtype=torch.int32)
+        media["imgs_sizes"] = PackedTensor([sizes, sizes.clone()], dim_to_pack=0)
+        expected = {1: 0}
+    assert shared_media_owners(media, len(pixels)) == expected

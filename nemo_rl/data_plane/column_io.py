@@ -37,8 +37,11 @@ from tensordict import TensorDict
 
 from nemo_rl.data.llm_message_utils import attach_message_log_view
 from nemo_rl.data.multimodal_utils import (
+    MEDIA_OWNER_TAG,
     PACKED_MULTIMODAL_FIELDS,
     PER_TOKEN_MULTIMODAL_FIELDS,
+    PackedTensor,
+    reassemble_packed_multimodal,
     row_shapes_key,
 )
 from nemo_rl.data_plane.codec import materialize, pack_jagged_fields
@@ -94,54 +97,81 @@ def fetch_columns(
     dp_client: DataPlaneClient,
     meta: KVBatchMeta,
     select_fields: Sequence[str] | None,
-) -> TensorDict:
-    """Fetch packed media only from the rows that carry it.
+) -> tuple[TensorDict, dict[str, PackedTensor]]:
+    """Fetch wire columns and decode compact shared media in requested row order.
 
-    The data plane requires every requested field on every requested row
-    (TQ narrows a mixed fetch and the adapter raises). Geometry tags say
-    which rows carry each packed field, so fields sharing a row set are
-    fetched together and rows without media get empty entries. Every other
-    field, per-token media included, must exist on every row.
+    Packed fields are fetched only for rows with media geometry. Shared owners
+    are fetched once, including owners outside the requested shard. An owner
+    must remain immutable and readable in the same partition until every
+    referencing row has finished its reads.
+
+    Returns:
+        Ordinary wire columns and a dictionary of already-decoded compact
+        ``PackedTensor`` media. Both follow ``meta.sample_ids`` row order. Merge
+        the media dictionary after materializing the ordinary columns.
 
     Raises:
-        ValueError: Fields are unspecified, or sparse media wire data is not
-            nested.
+        ValueError: Fields are unspecified, or sparse wire data or geometry is
+            invalid.
         KeyError: A requested field is missing from one of its selected rows.
     """
     if select_fields is None:
         raise ValueError("fetch_columns requires explicit select_fields")
+    tags = meta.tags or []
+    compact = any(MEDIA_OWNER_TAG in tag for tag in tags)
     all_rows = tuple(range(len(meta.sample_ids)))
-    groups: dict[tuple[int, ...], list[str]] = {}
+    groups: dict[tuple[tuple[int, ...], tuple[str, ...], bool], list[str]] = {}
     for key in select_fields:
-        indices = all_rows
-        if key in PACKED_MULTIMODAL_FIELDS and meta.tags is not None:
+        indices, sources = all_rows, tuple(meta.sample_ids)
+        packed = key in PACKED_MULTIMODAL_FIELDS and meta.tags is not None
+        if packed:
             indices = tuple(
                 i
-                for i, tag in enumerate(meta.tags)
+                for i, tag in enumerate(tags)
                 if tag.get(row_shapes_key(key), {}).get("shapes")
             )
+            sources = tuple(
+                tags[i].get(MEDIA_OWNER_TAG, meta.sample_ids[i]) for i in indices
+            )
         if indices:
-            groups.setdefault(indices, []).append(key)
+            groups.setdefault((indices, sources, compact and packed), []).append(key)
 
     result = TensorDict({}, batch_size=[len(all_rows)])
-    for indices, fields in groups.items():
+    media: dict[str, PackedTensor] = {}
+    for (indices, sources, decode), fields in groups.items():
+        own = [meta.sample_ids[i] for i in indices]
+        ids = list(dict.fromkeys(sources)) if decode or sources != tuple(own) else own
         fetched = dp_client.get_samples(
-            sample_ids=[meta.sample_ids[i] for i in indices],
-            partition_id=meta.partition_id,
-            select_fields=fields,
+            sample_ids=ids, partition_id=meta.partition_id, select_fields=fields
         )
+        if decode:
+            owners = dict(zip(sources, indices))
+            decoded: dict[str, Any] = dict(fetched.items())
+            reassemble_packed_multimodal(decoded, [tags[owners[s]] for s in ids])
+            positions = {owner: i for i, owner in enumerate(ids)}
+            rows = [len(ids)] * len(all_rows)
+            for row, source in zip(indices, sources, strict=True):
+                rows[row] = positions[source]
+            for key, packed_value in decoded.items():
+                packed_value.enable_deduplication()  # Preserve IDs through concat.
+                if len(indices) < len(all_rows):
+                    packed_value = PackedTensor.concat(
+                        [packed_value, PackedTensor.empty_rows_like(packed_value, 1)]
+                    )
+                media[key] = packed_value.slice(rows)
+            continue
         for key in fields:
             value = fetched[key]
-            if indices != all_rows:
+            if ids != list(meta.sample_ids):
                 if not isinstance(value, torch.Tensor) or not value.is_nested:
                     raise ValueError(f"Sparse media field {key!r} must be nested")
-                parts = list(value.unbind())
-                rows = [parts[0].new_empty(0) for _ in all_rows]
-                for i, part in zip(indices, parts, strict=True):
-                    rows[i] = part
+                parts = dict(zip(ids, value.unbind(), strict=True))
+                rows = [parts[ids[0]].new_empty(0) for _ in all_rows]
+                for i, source in zip(indices, sources, strict=True):
+                    rows[i] = parts[source]
                 value = torch.nested.as_nested_tensor(rows, layout=torch.jagged)
             result[key] = value
-    return result
+    return result, media
 
 
 def read_columns(
@@ -174,7 +204,7 @@ def read_columns(
         ValueError: Sparse media wire data or metadata is invalid.
         KeyError: A requested field is missing from one of its selected rows.
     """
-    td = fetch_columns(dp_client, meta, select_fields)
+    td, shared_media = fetch_columns(dp_client, meta, select_fields)
     pad_to_seqlen = int((meta.extra_info or {}).get(GLOBAL_FORWARD_PAD_SEQLEN, 0))
     data = materialize(
         td,
@@ -183,6 +213,7 @@ def read_columns(
         pad_to_seqlen=pad_to_seqlen,
         tags=meta.tags,
     )
+    data.update(shared_media)
     attach_message_log_view(data)
     return data
 
