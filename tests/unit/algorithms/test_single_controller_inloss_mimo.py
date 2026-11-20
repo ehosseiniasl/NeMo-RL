@@ -39,6 +39,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import GROUP_ID_TAG
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 
 
 @pytest.fixture
@@ -107,6 +108,7 @@ def production_sc_config():
                 "colocated": {"enabled": False},
                 "top_k": None,
                 "top_p": 1.0,
+                "vllm_cfg": {},
             },
         },
         async_rl=AsyncRLConfig(
@@ -115,7 +117,9 @@ def production_sc_config():
             max_buffered_rollouts=384,
         ),
         env={"should_use_nemo_gym": True},
-        checkpointing={"enabled": False, "metric_name": None},
+        checkpointing=CheckpointingConfig.model_construct(
+            enabled=False, metric_name=None
+        ),
     )
 
 

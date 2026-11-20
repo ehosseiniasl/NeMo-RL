@@ -34,6 +34,7 @@ from nemo_rl.models.megatron.nm4_video_temporal_compression import (
     check_sft_v2_video_temporal_patch_size,
     resolve_video_temporal_compression,
 )
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 _REPO = Path(__file__).parents[3]
@@ -240,7 +241,7 @@ def test_setup_runs_the_check_before_building_the_cluster(tmp_path: Path) -> Non
     master.sft = SimpleNamespace(seed=0)
     master.data["backend"] = "energon"
     master.data_plane = LocalDataPlaneConfig()
-    master.checkpointing = {}
+    master.checkpointing = CheckpointingConfig.model_construct()
     with patch.object(sft_v2, "RayVirtualCluster") as cluster:
         with pytest.raises(ValueError, match="must match"):
             setup_sft_v2(master, MagicMock())
@@ -319,7 +320,7 @@ def test_video_tc_smoke_config_starts_from_the_parent_hf_export() -> None:
     )
     parent = load_config(_MIMO_CONFIGS / "vlm_sft-mimo-nm4-19n4g-512k.yaml")
     master = MasterConfig.model_validate(OmegaConf.to_container(config, resolve=True))
-    assert master.checkpointing.get("pretrained_checkpoint") is None
+    assert master.checkpointing.pretrained_checkpoint is None
     assert master.policy.get("pretrained_checkpoint") is None
     assert master.policy["model_name"] == parent.policy.model_name
     assert resolve_video_temporal_compression(master.policy) == (

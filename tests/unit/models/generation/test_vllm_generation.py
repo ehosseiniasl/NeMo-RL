@@ -882,6 +882,7 @@ async def test_worker_shutdown_cleans_up_an_unavailable_pool(monkeypatch) -> Non
     worker.server_thread = MagicMock()
     worker.http_server = MagicMock()
     worker._sparse_refit_receiver = None
+    worker._routed_experts_stats = RoutedExpertsStats()
     worker.llm = MagicMock(collective_rpc=AsyncMock())
     engine = worker.llm
     pool = MultiAPIServerPool(worker, 2)

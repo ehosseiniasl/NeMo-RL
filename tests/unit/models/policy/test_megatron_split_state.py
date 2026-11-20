@@ -3017,7 +3017,10 @@ class TestKeepTrainMemoryOnGpu:
     def test_nccl_reshard_keeps_cache_and_packs_on_caller_stream(self):
         w = TestPrepareForLpInference._worker()
         w._keep_train_memory_on_gpu = True
-        w.nccl_reshard_refit_info = {"layer_names": [], "misc_meta": {"misc": object()}}
+        w.nccl_reshard_refit_infos = {
+            0: {"layer_names": [], "misc_meta": {"misc": object()}}
+        }
+        w.pp_comm_group = {0: object()}
         w._misc_conversion_tasks = []
         w.model_update_group = object()
         w._iter_params_with_optional_kv_scales = MagicMock(return_value=iter(()))

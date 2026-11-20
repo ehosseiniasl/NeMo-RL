@@ -74,7 +74,7 @@ def test_nm4_compact_configuration_validation(distributed, layerwise, monkeypatc
     options["optimizer"]["use_layer_wise_distributed_optimizer"] = layerwise
     master = MasterConfig.model_validate(data)
     policy = master.policy
-    policy["pretrained_checkpoint"] = master.checkpointing["pretrained_checkpoint"]
+    policy["pretrained_checkpoint"] = master.checkpointing.pretrained_checkpoint
     assert policy["megatron_cfg"]["use_layer_wise_param_layout"] is False
     assert (
         policy["megatron_cfg"]["optimizer"]["use_layer_wise_distributed_optimizer"]

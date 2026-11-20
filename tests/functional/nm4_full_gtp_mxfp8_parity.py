@@ -60,7 +60,7 @@ def make_config(args, *, gtp_size):
     parallel["hybridep_num_ranks_per_nvlink_domain"] = args.ranks_per_nvlink_domain
     master = MasterConfig.model_validate(resolved)
     policy = master.policy
-    policy["pretrained_checkpoint"] = master.checkpointing["pretrained_checkpoint"]
+    policy["pretrained_checkpoint"] = master.checkpointing.pretrained_checkpoint
     for key, value in policy["megatron_cfg"]["env_vars"].items():
         os.environ[key] = str(value)
     config, provider = setup_model_config(

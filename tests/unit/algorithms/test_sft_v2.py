@@ -477,7 +477,7 @@ def test_mimo_steps_ahead_of_each_update_but_not_of_a_save() -> None:
 
 def test_mimo_loads_no_update_past_the_last_without_checkpointing() -> None:
     controller = _mimo_run_controller(max_steps=2, save_period=10)
-    controller._master_config.checkpointing["enabled"] = False
+    controller._master_config.checkpointing.enabled = False
 
     assert _run_calls(controller).count(("load",)) == 2
 

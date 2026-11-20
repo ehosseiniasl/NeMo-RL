@@ -61,6 +61,7 @@ def test_a_bulk_source_rank_joins_its_stage_group(recording_group):
     """A MIMO/PP rank's group rank is its offset in its stage, not its global rank."""
     worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
     worker.rank = 70
+    worker.pp_comm_group = {}
 
     worker.init_nccl_reshard_comm_group(
         pp_ips=["10.0.0.1", "10.0.0.2"],
@@ -74,7 +75,7 @@ def test_a_bulk_source_rank_joins_its_stage_group(recording_group):
     assert recording_group.created == [
         {"master_address": "10.0.0.2", "port": 5678, "rank": 62, "world_size": 80}
     ]
-    assert worker.pp_comm_group.initialized
+    assert worker.pp_comm_group[0].initialized
     assert worker.my_pp_stage == 1
 
 
@@ -82,11 +83,12 @@ def test_a_mimo_encoder_rank_joins_no_bulk_group(recording_group):
     """xferdtensor needs every member of a bulk group to send on every call."""
     worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
     worker.rank = 70
+    worker.pp_comm_group = {}
 
     _init_bulk_group(worker, my_pp_stage=None, my_rank_in_group=None)
 
     assert recording_group.created == []
-    assert worker.pp_comm_group is None
+    assert worker.pp_comm_group == {}
     assert worker.my_pp_stage is None
 
 
@@ -100,8 +102,7 @@ def test_a_half_specified_bulk_role_is_rejected(
 ):
     worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
     worker.rank = 70
-    if has_group:
-        worker.pp_comm_group = object()
+    worker.pp_comm_group = {0: object()} if has_group else {}
 
     with pytest.raises(RuntimeError, match="outside the nccl_reshard bulk groups"):
         _init_bulk_group(worker, my_pp_stage, my_rank_in_group)

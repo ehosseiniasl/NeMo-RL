@@ -293,6 +293,7 @@ class PlacementTests(unittest.TestCase):
             RayVirtualCluster=lambda **kwargs: SimpleNamespace(**kwargs),
             _non_colocated_teacher_node_count=lambda _: 0,
             is_ppo_run=lambda _: False,
+            dedicated_value_enabled=lambda _: False,
             get_node_block_counts=lambda: {0: 8, 1: 1},
         )
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), ns)
@@ -317,7 +318,7 @@ class PlacementTests(unittest.TestCase):
                 },
             },
         )
-        train, gen, _ = ns["_build_clusters"](cfg)
+        train, gen, _, _ = ns["_build_clusters"](cfg)
         expected_train, expected_gen = self.place()
         self.assertEqual(train.node_resource_constraints, expected_train)
         self.assertEqual(gen.node_resource_constraints, expected_gen)
@@ -329,14 +330,14 @@ class PlacementTests(unittest.TestCase):
         for counts in ({}, {0: 9}):
             with self.subTest(node_blocks=counts):
                 ns["get_node_block_counts"] = lambda: counts
-                train, gen, _ = ns["_build_clusters"](cfg)
+                train, gen, _, _ = ns["_build_clusters"](cfg)
                 self.assertIsNone(train.node_resource_constraints)
                 self.assertIsNone(gen.node_resource_constraints)
                 self.assertEqual(train.bundle_ct_per_node_list, [4] * 5)
                 self.assertEqual(gen.bundle_ct_per_node_list, [4] * 4)
         cfg.policy["megatron_cfg"] = {}
         cfg.cluster.segment_size = None
-        train, gen, _ = ns["_build_clusters"](cfg)
+        train, gen, _, _ = ns["_build_clusters"](cfg)
         self.assertIsNone(train.node_resource_constraints)
         self.assertIsNone(gen.node_resource_constraints)
 

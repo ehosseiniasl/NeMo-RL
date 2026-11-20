@@ -750,7 +750,9 @@ def test_opd_global_baseline_pool_matches_full_batch() -> None:
         policy={"generation": {"top_k": None, "top_p": 1.0}},
         logger=LoggerConfig(log_dir="/tmp/test-logs"),
         async_rl=SimpleNamespace(
-            log_full_train_data=False, debug_writer=DebugWriterConfig()
+            compact_advantages=False,
+            log_full_train_data=False,
+            debug_writer=DebugWriterConfig(),
         ),
     )
     config = AdvantageStageConfig.from_master_config(master_config)
@@ -787,7 +789,9 @@ def test_ppo_pool_preserves_advantages_and_returns(normalize_advantages: bool) -
         policy={"generation": {"top_k": None, "top_p": 1.0}},
         logger=LoggerConfig(log_dir="/tmp/test-logs"),
         async_rl=SimpleNamespace(
-            log_full_train_data=False, debug_writer=DebugWriterConfig()
+            compact_advantages=False,
+            log_full_train_data=False,
+            debug_writer=DebugWriterConfig(),
         ),
     )
     config = AdvantageStageConfig.from_master_config(master_config)
