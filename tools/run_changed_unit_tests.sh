@@ -32,6 +32,8 @@ excluded_tests=(
     'tests/unit/models/policy/test_megatron_worker.py::test_megatron_policy_generation[2gpu_dp2_megatron]'
     'tests/unit/models/policy/test_megatron_worker.py::test_megatron_policy_generation[2gpu_tp2_megatron]'
     tests/unit/single_controller/test_setup.py::test_minf_image_preprocessing_emits_float32_pixels
+    # The pinned MCore enable_batch_invariant_mode takes no collective argument.
+    tests/unit/models/megatron/test_zero_train_gen_mismatch_logprob.py::test_logprob_forward_matches_generation_and_backward_matches_preset_off
     # Legacy media-contract follow-up: https://gitlab-master.nvidia.com/dl/nemo/rl/-/issues/4
     tests/unit/data/test_energon_nemotron_sft.py::test_wds_image_bytes_are_decoded_only_after_selection
     tests/unit/data/test_energon_nemotron_sft.py::test_wds_video_bytes_are_decoded_only_after_selection

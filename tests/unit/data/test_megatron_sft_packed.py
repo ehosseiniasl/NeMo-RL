@@ -274,7 +274,6 @@ def _megatron_preprocess(
         sequence_length=max_seq_length,
         context_parallel_size=context_parallel_size,
     )
-    dataset.padding_divisor = dataset._calculate_padding_divisor()
     return dataset[0]
 
 
