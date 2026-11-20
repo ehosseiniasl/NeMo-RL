@@ -426,25 +426,21 @@ def _zero_image_content(messages: list[dict[str, Any]]) -> None:
 def _reject_row_turn_loss(sample: CanonicalSFTSample) -> None:
     """Reject a row's per-turn loss, which this encoder would ignore.
 
-    This encoder builds assistant-role loss masks and never reads
-    train_on_message, so a row with train_turns_mask would train every
-    assistant turn. Nemotron cookers also set train_on_message in
-    last-assistant-only and explicit_assistant_turns modes; those rows keep
-    their current behaviour.
+    This encoder trains every assistant turn and never reads train_on_message.
+    Last-assistant-only rows pass, and explicit-mode rows pass when every turn is selected.
     """
     subflavors = sample.__subflavors__ or {}
-    if (
-        subflavors.get("loss_mask_mode") != "explicit_assistant_turns"
-        and not subflavors.get("train_only_on_last_assistant_turn", False)
-        and any(
-            message["role"] == "assistant" and "train_on_message" in message
-            for message in sample.messages
-        )
+    explicit = subflavors.get("loss_mask_mode") == "explicit_assistant_turns"
+    if not subflavors.get("train_only_on_last_assistant_turn", False) and any(
+        message["role"] == "assistant"
+        and "train_on_message" in message
+        and (not explicit or message["train_on_message"] is not True)
+        for message in sample.messages
     ):
         raise ValueError(
             "The generic_sft task encoder trains every assistant turn and ignores "
             "train_on_message. Use the nemotron4_multimodal task encoder for rows "
-            "with train_turns_mask."
+            "with a per-turn loss mask."
         )
 
 
