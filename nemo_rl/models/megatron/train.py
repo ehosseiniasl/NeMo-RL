@@ -860,6 +860,10 @@ def _mimo_encoder_batch(
     image_sizes = multimodal.get("imgs_sizes")
     if image_sizes is None:
         raise ValueError("MIMO visual packs require imgs_sizes.")
+    # Without a media split (encoder DP == language DP) a pack whose rows carry
+    # no image arrives with an empty media tensor rather than none.
+    if pixels.numel() == 0 or image_sizes.numel() == 0:
+        return {"input_ids": None, "modality_inputs": {}}
 
     if pixels.ndim == 2:
         pixels = pixels.unsqueeze(0)
