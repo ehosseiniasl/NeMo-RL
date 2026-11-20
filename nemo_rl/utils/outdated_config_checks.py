@@ -112,7 +112,7 @@ def reject_outdated_dataset_config(config: dict[str, Any]) -> None:
 
 
 def reject_outdated_metric_name_format(config: dict[str, Any]) -> None:
-    """Fail when checkpointing.metric_name still uses the bare-name format.
+    """Require a prefixed ranking metric or the native current_step counter.
 
     Args:
         config: The config as the user wrote it, resolved to plain dicts.
@@ -122,13 +122,18 @@ def reject_outdated_metric_name_format(config: dict[str, Any]) -> None:
         return
 
     metric_name = checkpointing.get("metric_name")
-    if metric_name is None or metric_name.startswith(("train:", "val:")):
+    if (
+        metric_name is None
+        or metric_name == "current_step"
+        or metric_name.startswith(("train:", "val:"))
+    ):
         return
 
     raise ValueError(
         f"checkpointing.metric_name={metric_name!r} must start with 'train:' or 'val:', "
-        f"followed by the name in the matching metrics dictionary. The bare-name format "
-        f"is gone, and the name after the prefix depends on the algorithm: SFT "
+        f"followed by the name in the matching metrics dictionary, or be the native "
+        f"'current_step' counter. Other bare metric names are unsupported. The name "
+        f"after the prefix depends on the algorithm: SFT "
         f"'val:val_loss', DPO/RM 'val:validation-<dataset>_loss' (default "
         f"'val:validation-default_loss'), GRPO/PPO/distillation 'val:accuracy'."
     )
@@ -349,6 +354,21 @@ def reject_outdated_energon_packing_geometry(config: dict[str, Any]) -> None:
             )
 
 
+def reject_outdated_harness_metrics(config: dict[str, Any]) -> None:
+    """Require native taskset metrics instead of wrapper-specific harness identity.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    logger = config.get("logger")
+    if isinstance(logger, dict) and "log_harness_metrics" in logger:
+        raise ValueError(
+            "logger.log_harness_metrics has been removed. Delete the key and give "
+            "each harness a distinct Gym taskset; native '<taskset>/reward/*' and "
+            "token/length metrics are logged without a harness-specific adapter."
+        )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
@@ -371,6 +391,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_energon_packing_geometry(config)
     reject_outdated_context_compaction(config)
     reject_outdated_rollout_recovery_granularity(config)
+    reject_outdated_harness_metrics(config)
 
     reject_outdated_mimo_async_finish(config)
     reject_outdated_megatron_mtp_hsm(config)

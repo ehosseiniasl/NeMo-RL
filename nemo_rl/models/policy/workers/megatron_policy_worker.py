@@ -3030,6 +3030,7 @@ class MegatronPolicyWorkerImpl(
         *,
         global_loss: torch.Tensor,
         grad_norm: Optional[float],
+        optimizer_update_successful: bool,
         all_mb_metrics: dict[str, list[Any]],
         state: dict[str, Any],
     ) -> dict[str, Any]:
@@ -3041,6 +3042,7 @@ class MegatronPolicyWorkerImpl(
         self._log_gpu_mem("step_finish")
         return {
             "global_loss": global_loss.detach().cpu(),
+            "optimizer_update_successful": optimizer_update_successful,
             "rank": torch.distributed.get_rank(),
             "gpu_name": torch.cuda.get_device_name(),
             "model_dtype": self.dtype,
@@ -3236,6 +3238,7 @@ class MegatronPolicyWorkerImpl(
             metrics = self._assemble_step_metrics(
                 global_loss=global_loss,
                 grad_norm=grad_norm,
+                optimizer_update_successful=update_successful,
                 all_mb_metrics=all_mb_metrics,
                 state=state,
             )
@@ -3529,6 +3532,7 @@ class MegatronPolicyWorkerImpl(
         metrics = self._assemble_step_metrics(
             global_loss=global_loss,
             grad_norm=grad_norm,
+            optimizer_update_successful=update_successful,
             all_mb_metrics=mb_metrics,
             state=state,
         )

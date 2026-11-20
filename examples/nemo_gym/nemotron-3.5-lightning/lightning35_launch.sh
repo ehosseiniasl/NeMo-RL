@@ -457,7 +457,7 @@ export NEMO_SKILLS_SANDBOX_PORT="${NEMO_SKILLS_SANDBOX_PORT:-6000}"
 # =============================================================================
 # Ray log sync
 # =============================================================================
-export RAY_LOG_SYNC_FREQUENCY="${RAY_LOG_SYNC_FREQUENCY:-60}"
+export RAY_LOG_SYNC_FREQUENCY="${RAY_LOG_SYNC_FREQUENCY:-}"
 
 CODE_ROOT="/opt/nemo-rl"
 USE_CUSTOM_VLLM="${USE_CUSTOM_VLLM:-0}"

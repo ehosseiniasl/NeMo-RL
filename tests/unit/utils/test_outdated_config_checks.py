@@ -86,6 +86,18 @@ def test_forest_config_has_no_obsolete_switch(config):
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
+
+@pytest.mark.parametrize("value", [True, False, None])
+def test_wrapper_harness_metrics_requires_native_taskset_migration(value: Any) -> None:
+    with pytest.raises(ValueError, match="each harness a distinct Gym taskset"):
+        check_outdated_config({"logger": {"log_harness_metrics": value}})
+
+
+@pytest.mark.parametrize("logger", [None, {}, {"wandb_enabled": True}])
+def test_native_taskset_logging_needs_no_harness_switch(logger: Any) -> None:
+    check_outdated_config({"logger": logger})
+
+
 # The entrypoints under test are every file under ENTRYPOINTS_DIRS that imports
 # MasterConfig, plus ENTRYPOINTS_EXTRA_FILES.
 ENTRYPOINTS_DIRS = ["examples", "research"]
@@ -349,12 +361,31 @@ def test_absent_data_section_passes():
 # ============================================================================
 
 
-@pytest.mark.parametrize("metric_name", ["val:accuracy", "train:loss", None])
+@pytest.mark.parametrize(
+    "metric_name", ["val:accuracy", "train:loss", "train:current_step", None]
+)
 def test_current_metric_name_format_passes(metric_name):
     check_outdated_config({"checkpointing": {"metric_name": metric_name}})
 
 
-@pytest.mark.parametrize("metric_name", ["val_loss", "accuracy", "reward"])
+def test_native_current_step_counter_needs_no_metric_prefix():
+    check_outdated_config({"checkpointing": {"metric_name": "current_step"}})
+
+
+@pytest.mark.parametrize(
+    "metric_name",
+    [
+        "val_loss",
+        "accuracy",
+        "reward",
+        "current_steps",
+        "Current_step",
+        "current_step ",
+        " current_step",
+        "current_step:",
+        "eval:current_step",
+    ],
+)
 def test_bare_metric_name_is_rejected(metric_name):
     with pytest.raises(ValueError, match=r"must start with 'train:' or 'val:'"):
         check_outdated_config({"checkpointing": {"metric_name": metric_name}})

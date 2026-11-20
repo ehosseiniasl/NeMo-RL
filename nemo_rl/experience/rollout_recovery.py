@@ -635,6 +635,24 @@ def _selection_from_state(raw: Any) -> RolloutSelection | None:
     )
 
     expected_fields = {field.name for field in dataclasses.fields(RolloutSelection)}
+    legacy_flat_fields = {
+        "response_ids",
+        "action_flags",
+        "truncated",
+        "session_ids",
+        "session_roles",
+    }
+    if isinstance(raw, dict) and set(raw) == legacy_flat_fields:
+        if raw["session_ids"] is not None or raw["session_roles"] is not None:
+            raise ValueError(
+                "Legacy session membership requires an explicit recovery migration"
+            )
+        # Null session descriptors carry no membership to transfer to Forest.
+        raw = {
+            key: value
+            for key, value in raw.items()
+            if key not in {"session_ids", "session_roles"}
+        }
     if not isinstance(raw, dict) or set(raw) != expected_fields:
         raise ValueError(
             "Forest recovery selection must contain every descriptor field: "

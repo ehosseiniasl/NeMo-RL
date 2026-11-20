@@ -77,6 +77,40 @@ def test_selection_restore_preserves_new_defaulted_fields(
     assert _selection_from_state(dataclasses.asdict(selection)) == selection
 
 
+def test_restore_flat_legacy_selection_preserves_identity_without_mutating_input() -> (
+    None
+):
+    selection = RolloutSelection(
+        ("response0",), (ActionOutputFlags(False, False),), truncated=True
+    )
+    legacy = dict(dataclasses.asdict(selection), session_ids=None, session_roles=None)
+    original = copy.deepcopy(legacy)
+    assert _selection_from_state(legacy) == selection
+    assert legacy == original
+
+
+@pytest.mark.parametrize(
+    "legacy_fields",
+    [
+        {"session_ids": (), "session_roles": None},
+        {"session_ids": None, "session_roles": ()},
+        {"session_ids": ("child",), "session_roles": ("subagent",)},
+        {"session_ids": None},
+        {"session_roles": None},
+        {"session_ids": None, "session_roles": None, "unknown": None},
+    ],
+)
+def test_restore_legacy_selection_refuses_unmigrated_session_membership(
+    legacy_fields: dict[str, Any],
+) -> None:
+    selection = RolloutSelection(("response0",), (ActionOutputFlags(False, False),))
+    legacy = dict(dataclasses.asdict(selection), **legacy_fields)
+    original = copy.deepcopy(legacy)
+    with pytest.raises(ValueError):
+        _selection_from_state(legacy)
+    assert legacy == original
+
+
 def _forest_sealed_ledger() -> RolloutRecoveryLedger:
     from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
 

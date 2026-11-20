@@ -45,6 +45,7 @@ import torch
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLACEMENT_RESERVE_FILENAME,
     REPLAY_BUFFER_METADATA_FILENAME,
+    DataPlaneCheckpointMetadata,
     DataPlaneMutationCut,
     TQReplayGroupMetadata,
     validate_forest_checkpoint_metadata,
@@ -188,6 +189,8 @@ class RolloutRestorer(_UsesRolloutParts):
         # generation, and whether only ledger-recorded dispatch can launch them.
         self._groups_to_regenerate: list[TQReplayGroupMetadata] = []
         self._requires_recovery_dispatch = False
+        self._validated_forest_metadata: DataPlaneCheckpointMetadata | None = None
+        self._legacy_forest_resume = False
 
     async def restore(self) -> bool:
         """Restore the parts listed in the module docstring.
@@ -263,9 +266,35 @@ class RolloutRestorer(_UsesRolloutParts):
 
     def _validate_forest_checkpoint_metadata(self) -> None:
         """Validate checkpoint row semantics before replay or custody changes."""
-        if self._resume.data_plane_metadata is not None:
+        metadata = self._resume.data_plane_metadata
+        if metadata is not None:
+            if self._validated_forest_metadata is None:
+                if (
+                    self._master_config.token_capture.forest_training
+                    and self._resume.path is not None
+                    and not (
+                        {"forest_training", "forest_execution_row_multiple"}
+                        & metadata.keys()
+                    )
+                ):
+                    # Keep the legacy config reader outside normal recovery.
+                    from nemo_rl.algorithms.rollout_checkpointing.legacy_forest import (
+                        legacy_forest_metadata_from_checkpoint,
+                    )
+
+                    metadata = legacy_forest_metadata_from_checkpoint(
+                        metadata,
+                        checkpoint_path=self._resume.path,
+                        current_policy=self._master_config.policy,
+                        current_is_ppo=getattr(self._master_config, "ppo", None)
+                        is not None,
+                        current_generations=self._algo_cfg.num_generations_per_prompt,
+                        execution_row_multiple=self._rollout_manager.execution_row_multiple,
+                    )
+                    self._legacy_forest_resume = True
+                self._validated_forest_metadata = metadata
             validate_forest_checkpoint_metadata(
-                self._resume.data_plane_metadata,
+                self._validated_forest_metadata,
                 forest_training=self._master_config.token_capture.forest_training,
                 execution_row_multiple=(
                     self._rollout_manager.execution_row_multiple
@@ -394,11 +423,19 @@ class RolloutRestorer(_UsesRolloutParts):
             recovery_path, metadata, master_config=self._master_config
         )
 
+        ledger_state = parsed_state.ledger_state
+        if self._legacy_forest_resume:
+            # Ordinary recovery does not require the optional Gym SDK.
+            from nemo_rl.algorithms.rollout_checkpointing.legacy_receipts import (
+                normalize_legacy_schema5_receipts,
+            )
+
+            ledger_state = normalize_legacy_schema5_receipts(ledger_state)
         recovery_ledger = self._rollout_manager.recovery_ledger
         async with self._data_plane_checkpoint_barrier.mutation(
             "recovery_restore"
         ) as cut:
-            recovery_ledger.load_state_dict(cut, parsed_state.ledger_state)
+            recovery_ledger.load_state_dict(cut, ledger_state)
             recovery_ledger.assert_checkpoint_safe()
             environment_state_groups = [
                 group
