@@ -574,6 +574,12 @@ class NeMoRLOpenAIServingChatMixin:
             if request.return_tokens_as_token_ids is not None
             else self.return_tokens_as_token_ids
         )
+        if request.logprobs and return_as_token_id and request.top_logprobs is None:
+            raise VLLMValidationError(
+                "`top_logprobs` must be set when requesting token "
+                "information from the NeMo-RL chat endpoint.",
+                parameter="top_logprobs",
+            )
 
         final_res = None
         capture_routes = request in host._capture_registry
