@@ -15,8 +15,10 @@
 
 import inspect
 import json
+import os
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -2514,3 +2516,153 @@ def test_nemotron4_splice_preserves_row_spans_after_reasoning_shift():
     assert captured.items[0].embedding_spans == ((offset, 2), (offset + 3, 2))
     assert prompt["mm_placeholders"]["image"][1].offset == offset
     captured.items[0].verify_tokens(splice.token_ids, origin=0)
+
+
+@pytest.fixture(scope="module")
+def native_nemotron4_processor() -> tuple[Any, dict[str, Any]]:
+    """Load a genuine local processor for the optional native-image test lane."""
+    model = os.environ.get("NRL_NATIVE_NEMOTRON4_TEST_MODEL")
+    if not model:
+        pytest.skip("native Nemotron4 local-export fixture was not requested")
+    # Native serving dependencies are optional outside this processor test lane.
+    from transformers import AutoProcessor
+    from vllm.config import ModelConfig
+    from vllm.model_executor.models.nemotron4_vl import Nemotron4ProcessingInfo
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+
+    hf = AutoProcessor.from_pretrained(
+        model, trust_remote_code=True, local_files_only=True
+    )
+    config = ModelConfig(
+        model=model,
+        tokenizer=model,
+        trust_remote_code=True,
+        dtype="bfloat16",
+        max_model_len=262144,
+        mm_processor_cache_gb=0,
+        limit_mm_per_prompt={"image": 256},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(config, tokenizer=hf.tokenizer)
+    assert isinstance(processor.info, Nemotron4ProcessingInfo)
+    selected = processor.info.get_hf_processor()
+    return processor, {
+        "patch_size": selected.patch_size,
+        "image_token_id": selected.image_token_id,
+        "nemotron4": Nemotron4CaptureSpec(
+            spatial_merge_size=selected.spatial_merge_size,
+            image_break_token_id=selected.image_break_token_id,
+            image_end_token_id=selected.image_end_token_id,
+        ),
+    }
+
+
+def native_nemotron4_image_prompt(
+    native: tuple[Any, dict[str, Any]], image_count: int
+) -> dict[str, Any]:
+    """Render ordered, unequal frames as ordinary images with the real processor."""
+    # Image and serving packages are needed only by the optional native lane.
+    import numpy as np
+    from PIL import Image
+    from vllm.multimodal.processing import ProcessorInputs, TimingContext
+
+    processor, kwargs = native
+    spacing = kwargs["patch_size"] * kwargs["nemotron4"].spatial_merge_size
+    images = []
+    for index in range(image_count):
+        height, width = spacing * (2 + index % 2), spacing * (3 + index % 2)
+        pixels = (
+            np.arange(height * width * 3, dtype=np.uint32).reshape(height, width, 3)
+            + 13 * index
+        ) % 256
+        images.append(Image.fromarray(pixels.astype(np.uint8)))
+    hf = processor.info.get_hf_processor()
+    tokens = hf.tokenizer.encode(
+        "\n".join([hf.image_token] * image_count), add_special_tokens=False
+    )
+    parsed = processor.info.get_data_parser().parse_mm_data({"image": images})
+    return processor.apply(
+        ProcessorInputs(prompt=tokens, mm_data_items=parsed),
+        TimingContext(enabled=False),
+    )
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("image_count", [1, 2, 64, 256])
+def test_native_nemotron4_ordered_images_roundtrip(
+    native_nemotron4_processor: tuple[Any, dict[str, Any]],
+    dp: NoOpDataPlaneClient,
+    image_count: int,
+) -> None:
+    """Preserve processor pixels, frame order and sampled logprobs through capture."""
+    prompt = native_nemotron4_image_prompt(native_nemotron4_processor, image_count)
+    _, kwargs = native_nemotron4_processor
+    frames = [item.get_data()["pixel_values"] for item in prompt["mm_kwargs"]["image"]]
+    assert len(frames) == image_count
+    dtype = frames[0].dtype
+    sink = TQTokenSink(
+        dp,
+        staging_partition="staging",
+        capture_media=True,
+        media_pixel_dtype=dtype,
+    )
+    record, media = stage(dp, prompt, sink=sink, capture_kwargs=kwargs)
+    row = finalizer(
+        dp, media_columns=MediaColumnSpec(dtype, kwargs["patch_size"])
+    ).finalize_rollout("r0", receipt(record), reward=1.0)
+    assert row.valid, row.rejection_reason
+    assert row.token_ids == prompt["prompt_token_ids"] + [31, 2]
+    assert [lp for lp, mask in zip(row.logprobs, row.token_mask) if mask] == [
+        -0.25,
+        -0.5,
+    ]
+    assert "num_frames" not in media.tensors
+    assert row.media["imgs_sizes"].as_tensor().tolist() == [
+        list(frame.shape[-2:]) for frame in frames
+    ]
+    patches = row.media["pixel_values"].as_tensor()
+    assert patches.dtype == dtype
+    patch_size = kwargs["patch_size"]
+    offset = 0
+    for frame in frames:
+        height, width = frame.shape[-2:]
+        count = (height // patch_size) * (width // patch_size)
+        columns = patches[offset : offset + count].T.unsqueeze(0).float()
+        restored = torch.nn.functional.fold(
+            columns,
+            output_size=(height, width),
+            kernel_size=patch_size,
+            stride=patch_size,
+        )[0]
+        torch.testing.assert_close(restored, frame.float(), rtol=0, atol=0)
+        offset += count
+    assert offset == patches.shape[0]
+
+
+@pytest.mark.vllm
+def test_native_nemotron4_retained_images_publish_no_duplicate_pixels(
+    native_nemotron4_processor: tuple[Any, dict[str, Any]], dp: NoOpDataPlaneClient
+) -> None:
+    prompt = native_nemotron4_image_prompt(native_nemotron4_processor, 2)
+    _, kwargs = native_nemotron4_processor
+    dtype = prompt["mm_kwargs"]["image"][0].get_data()["pixel_values"].dtype
+    sink = TQTokenSink(
+        dp,
+        staging_partition="staging",
+        capture_media=True,
+        media_pixel_dtype=dtype,
+    )
+    parent, media = stage(dp, prompt, sink=sink, capture_kwargs=kwargs)
+    source = TQTokenSource(dp, staging_partition="staging", capture_media=True)
+    retained = source.fetch_media(source.fetch_for_finalization([parent.staging_key]))
+    continued = dict(prompt, prompt_token_ids=prompt["prompt_token_ids"] + [31, 2, 7])
+    _, delta = stage(
+        dp,
+        continued,
+        parent=parent,
+        retained=media.items,
+        call_id="c2",
+        sink=sink,
+        capture_kwargs={**kwargs, "retained_tensors": tuple(retained)},
+    )
+    assert delta.tensors is None
+    assert not delta.items
