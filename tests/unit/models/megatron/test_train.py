@@ -1639,6 +1639,7 @@ class TestMegatronForwardBackward:
             "global_valid_toks": None,
             "use_router_replay": False,
             "router_replay_train": False,
+            "forward_only": False,
         }
         assert call_kwargs == {
             "data_iterator": data_iterator,
@@ -1931,6 +1932,101 @@ class TestMegatronForwardBackward:
         manager.disable_offload.assert_not_called()
         manager.enable_offload.assert_not_called()
         assert manager.do_offload is False
+
+    @pytest.mark.parametrize(
+        "to_offload, to_reload, resets",
+        [([], [], True), (["mlp"], [], False), ([], ["mlp"], False)],
+    )
+    def test_mimo_offload_restart_waits_for_drained_chunks(
+        self, to_offload: list[str], to_reload: list[str], resets: bool
+    ) -> None:
+        """A chunk still holding an offload group keeps MCore's chunk cursor."""
+        from megatron.core.pipeline_parallel import (
+            fine_grained_activation_offload as fgo,
+        )
+
+        from nemo_rl.models.megatron import train
+
+        drained = SimpleNamespace(_groups_to_offload=[], _groups_to_reload=[])
+        last = SimpleNamespace(
+            _groups_to_offload=to_offload, _groups_to_reload=to_reload
+        )
+        manager = MagicMock(_is_warmup=False, _cached_chunks_forward=[drained, last])
+
+        with patch.object(fgo.PipelineOffloadManager, "OFFLOAD_MGR", manager):
+            train.restart_drained_activation_offload()
+
+        assert manager.reset.called is resets
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+    def test_mimo_offloads_every_training_microbatch(self) -> None:
+        """A logprob call leaves discovery to training; every later microbatch offloads."""
+        from megatron.core.pipeline_parallel import (
+            fine_grained_activation_offload as fgo,
+        )
+
+        from nemo_rl.models.megatron import train
+
+        offload = fgo.FineGrainedActivationOffloadingInterface
+        config = SimpleNamespace(fine_grained_activation_offloading=True)
+        weights = [torch.nn.Parameter(torch.randn(64, 64, device="cuda")) for _ in "ab"]
+
+        def language_forward() -> torch.Tensor:
+            # As HybridModel.forward, with one TEGroupedMLP offload group per layer.
+            if config.fine_grained_activation_offloading:
+                offload.init_chunk_handler(
+                    0, None, None, 1, 0, 1.0, buffer_size_gib=2**-10
+                )
+            x = torch.randn(64, 64, device="cuda", requires_grad=True)
+            for weight in weights:
+                group = offload(True, x, "fused_group_mlp")
+                with group as x:
+                    x = torch.tanh(x @ weight)
+                x = group.group_offload(x)
+            return x.sum()
+
+        model = MagicMock(side_effect=language_forward, config=config)
+        model.role.has_language_module = True
+        pinned_bytes: list[int] = []
+
+        def language_stage_1f1b(*, forward_step_func, data_iterator, **kwargs):
+            for _ in range(kwargs["num_microbatches"]):
+                output, _ = forward_step_func(data_iterator, model)
+                if not kwargs["forward_only"]:
+                    pool = fgo.PipelineOffloadManager.get_instance().cpu_tensor_pool
+                    pinned_bytes.append(pool._fixed_buffer.live_bytes)
+                    output.backward()
+            if config.fine_grained_activation_offloading:
+                offload.reset()  # As schedules._reset_activation_offload.
+
+        with (
+            patch.object(fgo.PipelineOffloadManager, "OFFLOAD_MGR", None),
+            patch.object(fgo, "print_offload_summary_table"),
+            patch.object(
+                train, "get_forward_backward_func", return_value=language_stage_1f1b
+            ),
+            patch.object(train, "_mimo_language_batch", return_value={}),
+            patch(
+                "megatron.bridge.training.megatron_mimo_parallel_utils."
+                "unwrap_megatron_mimo_model",
+                return_value=model,
+            ),
+        ):
+            for count, forward_only in ((1, True), (1, False), (3, False)):
+                with torch.set_grad_enabled(not forward_only):
+                    train.megatron_mimo_forward_backward(
+                        model=model,
+                        data_iterator=iter([object()] * count),
+                        num_microbatches=count,
+                        seq_length=64,
+                        mbs=1,
+                        mimo_runtime=MagicMock(),
+                        forward_only=forward_only,
+                    )
+            summary = fgo.PipelineOffloadManager.OFFLOAD_MGR.offload_summary_total_bytes
+
+        assert summary > 0
+        assert pinned_bytes[1] == pinned_bytes[2] == pinned_bytes[3] > 0
 
     @patch("nemo_rl.models.megatron.train.get_forward_backward_func")
     def test_forward_only_restores_vpp_configs(self, mock_get_fb: MagicMock) -> None:
