@@ -40,8 +40,8 @@ from nemo_rl.data.captured_media import (
     CapturedMedia,
     MediaCaptureRejected,
     MediaColumnSpec,
-    media_tensor_digests,
     Nemotron4CaptureSpec,
+    media_tensor_digests,
     pack_images,
     verify_restored_media,
 )
