@@ -2593,9 +2593,22 @@ def setup_single_controller(
         if communicator_future is None:
             # Not started with the builds: colocated, non-vLLM or OPD-teacher setups.
             communicator_future = tail_executor.submit(_init_communicator)
-    weight_synchronizer = communicator_future.result()
-    finalizer_actors = finalizer_future.result()
-    advantage_actors = advantage_future.result()
+    try:
+        weight_synchronizer = communicator_future.result()
+        finalizer_actors = finalizer_future.result()
+        advantage_actors = advantage_future.result()
+    except BaseException:
+        # A pool that came up must not outlive a failed tail. Both pool lanes have
+        # finished here, and a lane that failed already killed its own actors.
+        for pool_future in (finalizer_future, advantage_future):
+            if pool_future.exception() is not None:
+                continue
+            for actor in pool_future.result():
+                try:
+                    ray.kill(actor)
+                except Exception as error:
+                    print(f"startup actor cleanup failed: {error}", flush=True)
+        raise
     if tail_lane_secs:
         print(
             "  ✓ Setup tail: "

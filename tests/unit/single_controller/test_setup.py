@@ -24,7 +24,7 @@ import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -3045,24 +3045,34 @@ class TestSetup:
         mc = self._setup_tail_config(patched_factories)
         pools_done: list[str] = []
 
+        finalizer = MagicMock(name="finalizer")
+        advantage = MagicMock(name="advantage")
+
         def _create_finalizers(*args: Any, **kwargs: Any) -> list[Any]:
             pools_done.append("finalizers")
-            return [MagicMock()]
+            return [finalizer]
 
         def _create_advantage(*args: Any, **kwargs: Any) -> list[Any]:
             pools_done.append("advantage")
-            return [MagicMock()]
+            return [advantage]
 
         weight_sync = patched_factories["create_weight_synchronizer"].return_value
         weight_sync.init_communicator.side_effect = RuntimeError("rendezvous boom")
 
-        with self._setup_tail_patches(
-            _create_finalizers, _create_advantage, start_early
+        with (
+            self._setup_tail_patches(
+                _create_finalizers, _create_advantage, start_early
+            ),
+            # The first kill fails: cleanup must still reach the other pool.
+            patch.object(
+                sc_setup_mod.ray, "kill", side_effect=[RuntimeError("gone"), None]
+            ) as kill,
         ):
             with pytest.raises(RuntimeError, match="rendezvous boom"):
                 setup_single_controller(mc, MagicMock(pad_token_id=9))
 
         assert sorted(pools_done) == ["advantage", "finalizers"]
+        assert kill.call_args_list == [call(finalizer), call(advantage)]
 
     @pytest.mark.parametrize("start_early", [True, False])
     def test_setup_tail_raises_a_pool_failure_after_joining_the_communicator(
@@ -3084,13 +3094,19 @@ class TestSetup:
         weight_sync = patched_factories["create_weight_synchronizer"].return_value
         weight_sync.init_communicator.side_effect = _init_communicator
 
-        with self._setup_tail_patches(
-            _create_finalizers, lambda *a, **k: [MagicMock()], start_early
+        advantage = MagicMock(name="advantage")
+        with (
+            self._setup_tail_patches(
+                _create_finalizers, lambda *a, **k: [advantage], start_early
+            ),
+            patch.object(sc_setup_mod.ray, "kill") as kill,
         ):
             with pytest.raises(RuntimeError, match="pool boom"):
                 setup_single_controller(mc, MagicMock(pad_token_id=9))
 
         assert communicator_done.is_set()
+        # The pool that did come up is torn down with the failed tail.
+        kill.assert_called_once_with(advantage)
 
     @pytest.mark.parametrize(
         ("backend", "colocated", "has_teachers", "expected"),
