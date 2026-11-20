@@ -561,6 +561,12 @@ def cook_nemotron_conversation(
     conversation = payload.get("conversation")
     if not isinstance(conversation, list) or not conversation:
         raise ValueError("Nemotron fragment conversations require a non-empty list.")
+    tools = payload.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        raise ValueError("The tools field must be a list when present.")
+    explicit_loss = (sample.get("__subflavors__") or {}).get(
+        "loss_mask_mode"
+    ) == EXPLICIT_ASSISTANT_LOSS_MODE
 
     messages: list[dict[str, Any]] = []
     media: list[MediaRef] = []
@@ -629,9 +635,30 @@ def cook_nemotron_conversation(
         message = {"role": role, "content": content}
         if "loss" in raw_message:
             raise ValueError(
-                "Fragment conversations do not support explicit loss fields; use "
-                f"cook={EXPLICIT_ASSISTANT_LOSS_COOK}."
+                "Fragment conversations take assistant loss as train_on_message; "
+                f"the loss field belongs to cook={EXPLICIT_ASSISTANT_LOSS_COOK}."
             )
+        # Per-turn loss must be selected explicitly: generic_sft and the legacy encoder
+        # reject train_on_message without the mode, and nemotron4_multimodal would infer it.
+        if "train_on_message" in raw_message and not explicit_loss:
+            raise ValueError(
+                f"train_on_message requires loss_mask_mode={EXPLICIT_ASSISTANT_LOSS_MODE}."
+            )
+        for key in (
+            "tool_calls",
+            "tool_call_id",
+            "reasoning_content",
+            "train_on_message",
+        ):
+            if key in raw_message:
+                message[key] = deepcopy(raw_message[key])
+        # Chat templates take tool-call arguments as a mapping.
+        for call in message.get("tool_calls") or []:
+            function = call.get("function", call) if isinstance(call, dict) else None
+            if isinstance(function, dict) and isinstance(
+                function.get("arguments"), str
+            ):
+                function["arguments"] = json.loads(function["arguments"])
         messages.append(message)
 
     _apply_last_assistant_mask(sample, messages)
@@ -639,7 +666,7 @@ def cook_nemotron_conversation(
         **_sample_keys_with_dataset(sample, tuple(source_info)),
         messages=messages,
         media=media,
-        tools=None,
+        tools=tools or None,
         enable_thinking=payload.get("enable_thinking"),
         reasoning_effort=payload.get("reasoning_effort"),
     )

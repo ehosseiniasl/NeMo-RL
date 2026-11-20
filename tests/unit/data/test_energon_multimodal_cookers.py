@@ -14,6 +14,7 @@
 
 # ruff: noqa: E402
 
+from copy import deepcopy
 from dataclasses import FrozenInstanceError
 from io import BytesIO
 from types import SimpleNamespace
@@ -29,10 +30,17 @@ pytestmark = pytest.mark.mcore
 
 from megatron.energon import Cooker
 
+from nemo_rl.data.energon.multimodal.cookers import nemotron4
 from nemo_rl.data.energon.multimodal.cookers.generic import cook_conversation
 from nemo_rl.data.energon.multimodal.cookers.nemotron import (
     cook_nemotron_conversation,
 )
+from nemo_rl.data.energon.multimodal.task_encoders import nemotron4_visual
+from nemo_rl.data.energon.multimodal.task_encoders.generic_sft import (
+    _reject_row_turn_loss,
+)
+
+_EXPLICIT = {"loss_mask_mode": "explicit_assistant_turns"}
 
 
 def _sample(payload, **members):
@@ -92,6 +100,254 @@ def test_nemotron_conversation_cooker_loads_fragment_media_from_aux_store():
     ]
     assert cooked.__sources__[-1].index == "data/example.png"
     assert Cooker(cook_nemotron_conversation).need_cache
+
+
+def test_nm4_conversation_cooker_keeps_tools_media_and_assistant_turn_masks():
+    tools = [{"type": "function", "function": {"name": "click", "parameters": {}}}]
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "click", "arguments": {"x": 1}},
+    }
+    sample = _sample(
+        {
+            "tools": tools,
+            "conversation": [
+                {"sender": "user", "fragments": ["Open the page."]},
+                {
+                    "sender": "assistant",
+                    "fragments": [""],
+                    "reasoning_content": "The button is at x=1.",
+                    "tool_calls": [call],
+                    "train_on_message": False,
+                },
+                {
+                    "sender": "tool",
+                    "tool_call_id": "call_1",
+                    "fragments": [{"t": "image", "value": "data/example.png"}],
+                },
+                {
+                    "sender": "assistant",
+                    "fragments": ["Done."],
+                    "train_on_message": True,
+                },
+            ],
+        }
+    )
+    sample["__subflavors__"] = {"loss_mask_mode": "explicit_assistant_turns"}
+
+    cooked = nemotron4.cook_nemotron_conversation(
+        sample, cache=_FakeCache(), media_source=_FakeMediaStore()
+    )
+
+    assert cooked.tools == tools
+    assert cooked.messages[1:] == [
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": ""}],
+            "tool_calls": [call],
+            "reasoning_content": "The button is at x=1.",
+            "train_on_message": False,
+        },
+        {
+            "role": "tool",
+            "content": [{"type": "image", "media_index": 0}],
+            "tool_call_id": "call_1",
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Done."}],
+            "train_on_message": True,
+        },
+    ]
+    assert cooked.media[0].value == ("lazy", "/data/media", "data/example.png")
+
+
+def test_nm4_conversation_cooker_without_tools_or_masks_adds_no_fields():
+    cooked = nemotron4.cook_nemotron_conversation(
+        _sample(
+            {
+                "conversation": [
+                    {"sender": "user", "fragments": ["Q"]},
+                    {"sender": "assistant", "fragments": ["A"]},
+                ]
+            }
+        )
+    )
+
+    assert cooked.tools is None
+    assert cooked.messages == [
+        {"role": "user", "content": [{"type": "text", "text": "Q"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "A"}]},
+    ]
+
+
+@pytest.mark.parametrize(
+    "assistant,subflavors,match",
+    [
+        ({"train_on_message": True}, {}, "requires loss_mask_mode"),
+        ({"loss": True}, {}, "take assistant loss as train_on_message"),
+        ({"loss": True}, _EXPLICIT, "take assistant loss as train_on_message"),
+    ],
+    ids=["mask_without_mode", "loss_without_mode", "loss_with_mode"],
+)
+def test_nm4_conversation_cooker_rejects_misplaced_loss_fields(
+    assistant, subflavors, match
+):
+    sample = _sample(
+        {
+            "conversation": [
+                {"sender": "user", "fragments": ["Q"]},
+                {"sender": "assistant", "fragments": ["A"], **assistant},
+            ]
+        }
+    )
+    sample["__subflavors__"] = subflavors
+
+    with pytest.raises(ValueError, match=match):
+        nemotron4.cook_nemotron_conversation(sample)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"id": "call_1", "function": {"name": "click", "arguments": '{"x": 1}'}},
+        {"name": "click", "arguments": '{"x": 1}'},
+    ],
+    ids=["function_wrapper", "flat_call"],
+)
+def test_nm4_conversation_cooker_parses_string_tool_call_arguments(call):
+    payload = {
+        "conversation": [
+            {"sender": "user", "fragments": ["Open the page."]},
+            {"sender": "assistant", "fragments": [""], "tool_calls": [call]},
+        ]
+    }
+    original = deepcopy(payload)
+
+    cooked = nemotron4.cook_nemotron_conversation(_sample(payload))
+
+    cooked_call = cooked.messages[1]["tool_calls"][0]
+    assert cooked_call.get("function", cooked_call)["arguments"] == {"x": 1}
+    assert payload == original
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [{"type": "function"}, '[{"type": "function"}]'],
+    ids=["dict", "json_string"],
+)
+def test_nm4_conversation_cooker_rejects_tools_that_are_not_a_list(tools):
+    sample = _sample(
+        {
+            "tools": tools,
+            "conversation": [
+                {"sender": "user", "fragments": ["Q"]},
+                {"sender": "assistant", "fragments": ["A"]},
+            ],
+        }
+    )
+
+    with pytest.raises(ValueError, match="tools field must be a list"):
+        nemotron4.cook_nemotron_conversation(sample)
+
+
+def _two_turn(first=None, second=None, user=None, **members):
+    return {
+        "conversation": [
+            {"sender": "user", "fragments": ["Q1"], **(user or {})},
+            {"sender": "assistant", "fragments": ["A1"], **(first or {})},
+            {"sender": "user", "fragments": ["Q2"]},
+            {"sender": "assistant", "fragments": ["A2"], **(second or {})},
+        ],
+        **members,
+    }
+
+
+def test_nm4_conversation_cooker_treats_empty_tools_as_absent():
+    cooked = nemotron4.cook_nemotron_conversation(_sample(_two_turn(tools=[])))
+
+    assert cooked.tools is None
+
+
+_ON = {"train_on_message": True}
+_OFF = {"train_on_message": False}
+
+
+@pytest.mark.parametrize(
+    "first,second,user,extra,match",
+    [
+        (_OFF, _OFF, None, {}, "requires one selected turn"),
+        (_ON, None, None, {}, "boolean train_on_message"),
+        (_ON, {"train_on_message": "yes"}, None, {}, "boolean train_on_message"),
+        (_ON, _ON, _ON, {}, "only valid on assistant turns"),
+        (
+            _ON,
+            _OFF,
+            None,
+            {"train_only_on_last_assistant_turn": True},
+            "incompatible with last-assistant-only",
+        ),
+        (
+            _ON,
+            _OFF,
+            None,
+            {
+                "train_only_on_last_assistant_turn": True,
+                "tool_response_as_turn_boundary": True,
+            },
+            "incompatible with tool-response boundaries",
+        ),
+        (
+            _ON,
+            _OFF,
+            None,
+            {"skip_chat_template": True},
+            "incompatible with skip_chat_template",
+        ),
+    ],
+    ids=[
+        "no_selected_turn",
+        "missing_mask",
+        "non_bool_mask",
+        "selected_user_turn",
+        "last_assistant_only",
+        "tool_response_boundary",
+        "skip_chat_template",
+    ],
+)
+def test_nm4_encoder_rejects_invalid_explicit_masks_from_fragment_cooker(
+    first, second, user, extra, match
+):
+    sample = _sample(_two_turn(first, second, user))
+    sample["__subflavors__"] = {**_EXPLICIT, **extra}
+    cooked = nemotron4.cook_nemotron_conversation(sample)
+
+    with pytest.raises(ValueError, match=match):
+        nemotron4_visual._tokenize_nemotron_sample(
+            cooked,
+            deepcopy(cooked.messages),
+            processor=SimpleNamespace(tokenizer=None),
+            prompt_format="nemotron6-moe",
+            image_token_id=18,
+        )
+
+
+@pytest.mark.parametrize(
+    "first,second,rejected",
+    [(_ON, _ON, False), (_ON, _OFF, True), (_OFF, _ON, True)],
+    ids=["all_selected", "last_masked", "first_masked"],
+)
+def test_generic_sft_rejects_masked_turns_from_fragment_cooker(first, second, rejected):
+    sample = _sample(_two_turn(first, second))
+    sample["__subflavors__"] = dict(_EXPLICIT)
+    cooked = nemotron4.cook_nemotron_conversation(sample)
+
+    if not rejected:
+        _reject_row_turn_loss(cooked)
+        return
+    with pytest.raises(ValueError, match="generic_sft task encoder"):
+        _reject_row_turn_loss(cooked)
 
 
 def test_generic_cooker_freezes_explicit_media_metadata_without_opening_media():
@@ -187,8 +443,6 @@ def test_generic_cooker_resolves_lazy_image_without_replacing_reference():
 def test_nm4_media_stay_bytes_without_a_cache_until_their_owner_decodes(tmp_path):
     from megatron.energon import NoCachePool
 
-    from nemo_rl.data.energon.multimodal.cookers import nemotron4
-
     data = BytesIO()
     Image.new("RGB", (6, 4)).save(data, format="PNG")
     png = data.getvalue()
@@ -222,8 +476,6 @@ def test_nm4_media_stay_bytes_without_a_cache_until_their_owner_decodes(tmp_path
 
 
 def test_nm4_image_metadata_reads_only_the_header():
-    from nemo_rl.data.energon.multimodal.cookers import nemotron4
-
     data = BytesIO()
     Image.new("RGB", (6, 4)).save(data, format="PNG")
     loaded = Image.open(BytesIO(data.getvalue()))
