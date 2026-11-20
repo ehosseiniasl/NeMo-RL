@@ -316,7 +316,7 @@ def _microbatch(pixels: torch.Tensor | None, sizes: list[list[int]] | None) -> A
             preprocess_kwargs={"patch_dim": PATCH},
         )
         data["imgs_sizes"] = PackedTensor(
-            [torch.tensor(sizes, dtype=torch.int32)], dim_to_pack=0
+            [torch.tensor(sizes, dtype=torch.int32).reshape(-1, 2)], dim_to_pack=0
         )
     else:
         data["pixel_values"] = PackedTensor(
@@ -352,10 +352,13 @@ def test_encoder_payload_carries_only_the_range_and_no_input_ids() -> None:
     assert payload["packed_seq_params"].max_seqlen_q == 16
 
 
-@pytest.mark.parametrize("microbatch", [None, "empty"])
+@pytest.mark.parametrize("microbatch", [None, "empty", "zero_rows"])
 def test_encoder_rank_with_an_empty_range_sends_nothing(microbatch) -> None:
     if microbatch == "empty":
         microbatch = _microbatch(None, None)
+    elif microbatch == "zero_rows":
+        # An all-text group keeps the media columns as zero-row segments.
+        microbatch = _microbatch(torch.zeros((1, 0, 3 * PATCH * PATCH)), [])
     batch = _mimo_encoder_batch(microbatch, _mimo_model())
     assert batch == {"input_ids": None, "modality_inputs": {}}
 
