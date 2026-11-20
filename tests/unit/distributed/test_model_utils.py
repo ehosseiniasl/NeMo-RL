@@ -15,6 +15,7 @@ import functools
 import math
 import os
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import ray
@@ -36,6 +37,7 @@ from nemo_rl.distributed.model_utils import (
     SamplerSupportLogprob,
     _compute_distributed_log_softmax,
     _compute_distributed_selected_logprobs,
+    _compute_distributed_softmax,
     _get_tokens_on_this_cp_rank,
     _get_tokens_on_this_cp_rank_for_layout,
     allgather_cp_sharded_tensor,
@@ -2248,6 +2250,126 @@ def test_chunked_logprob_fp32_default_grad_with_narrow_views(single_rank_collect
     torch.testing.assert_close(base.grad, expected.float(), rtol=1e-5, atol=1e-5)
 
 
+def _run_chunked_backward_tp_gloo(
+    rank: int, world_size: int, init_file: str, *, gathered: bool
+) -> None:
+    """Compare real TP gradients with a full-vocabulary weighted reference."""
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        group = torch.distributed.group.WORLD
+        batch, seq, vocab = 2, 5, 12
+        local_vocab = vocab // world_size
+        start, end = rank * local_vocab, (rank + 1) * local_vocab
+        generator = torch.Generator().manual_seed(59)
+        finite_logits = torch.randn(batch, seq, vocab, generator=generator) * 3
+        indices = torch.randint(0, vocab, (batch, seq, 4), generator=generator)
+        indices[..., 1] = indices[..., 0]  # Repeated ids must accumulate all weights.
+        indices[..., 2] = 0
+        indices[..., 3] = vocab - 1
+        weights = torch.randn(batch, seq, 4, generator=generator)
+
+        # One shard has no finite logits in these rows; the other still defines
+        # the global softmax. A globally empty row retains standard NaN semantics.
+        sharded_logits = finite_logits.clone()
+        sharded_logits[0, 0, :local_vocab] = -float("inf")
+        sharded_logits[1, 1, local_vocab:] = -float("inf")
+        sharded_logits[0, 2, :] = -float("inf")
+        owned = sharded_logits[..., start:end].clone()
+        original = owned.clone()
+        probabilities = _compute_distributed_softmax(owned, group)
+        torch.testing.assert_close(
+            probabilities,
+            torch.softmax(sharded_logits, -1)[..., start:end],
+            equal_nan=True,
+        )
+        torch.testing.assert_close(owned, original)
+        assert probabilities.data_ptr() != owned.data_ptr()
+
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            for reuse in (False,) if gathered else (False, True):
+                for leaf in (False, True):
+                    full = finite_logits.to(dtype)
+                    if not gathered:
+                        full = full.clone()
+                        full[0, 0, :local_vocab] = -float("inf")
+                        full[1, 1, local_vocab:] = -float("inf")
+                    selected = indices if gathered else indices[..., 0].clone()
+                    if not gathered:
+                        selected[0, 0], selected[1, 1] = vocab - 1, 0
+                    upstream = weights if gathered else weights[..., 0]
+                    reference = full.detach().float().requires_grad_(True)
+                    expected = torch.log_softmax(reference, -1).gather(
+                        -1, selected if gathered else selected.unsqueeze(-1)
+                    )
+                    if not gathered:
+                        expected = expected.squeeze(-1)
+                    (expected_grad,) = torch.autograd.grad(
+                        expected, reference, grad_outputs=upstream
+                    )
+                    expected_grad = expected_grad[..., start:end].to(dtype)
+
+                    base = full[..., start:end].detach().clone().requires_grad_(True)
+                    local = base if leaf else base * 1.0
+                    original = local.detach().clone()
+                    if gathered:
+                        actual = ChunkedDistributedGatherLogprob.apply(
+                            local, selected, start, end, 2, group, False
+                        )
+                    else:
+                        actual = ChunkedDistributedLogprob.apply(
+                            local, selected, start, end, 2, group, False, reuse
+                        )
+                    torch.testing.assert_close(actual, expected.detach())
+                    (actual_grad,) = torch.autograd.grad(
+                        actual, base, grad_outputs=upstream
+                    )
+                    assert actual_grad.dtype == dtype
+                    torch.testing.assert_close(actual_grad, expected_grad)
+                    if gathered or leaf or not reuse:
+                        torch.testing.assert_close(local.detach(), original)
+                    else:
+                        torch.testing.assert_close(local.detach(), expected_grad)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def _run_chunked_logprob_backward_tp_gloo(
+    rank: int, world_size: int, init_file: str
+) -> None:
+    _run_chunked_backward_tp_gloo(rank, world_size, init_file, gathered=False)
+
+
+def _run_chunked_gather_backward_tp_gloo(
+    rank: int, world_size: int, init_file: str
+) -> None:
+    _run_chunked_backward_tp_gloo(rank, world_size, init_file, gathered=True)
+
+
+def test_chunked_logprob_backward_tp_gloo(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(
+        _run_chunked_logprob_backward_tp_gloo,
+        args=(2, str(tmp_path / "gloo-init")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_chunked_gather_logprob_backward_tp_gloo(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(
+        _run_chunked_gather_backward_tp_gloo,
+        args=(2, str(tmp_path / "gloo-init")),
+        nprocs=2,
+        join=True,
+    )
+
+
 # Filtered score centering replays the sampler's support captured in the head.
 _SCORE_CENTERING_FILTERS = TrainingSamplingParams(
     top_k=8, top_p=0.9, sampler_replay=True
@@ -2255,15 +2377,28 @@ _SCORE_CENTERING_FILTERS = TrainingSamplingParams(
 
 
 def _run_score_centering_packed_equivalence(
-    rank, world_size, tp_size, cp_size, device, sampling_params=None
-):
-    """Compare packed TP/CP values and gradients with a full-vocabulary reference."""
+    rank: int,
+    world_size: int,
+    tp_size: int,
+    cp_size: int,
+    device: str,
+    sampling_params: TrainingSamplingParams | None = None,
+    *,
+    cp_layout: str = "zigzag",
+    packed: bool = True,
+    bin_size: int = 2,
+) -> None:
+    """Compare TP/CP head values and gradients with a full-vocabulary reference."""
     from types import SimpleNamespace
 
     from nemo_rl.algorithms.loss.interfaces import LossInputType
-    from nemo_rl.algorithms.loss.loss_input import prepare_packed_loss_input
+    from nemo_rl.algorithms.loss.loss_input import (
+        prepare_loss_input,
+        prepare_packed_loss_input,
+    )
     from nemo_rl.algorithms.loss.utils import _pack_input_ids
 
+    assert world_size == tp_size * cp_size
     tp_groups = [
         torch.distributed.new_group([c * tp_size + t for t in range(tp_size)])
         for c in range(cp_size)
@@ -2275,38 +2410,72 @@ def _run_score_centering_packed_equivalence(
     tp_rank, cp_rank = rank % tp_size, rank // tp_size
     tp_group = tp_groups[cp_rank]
     cp_group = cp_groups[tp_rank] if cp_size > 1 else None
+    padded_lengths = (max(8, 4 * cp_size), max(12, 6 * cp_size))[:bin_size]
+    actual_lengths = tuple(
+        length - offset for length, offset in zip(padded_lengths, (3, 5))
+    )
+    seq_len, vocab_size, top_k = max(padded_lengths), 12, 3
+    lengths = (0, *np.cumsum(actual_lengths).tolist())
+    padded_bounds = (0, *np.cumsum(padded_lengths).tolist())
     torch.manual_seed(12)
-    full = torch.randn(2, 8, 12, device=device, requires_grad=True)
-    ids = torch.stack([torch.randperm(12)[:3] for _ in range(16)]).view(2, 8, 3)
-    ids = ids.to(device)
-    sampler_logprobs = torch.zeros(2, 8, 3, device=device)
+    full = torch.randn(bin_size, seq_len, vocab_size, device=device, requires_grad=True)
+    ids = torch.stack(
+        [torch.randperm(vocab_size)[:top_k] for _ in range(bin_size * seq_len)]
+    )
+    ids = ids.view(bin_size, seq_len, top_k).to(device)
+    sampler_logprobs = torch.full_like(ids, -math.log(vocab_size), dtype=torch.float32)
     if sampling_params is not None:
         # The sampler kept slots 0 and 1 (all of its mass) and filtered slot 2.
         sampler_logprobs[..., :2] = -math.log(2)
         sampler_logprobs[..., 2] = -float("inf")
-    # Under replay the caller marks filtered head slots with -1.
     head_ids = sampler_support_ids(ids, sampler_logprobs) if sampling_params else ids
-    lengths, padded = (0, 5, 12), (0, 8, 20)
 
-    def pack_rows(tensor):
-        rows = []
-        for i, (actual_len, padded_len) in enumerate([(5, 8), (7, 12)]):
-            row = torch.cat(
+    def shard_rows(tensor: torch.Tensor) -> torch.Tensor:
+        if not packed:
+            if cp_layout == "contiguous":
+                return tensor.chunk(cp_size, dim=1)[cp_rank].contiguous()
+            return _get_tokens_on_this_cp_rank(tensor, cp_rank, cp_size, seq_dim=1)
+        rows = [
+            torch.cat(
                 [
                     tensor[i : i + 1, :actual_len],
-                    tensor.new_zeros(1, padded_len - actual_len, 12),
+                    tensor.new_zeros(1, padded_len - actual_len, vocab_size),
                 ],
                 dim=1,
             )
-            rows.append(_get_tokens_on_this_cp_rank(row, cp_rank, cp_size, seq_dim=1))
-        return torch.cat(rows, dim=1)
+            for i, (actual_len, padded_len) in enumerate(
+                zip(actual_lengths, padded_lengths)
+            )
+        ]
+        if cp_layout == "contiguous":
+            # MIMO narrows the complete pack, so one rank can own a whole row.
+            return torch.cat(rows, dim=1).chunk(cp_size, dim=1)[cp_rank].contiguous()
+        return torch.cat(
+            [
+                _get_tokens_on_this_cp_rank(row, cp_rank, cp_size, seq_dim=1)
+                for row in rows
+            ],
+            dim=1,
+        )
 
-    local = (
-        pack_rows(full)[..., tp_rank * 6 : (tp_rank + 1) * 6]
-        if tp_size == 2
-        else pack_rows(full)
-    )
+    vocab_part_size = vocab_size // tp_size
+    local = shard_rows(full)[
+        ..., tp_rank * vocab_part_size : (tp_rank + 1) * vocab_part_size
+    ]
     local = local.detach().requires_grad_()
+    packed_ids = (
+        _pack_input_ids(
+            head_ids,
+            lengths,
+            padded_bounds,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            roll_shift=-1,
+            cp_layout=cp_layout,
+        )
+        if packed
+        else None
+    )
     actual = get_policy_logprobs_at_sampler_topk(
         sampler_topk_token_ids=head_ids,
         next_token_logits=local,
@@ -2314,54 +2483,71 @@ def _run_score_centering_packed_equivalence(
         vocab_parallel_group=tp_group,
         context_parallel_group=cp_group,
         chunk_size=2,
-        cu_seqlens_q=lengths,
-        cu_seqlens_q_padded=padded,
-        packed_sampler_topk_token_ids=_pack_input_ids(
-            head_ids, lengths, padded, cp_rank=cp_rank, cp_size=cp_size, roll_shift=-1
-        ),
+        cu_seqlens_q=lengths if packed else None,
+        cu_seqlens_q_padded=padded_bounds if packed else None,
+        packed_sampler_topk_token_ids=packed_ids,
         sampling_params=sampling_params,
+        cp_layout=cp_layout,
     )
+    token_mask = torch.zeros(bin_size, seq_len, device=device)
+    for i, length in enumerate(actual_lengths):
+        token_mask[i, :length] = 1
     data = {
         "input_ids": ids[..., 0],
-        "token_mask": torch.ones(2, 8, device=device),
-        "sample_mask": torch.ones(2, device=device),
+        "token_mask": token_mask,
+        "sample_mask": torch.ones(bin_size, device=device),
         "sampler_topk_token_ids": ids,
         "sampler_topk_logprobs": sampler_logprobs,
     }
     loss_fn = SimpleNamespace(input_type=LossInputType.LOGPROB, score_centering=True)
-    prepared, _ = prepare_packed_loss_input(
-        local,
-        data,
-        loss_fn,
-        lengths,
-        padded,
-        vocab_parallel_rank=tp_rank,
-        vocab_parallel_group=tp_group,
-        context_parallel_group=cp_group,
-        sampling_params=sampling_params,
-        chunk_size=2,
-    )
-    torch.testing.assert_close(prepared["policy_logprobs_at_sampler_topk"], actual)
-    with pytest.raises(ValueError, match="externally prepacked"):
-        prepare_packed_loss_input(
+    if packed:
+        prepared, _ = prepare_packed_loss_input(
             local,
-            {**data, "cu_seqlens": lengths},
+            data,
             loss_fn,
             lengths,
-            padded,
+            padded_bounds,
             vocab_parallel_rank=tp_rank,
             vocab_parallel_group=tp_group,
             context_parallel_group=cp_group,
+            sampling_params=sampling_params,
             chunk_size=2,
+            cp_layout=cp_layout,
         )
+        with pytest.raises(ValueError, match="externally prepacked"):
+            prepare_packed_loss_input(
+                local,
+                {**data, "cu_seqlens": lengths},
+                loss_fn,
+                lengths,
+                padded_bounds,
+                vocab_parallel_rank=tp_rank,
+                vocab_parallel_group=tp_group,
+                context_parallel_group=cp_group,
+                chunk_size=2,
+                cp_layout=cp_layout,
+            )
+    else:
+        prepared, _ = prepare_loss_input(
+            local,
+            data,
+            loss_fn,
+            vocab_parallel_rank=tp_rank,
+            vocab_parallel_group=tp_group,
+            context_parallel_group=cp_group,
+            sampling_params=sampling_params,
+            chunk_size=2,
+            cp_layout=cp_layout,
+        )
+    torch.testing.assert_close(prepared["policy_logprobs_at_sampler_topk"], actual)
     actual = prepared["policy_logprobs_at_sampler_topk"]
     if sampling_params is None:
         expected = full[:, :-1].log_softmax(-1).gather(-1, ids[:, 1:])
     else:
         expected = _sampler_support_reference(full[:, :-1], head_ids[:, 1:])
     mask = torch.zeros_like(expected, dtype=torch.bool)
-    mask[0, :4] = True
-    mask[1, :6] = True
+    for i, length in enumerate(actual_lengths):
+        mask[i, : length - 1] = True
     assert torch.isneginf(expected[mask]).any() == (sampling_params is not None)
     torch.testing.assert_close(
         prepared["next_token_logprobs"].where(mask[..., 0], 0.0),
@@ -2373,16 +2559,17 @@ def _run_score_centering_packed_equivalence(
     mask &= torch.isfinite(expected)
     (actual.where(mask, 0.0).sum() / cp_size).backward()
     expected.where(mask, 0.0).sum().backward()
-    reference_grad = pack_rows(full.grad)
-    if tp_size == 2:
-        reference_grad = reference_grad[..., tp_rank * 6 : (tp_rank + 1) * 6]
+    reference_grad = shard_rows(full.grad)[
+        ..., tp_rank * vocab_part_size : (tp_rank + 1) * vocab_part_size
+    ]
     torch.testing.assert_close(local.grad, reference_grad, atol=1e-6, rtol=1e-5)
 
 
 @pytest.mark.parametrize("filtered", [False, True])
 @pytest.mark.parametrize("tp_size,cp_size", [(2, 1), (1, 2), (2, 2)])
+@pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
 def test_score_centering_packed_tp_cp(
-    distributed_test_runner, tp_size, cp_size, filtered
+    distributed_test_runner, tp_size, cp_size, filtered, cp_layout: str
 ):
     if torch.cuda.device_count() < tp_size * cp_size:
         pytest.skip(f"Packed TP/CP gradient test requires {tp_size * cp_size} GPUs")
@@ -2393,13 +2580,23 @@ def test_score_centering_packed_tp_cp(
             cp_size=cp_size,
             device="cuda",
             sampling_params=_SCORE_CENTERING_FILTERS if filtered else None,
+            cp_layout=cp_layout,
         ),
         world_size=tp_size * cp_size,
     )
 
 
-def _run_score_centering_packed_gloo(rank, tp_size, cp_size, init_file, filtered):
-    """Exercise combined TP/CP collectives without requiring four GPU devices."""
+def _run_score_centering_packed_gloo(
+    rank: int,
+    tp_size: int,
+    cp_size: int,
+    init_file: str,
+    filtered: bool,
+    cp_layout: str,
+    packed: bool,
+    bin_size: int,
+) -> None:
+    """Exercise genuine TP/CP collectives on tiny CPU tensors."""
     torch.set_num_threads(1)
     torch.distributed.init_process_group(
         "gloo",
@@ -2416,19 +2613,61 @@ def _run_score_centering_packed_gloo(rank, tp_size, cp_size, init_file, filtered
             cp_size,
             device="cpu",
             sampling_params=_SCORE_CENTERING_FILTERS if filtered else None,
+            cp_layout=cp_layout,
+            packed=packed,
+            bin_size=bin_size,
         )
     finally:
         torch.distributed.destroy_process_group()
 
 
 @pytest.mark.parametrize("filtered", [False, True])
-@pytest.mark.parametrize("tp_size,cp_size", [(2, 1), (1, 2), (2, 2)])
-def test_score_centering_packed_tp_cp_gloo(tmp_path, tp_size, cp_size, filtered):
-    """Retain combined TP=2/CP=2 value/gradient coverage on two-GPU CI runners."""
+@pytest.mark.parametrize("tp_size,cp_size,bin_size", [(2, 1, 2), (1, 2, 1), (2, 2, 2)])
+@pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_score_centering_packed_tp_cp_gloo(
+    tmp_path: Path,
+    tp_size: int,
+    cp_size: int,
+    bin_size: int,
+    filtered: bool,
+    cp_layout: str,
+    packed: bool,
+) -> None:
+    """Check both CP layouts, packed and unpacked, including single-row bins."""
     torch.multiprocessing.spawn(
         _run_score_centering_packed_gloo,
-        args=(tp_size, cp_size, str(tmp_path / "gloo-init"), filtered),
+        args=(
+            tp_size,
+            cp_size,
+            str(tmp_path / "gloo-init"),
+            filtered,
+            cp_layout,
+            packed,
+            bin_size,
+        ),
         nprocs=tp_size * cp_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("packed,bin_size", [(False, 2), (True, 1), (True, 2)])
+def test_score_centering_contiguous_cp16_gloo(
+    tmp_path: Path, packed: bool, bin_size: int
+) -> None:
+    """Check the N4 boundary layout with sixteen CPU-only CP ranks."""
+    torch.multiprocessing.spawn(
+        _run_score_centering_packed_gloo,
+        args=(
+            1,
+            16,
+            str(tmp_path / "gloo-init"),
+            False,
+            "contiguous",
+            packed,
+            bin_size,
+        ),
+        nprocs=16,
         join=True,
     )
 

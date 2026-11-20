@@ -1600,6 +1600,69 @@ class TestMIMOForwardStep:
 class TestMegatronForwardBackward:
     """Tests for megatron_forward_backward function."""
 
+    @pytest.mark.parametrize("forward_only", [False, True])
+    @pytest.mark.parametrize("fails", [False, True])
+    @pytest.mark.parametrize("offload_enabled", [False, True])
+    def test_mimo_offload_suspension_is_scoped_to_forward_only(
+        self, monkeypatch, forward_only, fails, offload_enabled
+    ):
+        from nemo_rl.models.megatron import train
+
+        config = SimpleNamespace(fine_grained_activation_offloading=offload_enabled)
+        manager = SimpleNamespace(do_offload=True)
+        events = []
+
+        def disable_offload():
+            manager.do_offload = False
+            events.append("disable")
+
+        def enable_offload():
+            manager.do_offload = True
+            events.append("enable")
+
+        manager.disable_offload = disable_offload
+        manager.enable_offload = enable_offload
+        monkeypatch.setattr(train, "get_model_config", lambda _: config)
+        monkeypatch.setattr(train.PipelineOffloadManager, "OFFLOAD_MGR", manager)
+
+        def schedule(**kwargs):
+            assert kwargs["forward_only"] is forward_only
+            assert config.fine_grained_activation_offloading is (
+                offload_enabled and not forward_only
+            )
+            assert manager.do_offload is (not (offload_enabled and forward_only))
+            events.append("schedule")
+            if fails:
+                raise RuntimeError("schedule failed")
+            return []
+
+        monkeypatch.setattr(train, "get_forward_backward_func", lambda **_: schedule)
+        runtime = SimpleNamespace(
+            multimodule_pg_collection=object(), multimodule_communicator=object()
+        )
+        with (
+            pytest.raises(RuntimeError, match="schedule failed")
+            if fails
+            else nullcontext()
+        ):
+            train.megatron_mimo_forward_backward(
+                model=object(),
+                data_iterator=iter([]),
+                num_microbatches=1,
+                seq_length=8,
+                mbs=1,
+                mimo_runtime=runtime,
+                forward_only=forward_only,
+            )
+
+        assert config.fine_grained_activation_offloading is offload_enabled
+        assert manager.do_offload is True
+        assert events == (
+            ["disable", "schedule", "enable"]
+            if offload_enabled and forward_only
+            else ["schedule"]
+        )
+
     @patch("nemo_rl.models.megatron.train.get_forward_backward_func")
     def test_mimo_uses_bridge_runtime_for_schedule(self, mock_get_fb):
         from nemo_rl.models.megatron.train import (

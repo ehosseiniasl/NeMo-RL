@@ -86,6 +86,24 @@ def _compute_distributed_log_softmax(
 
 
 @torch.no_grad()
+def _compute_distributed_softmax(
+    vocab_parallel_logits: torch.Tensor, group: torch.distributed.ProcessGroup
+) -> torch.Tensor:
+    """Compute stable TP softmax in one owned FP32 vocabulary-sized buffer."""
+    probabilities = vocab_parallel_logits.to(dtype=torch.float32, copy=True)
+    logits_max = probabilities.amax(dim=-1, keepdim=True)
+    torch.distributed.all_reduce(
+        logits_max, op=torch.distributed.ReduceOp.MAX, group=group
+    )
+    probabilities.sub_(logits_max).exp_()
+    sum_exp_logits = probabilities.sum(dim=-1, keepdim=True)
+    torch.distributed.all_reduce(
+        sum_exp_logits, op=torch.distributed.ReduceOp.SUM, group=group
+    )
+    return probabilities.div_(sum_exp_logits)
+
+
+@torch.no_grad()
 def _compute_distributed_selected_logprobs(
     vocab_parallel_logits: torch.Tensor,
     *,
@@ -916,7 +934,9 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
             li = (gi - int(vocab_start_index)).clamp(min=0, max=V_local - 1)
 
             local_vals = torch.gather(log_probs, dim=-1, index=li)
-            local_vals = local_vals * in_range.to(dtype=local_vals.dtype)
+            # Out-of-shard entries contribute zero, including when this shard
+            # has -inf logits but another TP shard keeps the normalizer finite.
+            local_vals.masked_fill_(~in_range, 0.0)
 
             torch.distributed.all_reduce(
                 local_vals, op=torch.distributed.ReduceOp.SUM, group=tp_group
@@ -949,17 +969,15 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
         B, S, V_local = vocab_parallel_logits.shape
         num_chunks = (int(S) + chunk_size - 1) // chunk_size
 
-        grad_input: torch.Tensor = torch.zeros_like(
-            vocab_parallel_logits, dtype=torch.float32
-        )
+        grad_input = torch.empty_like(vocab_parallel_logits)
 
         for chunk_idx in range(num_chunks):
             s0 = chunk_idx * chunk_size
             s1 = min(int(S), (chunk_idx + 1) * chunk_size)
 
-            logits = vocab_parallel_logits[:, s0:s1, :].to(dtype=torch.float32)
-            log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
-            softmax_output = log_probs.exp()
+            chunk_grad_fp32 = _compute_distributed_softmax(
+                vocab_parallel_logits[:, s0:s1, :], group=tp_group
+            )
 
             gi = global_indices[:, s0:s1, :]
             in_range = (gi >= int(vocab_start_index)) & (gi < int(vocab_end_index))
@@ -969,20 +987,16 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
             go_chunk = grad_output[:, s0:s1, :]  # [B, Sc, K]
             go_sum = go_chunk.sum(dim=-1, keepdim=True)  # [B, Sc, 1]
 
-            # Inplace index into the preallocated grad_input tensor
-            grad_input_chunk = grad_input[:, s0:s1, :]
-
-            grad_input_chunk.copy_(softmax_output.neg().mul_(go_sum))  # inplace copy
-
             # Positive scatter term: add gradients to selected indices
             go_masked = go_chunk * in_range.to(dtype=go_chunk.dtype)
-            grad_input_chunk.scatter_add_(2, li, go_masked)
+            chunk_grad_fp32.neg_().mul_(go_sum)
+            chunk_grad_fp32.scatter_add_(2, li, go_masked)
+            # Round only after the entire chunk gradient is accumulated in FP32.
+            grad_input[:, s0:s1, :].copy_(chunk_grad_fp32)
 
             # Explicitly free before next iteration allocates
             del (
-                softmax_output,
-                log_probs,
-                logits,
+                chunk_grad_fp32,
                 gi,
                 in_range,
                 li,
@@ -2023,6 +2037,8 @@ def get_policy_logprobs_at_sampler_topk(
     cu_seqlens_q_padded: Optional[CpuIntTuple] = None,
     packed_sampler_topk_token_ids: Optional[torch.Tensor] = None,
     sampling_params: Optional[TrainingSamplingParams] = None,
+    *,
+    cp_layout: str = "zigzag",
 ) -> torch.Tensor:
     """Next-token log-probs at each position's sampler top-k ids.
 
@@ -2045,7 +2061,8 @@ def get_policy_logprobs_at_sampler_topk(
         cp_sharder: Automodel context-parallel sharder; not supported here.
         cu_seqlens_q: CPU unpadded boundaries for internally packed rows.
         cu_seqlens_q_padded: CPU padded boundaries for those same rows.
-            With packing, CP shards are reconstructed separately per sequence.
+            Zigzag CP shards are reconstructed separately per sequence;
+            contiguous shards partition the complete pack.
 
         packed_sampler_topk_token_ids: Caller-packed, next-token-aligned IDs
             ``[1, T // CP, k]``, required with packed boundaries.
@@ -2054,10 +2071,16 @@ def get_policy_logprobs_at_sampler_topk(
             ``sampler_replay``: the ids must be :func:`sampler_support_ids`
             and the log-probs are renormalized over that support
             (:class:`SamplerSupportLogprob`).
+        cp_layout: Context-parallel sequence order, 'zigzag' or 'contiguous'.
 
     Returns:
         Log-probs ``[B, S - 1, k]``.
     """
+    if cp_layout not in ("zigzag", "contiguous"):
+        raise ValueError(
+            f"Unknown context-parallel layout {cp_layout!r}; expected 'zigzag' "
+            "or 'contiguous'."
+        )
     if need_top_k_or_top_p_filtering(sampling_params) and not replays_sampler_support(
         sampling_params
     ):
@@ -2109,7 +2132,9 @@ def get_policy_logprobs_at_sampler_topk(
         )
         targets = torch.cat([sampler_topk_token_ids, padding], dim=1).roll(-1, dims=1)
         if cp_size > 1:
-            targets = _get_tokens_on_this_cp_rank(targets, cp_rank, cp_size, seq_dim=1)
+            targets = _get_tokens_on_this_cp_rank_for_layout(
+                targets, cp_rank, cp_size, cp_layout, seq_dim=1
+            )
 
     if replays_sampler_support(sampling_params):
         vocab_rank = 0 if vocab_parallel_group is None else vocab_parallel_rank
@@ -2149,18 +2174,30 @@ def get_policy_logprobs_at_sampler_topk(
 
     if cu_seqlens_q is None:
         if cp_size > 1:
-            head = allgather_cp_sharded_tensor(head, context_parallel_group, seq_dim=1)
+            head = allgather_cp_sharded_tensor(
+                head, context_parallel_group, seq_dim=1, cp_layout=cp_layout
+            )
         return head[:, : sampler_topk_token_ids.shape[1] - 1]
 
-    # Packed CP is load-balanced within each sequence, not across the full pack.
+    # Contiguous ranks partition the whole pack, so gather before slicing rows.
+    if cp_size > 1 and cp_layout == "contiguous":
+        head = allgather_cp_sharded_tensor(
+            head, context_parallel_group, seq_dim=1, cp_layout=cp_layout
+        )
     assert cu_seqlens_q_padded is not None
     rows = []
     for i in range(len(cu_seqlens_q) - 1):
         start = int(cu_seqlens_q_padded[i])
         end = int(cu_seqlens_q_padded[i + 1])
-        row = head[:, start // cp_size : end // cp_size]
-        if cp_size > 1:
-            row = allgather_cp_sharded_tensor(row, context_parallel_group, seq_dim=1)
+        if cp_layout == "contiguous":
+            row = head[:, start:end]
+        else:
+            # Zigzag ranks hold a load-balanced shard of each individual row.
+            row = head[:, start // cp_size : end // cp_size]
+            if cp_size > 1:
+                row = allgather_cp_sharded_tensor(
+                    row, context_parallel_group, seq_dim=1, cp_layout=cp_layout
+                )
         width = min(end - start - 1, sampler_topk_token_ids.shape[1] - 1)
         row = row[:, :width]
         rows.append(

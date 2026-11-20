@@ -115,6 +115,7 @@ def sampler_support_logprobs(
     cp_sharder: Optional["ContextParallelSharder"] = None,
     cu_seqlens_q: Optional[CpuIntTuple] = None,
     cu_seqlens_q_padded: Optional[CpuIntTuple] = None,
+    cp_layout: str = "zigzag",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sampled-token and head log-probs renormalized over the sampler's support.
 
@@ -133,6 +134,7 @@ def sampler_support_logprobs(
         cp_sharder: Automodel context-parallel sharder (not supported).
         cu_seqlens_q: Unpadded packed-sequence boundaries, when packed.
         cu_seqlens_q_padded: Padded packed-sequence boundaries, when packed.
+        cp_layout: Context-parallel sequence order, 'zigzag' or 'contiguous'.
 
     Returns:
         The sampled token's log-probs ``[B, S - 1]`` and the head's ``[B, S - 1, K]``.
@@ -154,6 +156,7 @@ def sampler_support_logprobs(
             cp_rank=cp_rank,
             cp_size=cp_size,
             roll_shift=-1,
+            cp_layout=cp_layout,
         )
     head = get_policy_logprobs_at_sampler_topk(
         sampler_topk_token_ids=support,
@@ -167,6 +170,7 @@ def sampler_support_logprobs(
         cu_seqlens_q_padded=cu_seqlens_q_padded,
         packed_sampler_topk_token_ids=packed_support,
         sampling_params=sampling_params,
+        cp_layout=cp_layout,
     )
     sampled = sampled_logprobs_from_support(head, support, data["input_ids"])
     sampled = sampled.masked_fill(~complete[:, 1:].to(sampled.device), -float("inf"))
@@ -392,6 +396,7 @@ def prepare_loss_input(
                 context_parallel_group=context_parallel_group,
                 chunk_size=chunk_size,
                 cp_sharder=cp_sharder,
+                cp_layout=cp_layout,
             )
         else:
             logprobs = get_next_token_logprobs_from_logits(
@@ -446,6 +451,7 @@ def prepare_loss_input(
                     chunk_size=chunk_size,
                     cp_sharder=cp_sharder,
                     sampling_params=sampling_params,
+                    cp_layout=cp_layout,
                 )
             )
 
@@ -741,8 +747,10 @@ def prepare_packed_loss_input(
                 cp_rank=cp_rank,
                 cp_size=cp_size,
                 roll_shift=-1,
+                cp_layout=cp_layout,
             ),
             sampling_params=sampling_params,
+            cp_layout=cp_layout,
         )
 
     support_head = None
@@ -757,7 +765,17 @@ def prepare_packed_loss_input(
             chunk_size=chunk_size,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_q_padded=cu_seqlens_q_padded,
+            cp_layout=cp_layout,
         )
+    elif score_centering and use_chunking:
+        # Both outputs use the same next-token roll, packing and CP reconstruction.
+        # Gather them together so backward produces one dense logits gradient;
+        # duplicate sampled/head IDs accumulate in the existing FP32 scatter.
+        joint_logprobs = sampler_topk_logprobs(
+            torch.cat((input_ids.unsqueeze(-1), data["sampler_topk_token_ids"]), dim=-1)
+        )
+        logprobs = joint_logprobs[..., 0]
+        support_head = joint_logprobs[..., 1:]
     else:
         logprobs = from_parallel_logits_to_logprobs_packed_sequences(
             logits_for_logprobs,

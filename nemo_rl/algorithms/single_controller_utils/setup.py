@@ -2656,7 +2656,11 @@ def setup_single_controller(
         execution_row_multiple=(
             forest_execution_row_multiple(
                 trainer.cfg,
-                dp_size=trainer.sharding_annotations.get_axis_size("data_parallel"),
+                dp_size=(
+                    trainer.data_parallel_size
+                    if trainer.cfg["megatron_cfg"].get("mimo") is not None
+                    else trainer.sharding_annotations.get_axis_size("data_parallel")
+                ),
                 logprobs_required=any(logprob_passes_required(master_config, algo_cfg)),
             )
             if token_capture_cfg.forest_training

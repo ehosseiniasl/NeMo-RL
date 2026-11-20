@@ -1780,6 +1780,7 @@ class LogprobsPostProcessor:
                     chunk_size=self.cfg.get("logprob_chunk_size", None),
                     cu_seqlens_q=to_cpu_int_tuple(cu_seqlens) if packed else None,
                     cu_seqlens_q_padded=cu_seqlens_padded_cpu,
+                    cp_layout=cp_layout,
                 )
             elif self.cfg["sequence_packing"]["enabled"]:
                 assert cu_seqlens_padded_cpu is not None
