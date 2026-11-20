@@ -187,6 +187,25 @@ def suspend_activation_offload_for_forward_only(
                 model_config.fine_grained_activation_offloading = original_value
 
 
+def restart_drained_activation_offload() -> None:
+    """Let a training microbatch reuse MCore's cached offload chunks.
+
+    MCore caches one offload chunk per microbatch of its first offloaded
+    schedule call and offloads nothing past that count in later calls. RL
+    calls carry a variable number of microbatches, so restart from the first
+    chunk once every cached chunk has finished its backward. MIMO runs every
+    module at PP=1, so no microbatch is in flight when the next one starts.
+
+    TODO: replace the private-field checks with a public MCore drained query.
+    """
+    manager = PipelineOffloadManager.OFFLOAD_MGR
+    if manager is None or manager._is_warmup:
+        return
+    chunks = manager._cached_chunks_forward
+    if chunks and not any(c._groups_to_offload or c._groups_to_reload for c in chunks):
+        manager.reset()
+
+
 def model_forward(
     model: GPTModel,
     data_dict: BatchedDataDict[Any],
@@ -1083,6 +1102,7 @@ def mimo_forward_with_post_processing_fn(
     global_valid_toks: Optional[torch.Tensor] = None,
     use_router_replay: bool = False,
     router_replay_train: bool = False,
+    forward_only: bool = False,
 ) -> tuple[Any, Callable]:
     """Run one role-local NeMo-RL microbatch through ``MimoModel``.
 
@@ -1091,6 +1111,8 @@ def mimo_forward_with_post_processing_fn(
     consumes logits instead, and only language ranks can service one.
     ``use_router_replay`` replays the rollout's routes on the language
     model's routers; ``router_replay_train`` keeps them for the backward pass.
+    ``forward_only`` matches the schedule; training microbatches restart
+    drained activation offload chunks.
     """
     # Keep Bridge's experimental MIMO utilities out of ordinary Megatron imports.
     from megatron.bridge.training.megatron_mimo_parallel_utils import (
@@ -1104,6 +1126,8 @@ def mimo_forward_with_post_processing_fn(
     if mimo_model.role.has_language_module:
         if microbatch is None:
             raise RuntimeError("Every language rank requires its role batch.")
+        if not forward_only:
+            restart_drained_activation_offload()
         batch = _mimo_language_batch(
             microbatch, mimo_model, with_labels=post_processing_fn is None
         )
@@ -1232,29 +1256,31 @@ def megatron_mimo_forward_backward(
     )
     if replay_model is not None:
         clear_router_replay(replay_model)
-    try:
-        return forward_backward_func(
-            forward_step_func=partial(
-                mimo_forward_with_post_processing_fn,
-                post_processing_fn=post_processing_fn,
-                sampling_params=sampling_params,
-                global_valid_seqs=global_valid_seqs,
-                global_valid_toks=global_valid_toks,
-                use_router_replay=replay_model is not None,
-                router_replay_train=router_replay_train,
-            ),
-            data_iterator=data_iterator,
-            model=[model],
-            num_microbatches=num_microbatches,
-            seq_length=seq_length,
-            micro_batch_size=mbs,
-            forward_only=forward_only,
-            p2p_communicator=mimo_runtime.multimodule_communicator,
-            pg_collection=mimo_runtime.multimodule_pg_collection,
-        )
-    finally:
-        if replay_model is not None:
-            clear_router_replay(replay_model)
+    with suspend_activation_offload_for_forward_only(model, forward_only):
+        try:
+            return forward_backward_func(
+                forward_step_func=partial(
+                    mimo_forward_with_post_processing_fn,
+                    post_processing_fn=post_processing_fn,
+                    sampling_params=sampling_params,
+                    global_valid_seqs=global_valid_seqs,
+                    global_valid_toks=global_valid_toks,
+                    use_router_replay=replay_model is not None,
+                    router_replay_train=router_replay_train,
+                    forward_only=forward_only,
+                ),
+                data_iterator=data_iterator,
+                model=[model],
+                num_microbatches=num_microbatches,
+                seq_length=seq_length,
+                micro_batch_size=mbs,
+                forward_only=forward_only,
+                p2p_communicator=mimo_runtime.multimodule_communicator,
+                pg_collection=mimo_runtime.multimodule_pg_collection,
+            )
+        finally:
+            if replay_model is not None:
+                clear_router_replay(replay_model)
 
 
 def megatron_forward_backward(
