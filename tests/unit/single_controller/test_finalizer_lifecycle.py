@@ -168,9 +168,6 @@ def _controller(actor: object) -> Any:
             lambda *, target_step, assembling_version: target_step
         ),
     )
-    ctrl._algo_cfg = ctrl._master_config.grpo
-    ctrl._is_ppo = False
-    ctrl._dynamic_sampling_enabled = False
     ctrl._trainer_version = 3
     ctrl._train_steps = 3
     return ctrl

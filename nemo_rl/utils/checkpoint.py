@@ -31,6 +31,7 @@ from typing import (
     Iterator,
     Literal,
     Mapping,
+    NotRequired,
     Optional,
     TypedDict,
     Union,

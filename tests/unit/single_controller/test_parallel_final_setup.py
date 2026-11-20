@@ -21,7 +21,7 @@ import unittest
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SETUP = ROOT / "nemo_rl/algorithms/single_controller_utils/setup.py"

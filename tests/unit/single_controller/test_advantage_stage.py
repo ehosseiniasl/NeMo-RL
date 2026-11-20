@@ -30,6 +30,7 @@ from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
     GeneralizedAdvantageEstimator,
+    GRPOAdvantageEstimator,
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier

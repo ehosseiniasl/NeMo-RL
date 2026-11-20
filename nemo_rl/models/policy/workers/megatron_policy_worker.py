@@ -6746,6 +6746,7 @@ class MegatronPolicyWorkerImpl(
             generation_cfg.get("backend") == "trtllm"
             and generation_cfg.get("refit_transport") == "nccl_reshard"
         )
+
     @torch.no_grad()
     def _sync_mimo_params(self) -> None:
         """All-gather the parameter shards MIMO's optimizer step left pending.
