@@ -4066,6 +4066,7 @@ def test_disable_forward_pre_hook_until_next_step_uses_worker_override(
     assert worker._first_train_step_forward_pre_hook_disabled is True
 
 
+@pytest.mark.parametrize("mcore_cache", [False, True])
 @pytest.mark.parametrize("init_reference_model", [False, True])
 @pytest.mark.parametrize(
     ("load_rng", "finetune", "optimizer_path"),
@@ -4083,6 +4084,7 @@ def test_worker_initialization_preserves_only_restored_rng(
     finetune: bool,
     optimizer_path: str | None,
     init_reference_model: bool,
+    mcore_cache: bool,
 ) -> None:
     # Execute the complete production constructor without importing the optional
     # GPU stack, as in the method-level CPU test above. Only its boundaries are
@@ -4157,6 +4159,9 @@ def test_worker_initialization_preserves_only_restored_rng(
         setup_reference_model_state=MagicMock(side_effect=reference),
         finalize_megatron_setup=MagicMock(side_effect=finalize),
         compile_cache=SimpleNamespace(seed=MagicMock()),
+        mcore_persistent_cache=SimpleNamespace(
+            enabled=lambda: mcore_cache, require_shim_on_pythonpath=MagicMock()
+        ),
     )
     exec(
         compile(
@@ -4197,7 +4202,59 @@ def test_worker_initialization_preserves_only_restored_rng(
         init_reference_model
     )
     namespace["finalize_megatron_setup"].assert_called_once()
-    namespace["compile_cache"].seed.assert_called_once_with("megatron")
+    # Megatron-LM's shim seeds the node itself; the worker only checks the shim is there.
+    seed = namespace["compile_cache"].seed
+    require_shim = namespace["mcore_persistent_cache"].require_shim_on_pythonpath
+    if mcore_cache:
+        seed.assert_not_called()
+        require_shim.assert_called_once_with()
+    else:
+        seed.assert_called_once_with("megatron")
+        require_shim.assert_not_called()
+
+
+def test_configure_worker_cache_env_is_either_mcore_or_compile_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    for var in (
+        "NRL_MCORE_PERSISTENT_CACHE",
+        "MCORE_CACHE_MODE",
+        "MCORE_INDUCTOR_AUTOTUNE_RESTART_CACHE",
+        "MCORE_CUTE_DSL_FILE_CACHE",
+        "MCORE_CUTE_DSL_AOT_CACHE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "sitecustomize.py").touch()
+    monkeypatch.setenv("NRL_MCORE_CACHE_SHIM_DIR", str(shim))
+    monkeypatch.setenv("NRL_COMPILE_CACHE_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("NRL_COMPILE_CACHE_LOCAL_DIR", str(tmp_path / "local"))
+
+    _, env, _, _ = MegatronPolicyWorkerImpl.configure_worker(1)
+    assert env["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] == "1"
+    assert env["TRITON_CACHE_DIR"] == f"{tmp_path}/local/megatron/triton"
+    assert "PYTHONPATH" not in env
+
+    # NRL_COMPILE_CACHE_* stays set: it also drives the vLLM cache, so both
+    # switches at once is a normal configuration.
+    monkeypatch.setenv("NRL_MCORE_PERSISTENT_CACHE", "1")
+    _, env, _, _ = MegatronPolicyWorkerImpl.configure_worker(1)
+    assert env["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] == "1"
+    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(shim)
+    assert env["MCORE_INDUCTOR_AUTOTUNE_RESTART_CACHE"] == "1"
+    assert env["MCORE_CUTE_DSL_FILE_CACHE"] == "0"
+    assert env["MCORE_CUTE_DSL_AOT_CACHE"] == "0"
+    for var in (
+        "TRITON_CACHE_DIR",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED",
+    ):
+        assert var not in env
 
 
 @pytest.mark.parametrize("update_successful", [False, True])

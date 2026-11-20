@@ -19,7 +19,8 @@ and ``NRL_COMPILE_CACHE_LOCAL_DIR`` (node-local). Each cache type (``vllm``,
 if set; a node copies it once to ``<local>/<type>`` (``cache_sync.sh seed-type``)
 and points that type's compilers there. Writing new entries back is the
 launcher's job (``cache_sync.sh sidecar-types``). See
-docs/guides/persistent-jit-caches.md.
+docs/guides/persistent-jit-caches.md. The ``megatron`` type is taken over by
+``mcore_persistent_cache`` when ``NRL_MCORE_PERSISTENT_CACHE=1``.
 """
 
 import logging

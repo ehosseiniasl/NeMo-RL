@@ -96,6 +96,7 @@ from nemo_rl.models.megatron import ckpt_parallel_read
 from nemo_rl.models.megatron.draft.optimizer import (
     build_draft_optimizer_override_provider,
 )
+from nemo_rl.utils import mcore_persistent_cache
 from nemo_rl.utils.path_utils import (
     maybe_enable_msc,
     open_path,
@@ -3660,6 +3661,16 @@ def setup_mimo_model_and_optimizer(
             bridge.load_hf_weights(model, infra=infra)
 
         kwargs["model_init_fn"] = initialize_hf
+    # Before the model is allocated: the warmup needs free GPU memory, and graphs
+    # compiled here are in place before the first training step.
+    from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+
+    mcore_persistent_cache.prewarm_weighted_squared_relu(
+        megatron_cfg.model.standard_provider,
+        megatron_cfg.model.megatron_mimo_parallelism_config.get_parallelism(
+            MIMO_LANGUAGE_MODULE_KEY
+        ),
+    )
     output = setup_megatron_mimo(state, build_data_iterators_fn=None, **kwargs)
     local_scheduler = output.schedulers.get(output.active_module_name)
     if local_scheduler is None and output.schedulers:

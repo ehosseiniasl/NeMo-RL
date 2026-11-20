@@ -162,6 +162,9 @@ sbatch ray.sub \
     pyxis validates every mount source on each node where a step starts and fails with `pyxis: --container-mounts: source path does not exist`, so every allocated node needs the same enroot layout. Only enroot's own files are mounted: the training container must still provide the tools enroot's subcommands invoke (`unsquashfs` for `enroot create`, `squashfuse` and `fuse-overlayfs` for starting a `.sqsh` image directly). With `tools/launch`, pass the variable through `EXTRA_ENV`.
 * - `NRL_COMPILE_CACHE_SHARED_DIR`, `NRL_COMPILE_CACHE_LOCAL_DIR`
   - Keep vLLM's and Megatron's JIT compile caches between jobs. Unset by default.
+    With `NRL_MCORE_PERSISTENT_CACHE=1` they cover vLLM only, and the Megatron
+    trainer uses the
+    [Megatron-LM persistent cache](guides/persistent-jit-caches.md#megatron-lm-persistent-cache).
     See [Persistent JIT Compile Caches](guides/persistent-jit-caches.md).
 * - `BASE_LOG_DIR=$SLURM_SUBMIT_DIR`
   - Base directory for storing Ray logs. Defaults to the Slurm submission directory ([SLURM_SUBMIT_DIR](https://slurm.schedmd.com/sbatch.html#OPT_SLURM_SUBMIT_DIR)).
