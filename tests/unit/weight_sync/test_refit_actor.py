@@ -15,12 +15,14 @@
 
 import gc
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
 import ray
 from ray import cloudpickle
 
+from nemo_rl.weight_sync import refit_actor
 from nemo_rl.weight_sync.factory import validate_refit_actor_transport
 from nemo_rl.weight_sync.refit_actor import (
     RemoteWeightSynchronizer,
@@ -192,6 +194,70 @@ def test_a_dead_refit_actor_is_a_clear_error(remote):
         proxy.sync_weights()
     with pytest.raises(RuntimeError, match="RefitActor died"):
         _ = proxy.is_stale
+
+
+def _parking_fakes(gate_path):
+    """Fakes whose ``status`` call parks until ``gate_path`` is removed."""
+    FakeGeneration, FakeSynchronizer = _fakes()
+
+    class ParkingSynchronizer(FakeSynchronizer):
+        @property
+        def is_stale(self):
+            while os.path.exists(gate_path):
+                time.sleep(0.05)
+            return True
+
+    return FakeGeneration, ParkingSynchronizer
+
+
+@pytest.fixture
+def parked(tmp_path, monkeypatch):
+    """Returns ``park(slots, timeout_s)``: a live RefitActor with ``slots`` held open.
+
+    ``timeout_s`` shortens the bound ``raise_if_actor_died``'s ping reads, so a wedged
+    actor does not cost the real two minutes. ``_get`` binds its own default at import
+    and the callers below pass that same value explicitly.
+    """
+    held = []
+
+    def park(slots, timeout_s):
+        gate = str(tmp_path / "gate")
+        open(gate, "w").close()
+        monkeypatch.setattr(refit_actor, "_CONTROL_CALL_TIMEOUT_S", timeout_s)
+        FakeGeneration, ParkingSynchronizer = _parking_fakes(gate)
+        generation = FakeGeneration(["w0"])
+        proxy = RemoteWeightSynchronizer(ParkingSynchronizer(generation), generation)
+        # Ray runs an actor's queue in order, so a call submitted after these waits
+        # behind them rather than racing them onto a thread one of them left free.
+        refs = [proxy._actor.status.remote() for _ in range(slots)]
+        held.append((gate, proxy, refs))
+        return proxy
+
+    yield park
+    for gate, proxy, refs in held:
+        os.remove(gate)
+        ray.get(refs, timeout=60)
+        proxy.shutdown()
+
+
+def test_a_wedged_refit_actor_is_named_rather_than_timing_out(parked):
+    # An actor that is alive but answers nothing is as unusable as a dead one, so it
+    # has to raise the same named error. A GetTimeoutError left to escape instead
+    # subclasses TimeoutError, which the controller's `except asyncio.TimeoutError`
+    # then reports as an aborted refit -- and recovery waits on the same actor again.
+    #
+    # Four slots, RefitActor's max_concurrency, so not even ping has one left.
+    proxy = parked(4, timeout_s=2.0)
+    with pytest.raises(RuntimeError, match="RefitActor died"):
+        proxy._get(proxy._actor.status.remote(), timeout=2.0)
+
+
+def test_a_slow_but_answering_refit_actor_is_not_declared_dead(parked):
+    # One slot held, so ping still gets through: the call timed out, the actor did not
+    # die, and declaring it dead would end a run that is only slow.
+    proxy = parked(1, timeout_s=2.0)
+    with pytest.raises(ray.exceptions.GetTimeoutError):
+        proxy._get(proxy._actor.status.remote(), timeout=2.0)
 
 
 def _roundtrip(obj):

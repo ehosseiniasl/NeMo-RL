@@ -138,8 +138,7 @@ class RemoteWeightSynchronizer(WeightSynchronizer):
     def __init__(self, synchronizer: WeightSynchronizer, generation: Any):
         self._generation = generation
         self._actor = RefitActor.options(
-            # Beside the controller (unlike AdvantageActor's SPREAD): it only waits on
-            # remote workers, so keep its round trips local. Soft: a full node can't block.
+            # Beside the controller; soft so a full node cannot block.
             scheduling_strategy=NodeAffinitySchedulingStrategy(
                 node_id=ray.get_runtime_context().get_node_id(), soft=True
             ),
@@ -170,7 +169,10 @@ class RemoteWeightSynchronizer(WeightSynchronizer):
     ) -> Any:
         try:
             return ray.get(ref, timeout=timeout)
-        except RayActorError as error:
+        except (RayActorError, GetTimeoutError) as error:
+            # An actor that does not answer a control call inside the timeout is as
+            # unusable as a dead one, and GetTimeoutError left to escape raw would be
+            # caught as asyncio.TimeoutError by the refit path and reported as an abort.
             self.raise_if_actor_died(error)
             raise
 

@@ -5117,10 +5117,12 @@ class SingleControllerActor:
     ) -> None:
         """``_sync_weights_within`` for a RefitActor: await its ObjectRef, no thread."""
         synchronizer = cast(RemoteWeightSynchronizer, self._weight_synchronizer)
+        # Outside the try: submitting is a control call, already bounded and mapped to a
+        # "RefitActor died" RuntimeError by the proxy. Inside, its GetTimeoutError would
+        # be caught below as asyncio.TimeoutError and recovery would then wait with no
+        # budget on the same unresponsive actor.
+        refit_ref = await asyncio.to_thread(synchronizer.submit_sync_weights, kv_scales)
         try:
-            refit_ref = await asyncio.to_thread(
-                synchronizer.submit_sync_weights, kv_scales
-            )
             await asyncio.wait_for(asyncio.wrap_future(refit_ref.future()), budget_s)
         except RayActorError as error:
             await asyncio.to_thread(synchronizer.raise_if_actor_died, error)

@@ -921,6 +921,22 @@ class TestTheControllerStopsWaitingForASilentRank:
         with pytest.raises(RuntimeError, match="RefitActor died"):
             asyncio.run(ctrl._sync_weights_within(None, "first"))
 
+    def test_a_submit_that_times_out_is_not_reported_as_an_abort(self):
+        """Submitting is a control call, and the proxy has already bounded it.
+
+        GetTimeoutError subclasses TimeoutError, so leaving the submit inside the try
+        made a wedged actor look like an aborted refit -- and recovery then reconciles
+        and retries against the same actor, with no budget at all on the retry.
+        """
+        ctrl = self._refit_actor_ctrl(30.0, concurrent.futures.Future(), [])
+
+        def submit_sync_weights(kv_scales):
+            raise ray.exceptions.GetTimeoutError("the actor did not answer")
+
+        ctrl._weight_synchronizer.submit_sync_weights = submit_sync_weights
+        with pytest.raises(ray.exceptions.GetTimeoutError):
+            asyncio.run(ctrl._sync_weights_within(None, "first"))
+
     def test_a_real_failure_propagates_rather_than_becoming_a_timeout(self):
         """A genuine refit bug must not be relabelled as a silent rank and retried."""
 
