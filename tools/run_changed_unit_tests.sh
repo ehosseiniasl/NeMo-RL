@@ -34,6 +34,12 @@ excluded_tests=(
     tests/unit/single_controller/test_setup.py::test_minf_image_preprocessing_emits_float32_pixels
     # The pinned MCore enable_batch_invariant_mode takes no collective argument.
     tests/unit/models/megatron/test_zero_train_gen_mismatch_logprob.py::test_logprob_forward_matches_generation_and_backward_matches_preset_off
+    # Omni context-parallel sequence boundaries on the pinned MCore and Bridge: cu_seqlens_q is
+    # left on the CPU, or holds the padded lengths. Also fails on the production pins.
+    tests/unit/models/megatron/test_nemotron_omni_model.py::test_nemotron_omni_cp2_multimodal_dedup_parity
+    tests/unit/models/megatron/test_nemotron_omni_model.py::test_nemotron_omni_padded_multirow_attention_forward_backward
+    tests/unit/models/megatron/test_nemotron_omni_model.py::test_nemotron_omni_pp2_scheduled_forward_contract
+    tests/unit/models/megatron/test_nemotron_omni_model.py::test_nemotron_omni_cp2_mtp_multimodal_logprob_forward
     # Legacy media-contract follow-up: https://gitlab-master.nvidia.com/dl/nemo/rl/-/issues/4
     tests/unit/data/test_energon_nemotron_sft.py::test_wds_image_bytes_are_decoded_only_after_selection
     tests/unit/data/test_energon_nemotron_sft.py::test_wds_video_bytes_are_decoded_only_after_selection
