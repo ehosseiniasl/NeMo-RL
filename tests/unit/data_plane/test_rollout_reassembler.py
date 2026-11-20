@@ -28,8 +28,10 @@ rebuild semantics to Gym's staging package.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -37,6 +39,10 @@ import torch
 
 nemo_gym = pytest.importorskip("nemo_gym.token_id_capture.staging")
 
+from nemo_gym.token_id_capture.adapters.vllm import (  # noqa: E402
+    MEDIA_SPANS_FIELD,
+    VLLMCaptureAdapter,
+)
 from nemo_gym.token_id_capture.staging.digest import (  # noqa: E402
     compute_extras_digest,
     compute_staging_digest,
@@ -47,13 +53,18 @@ from nemo_gym.token_id_capture.staging.records import (  # noqa: E402
     StagedCallRecord,
 )
 
-from nemo_rl.data.captured_media import MediaColumnSpec  # noqa: E402
+from nemo_rl.data.captured_media import (  # noqa: E402
+    MediaColumnSpec,
+    capture_processed_media,
+)
 from nemo_rl.data.multimodal_utils import (  # noqa: E402
+    MEDIA_OWNER_TAG,
     WIRE_MULTIMODAL_FIELDS,
     PackedTensor,
     reassemble_packed_multimodal,
     row_shapes_key,
 )
+from nemo_rl.data_plane.column_io import read_columns  # noqa: E402
 from nemo_rl.data_plane.schema import (  # noqa: E402
     ROUTE_PASSTHROUGH_FLAG,
     ROUTE_PLAN_TAG,
@@ -69,7 +80,11 @@ from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
 )
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin  # noqa: E402
 from nemo_rl.experience.reward_penalties import RewardLogContext  # noqa: E402
-from nemo_rl.experience.rollout_reassembler import RolloutReassembler  # noqa: E402
+from nemo_rl.experience.rollout_reassembler import (  # noqa: E402
+    ActionOutputFlags,
+    RolloutReassembler,
+    RolloutSelection,
+)
 from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import decode_route_plan  # noqa: E402
 from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
@@ -1361,6 +1376,173 @@ def _media_finalizer(tq_client, **overrides) -> RolloutReassembler:
     return RolloutReassembler(tq_client, **kwargs)
 
 
+@dataclass(frozen=True)
+class _ImageSpan:
+    offset: int
+    length: int
+    is_embed: torch.Tensor | None = None
+
+
+@pytest.mark.parametrize(
+    ("case", "images_by_owner", "physical"),
+    [
+        ("padding", [[0]], 1),
+        ("shared", [[0], [0]], 1),
+        ("different", [[0], [100]], 2),
+        ("invalid_before_valid", [[0], [100]], 1),
+        ("multiple_segments", [[0, 100], [100]], 2),
+        ("all_invalid", [[0], [100]], 0),
+    ],
+)
+def test_forest_media_owners_use_published_ids(
+    tq_client: Any,
+    media_partitions: None,
+    case: str,
+    images_by_owner: list[list[int]],
+    physical: int,
+) -> None:
+    """Persisted Forest references survive planning, padding and media reads."""
+    group = f"forest_media_{case}"
+    capture = nemo_gym.RolloutTokenCapture(
+        sink=TQTokenSink(
+            tq_client,
+            staging_partition=MEDIA_STAGING_PARTITION,
+            capture_media=True,
+            media_pixel_dtype=torch.bfloat16,
+        ),
+        weight_version_fn=lambda: 3,
+        adapter=VLLMCaptureAdapter(),
+    )
+    attempts, receipts, selections, images, published_ids = [], [], [], [], []
+    for slot, offsets in enumerate(images_by_owner):
+        attempt = f"{group}_r{slot}"
+        records = []
+        for ordinal, offset in enumerate(offsets):
+            prompt = {
+                "prompt_token_ids": [10, 18, 18, 11],
+                "mm_placeholders": {"image": [_ImageSpan(offset=1, length=2)]},
+                "mm_kwargs": {
+                    "image": [
+                        SimpleNamespace(
+                            get_data=lambda offset=offset: {
+                                "pixel_values_flat": torch.arange(
+                                    12, dtype=torch.bfloat16
+                                ).reshape(3, 2, 2)
+                                + offset,
+                                "imgs_sizes": [2, 2],
+                                "num_tokens_per_image": 2,
+                            }
+                        )
+                    ]
+                },
+            }
+            media = capture_processed_media(
+                prompt, prev_len=0, patch_size=1, image_token_id=18
+            )
+            admission = nemo_gym.CaptureAdmission(
+                capture_key=attempt,
+                model_call_id=f"c{ordinal}",
+                mode="text",
+                parent_call_id=None,
+                prev_len=0,
+                required_prefix_token_ids=[],
+                parent_chain_hash=None,
+            )
+            coords = capture.complete_call_from_response(
+                capture.begin_call(admission),
+                {
+                    "prompt_token_ids": prompt["prompt_token_ids"],
+                    "choices": [
+                        {
+                            "message": {
+                                "generation_token_ids": [31, 2],
+                                "generation_log_probs": [-0.25, -0.5],
+                            }
+                        }
+                    ],
+                    MEDIA_SPANS_FIELD: [item.to_dict() for item in media.items],
+                },
+                attachments=media.tensors,
+            )
+            assert coords.disposition == "staged"
+            records.append(
+                CallRecord(
+                    **coords.model_dump(exclude={"capture_key", "disposition"}),
+                    mode="text",
+                    response_id=f"response-{slot}-{ordinal}",
+                )
+            )
+            images.append(media.tensors["imgs"].squeeze(0))
+            published_ids.append(f"{group}_g{slot}_s{ordinal}")
+        attempts.append(attempt)
+        receipts.append(
+            RolloutReceipt(
+                capture_key=attempt,
+                manifest=records,
+                terminal_model_call_id=records[-1].model_call_id,
+                terminal_selection="declared",
+                capture_poisoned=case == "all_invalid"
+                or (case == "invalid_before_valid" and slot == 0),
+            ).model_dump()
+        )
+        selections.append(
+            RolloutSelection(
+                tuple(record.response_id for record in records),
+                tuple(ActionOutputFlags(False, False) for _ in records),
+            )
+        )
+    finalizer = _media_finalizer(
+        tq_client,
+        media_columns=MediaColumnSpec(pixel_dtype=torch.bfloat16, patch_size=1),
+    )
+    result = finalizer.finalize_group(
+        group,
+        attempts,
+        receipts,
+        [1.0] * len(attempts),
+        mask_sample=[False] * len(attempts),
+        fallback_weight_version=3,
+        prompt_idx=0,
+        canonical_sample_ids=[f"{group}_g{i}" for i in range(len(attempts))],
+        logical_selections=selections,
+        execution_row_multiple=2 if case == "padding" else 1,
+    )
+    assert tq_client.list_sample_ids(MEDIA_STAGING_PARTITION) == []
+    if case == "all_invalid":
+        assert result.dropped and result.meta is None
+        return
+    assert not result.dropped and result.meta is not None
+    if case == "padding":
+        published_ids.append(f"{group}_pad0")
+        images.append(images[0])
+    elif case == "invalid_before_valid":
+        images[0] = images[1]
+    assert result.meta.sample_ids == published_ids
+    stored = tq_client.claim_meta(
+        MEDIA_CANONICAL_PARTITION,
+        "train",
+        ["input_ids"],
+        len(published_ids),
+        blocking=False,
+    )
+    assert set(stored.sample_ids) == set(published_ids)
+    stored = stored.subset(
+        [stored.sample_ids.index(sample_id) for sample_id in published_ids]
+    )
+    assert stored.tags == result.meta.tags
+    assert {
+        tag[MEDIA_OWNER_TAG] for tag in stored.tags if MEDIA_OWNER_TAG in tag
+    } <= set(published_ids)
+    fields = read_columns(
+        tq_client, stored, ["pixel_values", "imgs_sizes", "num_frames"]
+    )
+    pixels = fields["pixel_values"]
+    assert torch.equal(pixels.as_tensor(), torch.cat(images))
+    assert len(pixels.tensors) == physical
+    assert fields["imgs_sizes"].as_tensor().tolist() == [[2, 2]] * len(images)
+    assert fields["num_frames"].as_tensor().tolist() == [1] * len(images)
+
+
 def test_media_finalizer_requires_the_media_column_spec(tq_client, media_partitions):
     """The spec is what empty media rows are minted from, so a media run
     cannot be built without it (the sink refuses a missing dtype the same way)."""
@@ -1537,17 +1719,19 @@ def test_megatron_capture_two_turn_media_finalizes_to_the_engine_pixels(
     assert row.media["num_frames"].as_tensor().tolist() == [1, 1]
 
 
+@pytest.mark.parametrize("shared", [False, True])
 def test_finalize_group_publishes_media_with_empty_rows_for_text_siblings(
-    tq_client, media_partitions
+    tq_client, media_partitions, shared
 ):
     group_id = "mmgrp"
     rollout_ids = [f"{group_id}_g0", f"{group_id}_g1"]
     receipt, _, [bundle] = _stage_media_rollout(tq_client, rollout_ids[0])
+    sibling = _stage_media_rollout(tq_client, rollout_ids[1])[0] if shared else None
 
     finalized = _media_finalizer(tq_client).finalize_group(
         group_id,
         rollout_ids,
-        [receipt, None],  # sibling lost its receipt -> placeholder without media
+        [receipt, sibling],  # Missing receipts become text-only placeholders.
         [1.0, 0.0],
         mask_sample=[False, False],
         fallback_weight_version=4,
@@ -1561,26 +1745,31 @@ def test_finalize_group_publishes_media_with_empty_rows_for_text_siblings(
     tags = finalized.meta.tags
     assert tags[0][row_shapes_key("pixel_values")]["shapes"] == [[4, 12]]
     # Text siblings still carry the companion tag, with no segments to rebuild.
-    assert tags[1][row_shapes_key("pixel_values")]["shapes"] == []
+    assert tags[1][row_shapes_key("pixel_values")]["shapes"] == (
+        [[4, 12]] if shared else []
+    )
 
     rows = tq_client.get_samples(
         sample_ids=rollout_ids,
         partition_id=MEDIA_CANONICAL_PARTITION,
         select_fields=["input_ids", "pixel_values", "imgs_sizes", "num_frames"],
     )
-    fields = {
-        name: rows.get(name) for name in ("pixel_values", "imgs_sizes", "num_frames")
-    }
-    reassemble_packed_multimodal(fields, tags)
+    assert rows["pixel_values"].unbind()[1].numel() == 0
+    fields = read_columns(
+        tq_client, finalized.meta, ["pixel_values", "imgs_sizes", "num_frames"]
+    )
     pixels = fields["pixel_values"]
     assert isinstance(pixels, PackedTensor)
-    assert pixels.logical_segment_counts_by_row() == [1, 0]
-    assert torch.equal(pixels.as_tensor(), bundle["imgs"].squeeze(0))
-    assert fields["imgs_sizes"].as_tensor().tolist() == [[4, 4]]
-    assert fields["num_frames"].as_tensor().tolist() == [1]
+    assert pixels.logical_segment_counts_by_row() == [1, int(shared)]
+    image = bundle["imgs"].squeeze(0)
+    assert torch.equal(pixels.as_tensor(), torch.cat([image] * (1 + shared)))
+    assert fields["imgs_sizes"].as_tensor().tolist() == [[4, 4]] * (1 + shared)
+    assert fields["num_frames"].as_tensor().tolist() == [1] * (1 + shared)
 
     # The call row (tokens and media columns alike) was cleared after publishing.
-    _assert_staging_cleared(tq_client, [receipt["manifest"][0]["staging_key"]])
+    _assert_staging_cleared(
+        tq_client, [r["manifest"][0]["staging_key"] for r in (receipt, sibling) if r]
+    )
 
 
 @pytest.mark.parametrize(
@@ -1637,6 +1826,7 @@ def test_finalize_group_without_any_media_row_publishes_empty_media_rows(
     assert {"pixel_values", "imgs_sizes", "num_frames"} <= set(finalized.meta.fields)
     feature_dim = 3 * MEDIA_PATCH**2
     tags = finalized.meta.tags
+    assert all(MEDIA_OWNER_TAG not in tag for tag in tags)
     for tag in tags:
         assert tag[row_shapes_key("pixel_values")]["shapes"] == [[0, feature_dim]]
     if case == "valid-text-row":
@@ -1645,15 +1835,13 @@ def test_finalize_group_without_any_media_row_publishes_empty_media_rows(
             tq_client, [r["staging_key"] for r in receipts[0]["manifest"]]
         )
 
-    rows = tq_client.get_samples(
-        sample_ids=rollout_ids,
-        partition_id=MEDIA_CANONICAL_PARTITION,
-        select_fields=["input_ids", "pixel_values", "imgs_sizes", "num_frames"],
-    )
-    fields = {
-        name: rows.get(name) for name in ("pixel_values", "imgs_sizes", "num_frames")
-    }
-    reassemble_packed_multimodal(fields, tags)
+    with patch.object(tq_client, "get_samples", wraps=tq_client.get_samples) as fetch:
+        fields = read_columns(
+            tq_client,
+            finalized.meta,
+            ["input_ids", "pixel_values", "imgs_sizes", "num_frames"],
+        )
+    assert fetch.call_count == 1
     pixels = fields["pixel_values"]
     assert isinstance(pixels, PackedTensor)
     assert pixels.logical_segment_counts_by_row() == [1, 1]

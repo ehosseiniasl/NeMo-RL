@@ -19,7 +19,7 @@ import math
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from copy import copy, deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -290,6 +290,9 @@ ROW_GEOMETRY_SHAPES = "shapes"
 ROW_GEOMETRY_PREPROCESS_MODE = "preprocess_mode"
 ROW_GEOMETRY_PREPROCESS_KWARGS = "preprocess_kwargs"
 
+# Names the sample storing this row's packed media; the row's own copy is empty.
+MEDIA_OWNER_TAG = "media_owner"
+
 
 # Include-list of multimodal fields every forward-running dispatch (logprob
 # *and* train) must ship so the trainer's forward matches the rollout. One wire
@@ -392,6 +395,33 @@ def multimodal_row_tags(
     # field, and an all-empty tags list would still be pickled on every
     # dispatch and re-sliced per DP rank in ``shard_meta_for_dp``.
     return tags if any(tags) else None
+
+
+def shared_media_owners(multimodal: dict, sample_count: int) -> dict[int, int]:
+    """Map each media row to the first earlier non-reference row with equal media.
+
+    Every packed field must match segment-for-segment. Zero-element rows have
+    no payload to share.
+    """
+    fields = [
+        value._row_segments()
+        for key, value in multimodal.items()
+        if key in PACKED_MULTIMODAL_FIELDS and isinstance(value, PackedTensor)
+    ]
+    owners: dict[int, int] = {}
+    for row in range(sample_count):
+        segments = [field[row] for field in fields]
+        if not any(segment.numel() for field in segments for segment in field):
+            continue
+        for owner in range(row):
+            if owner not in owners and all(
+                len(mine) == len(theirs)
+                and all(a is b or torch.equal(a, b) for a, b in zip(mine, theirs))
+                for mine, theirs in zip(segments, (field[owner] for field in fields))
+            ):
+                owners[row] = owner
+                break
+    return owners
 
 
 def reassemble_packed_multimodal(
@@ -1311,9 +1341,11 @@ class PackedTensor:
         return self._shapes_of(self._row_segments())
 
     def to_wire(
-        self,
+        self, empty_rows: Container[int] = ()
     ) -> tuple[Optional[torch.Tensor], list[list[list[int]]]]:
         """Encode as a flattened ``torch.jagged`` tensor plus its row shapes.
+
+        Rows in ``empty_rows`` encode as zero-length; ``shapes`` keeps theirs.
 
         Returns ``(None, [])`` when every logical row is empty so the caller
         can skip the field entirely. Otherwise:
@@ -1367,13 +1399,13 @@ class PackedTensor:
         # zero-copy end to end. One copy of the column is the floor.
         rows: list[Optional[torch.Tensor]] = [
             None
-            if not segs
+            if not segs or row in empty_rows
             else (
                 segs[0].reshape(-1)
                 if len(segs) == 1
                 else torch.cat([t.reshape(-1) for t in segs])
             )
-            for segs in row_segments
+            for row, segs in enumerate(row_segments)
         ]
 
         ref = next((t for t in rows if t is not None), None)
@@ -1464,7 +1496,7 @@ class PackedTensor:
 
 
 def encode_multimodal_for_wire(
-    k: str, v: Union["PackedTensor", torch.Tensor]
+    k: str, v: Union["PackedTensor", torch.Tensor], empty_rows: Container[int] = ()
 ) -> Optional[torch.Tensor]:
     """The wire value for one multimodal field. Dispatched by registry membership.
 
@@ -1478,13 +1510,13 @@ def encode_multimodal_for_wire(
     preprocessing settings -- is minted separately by
     :func:`multimodal_row_tags` and shipped on ``KVBatchMeta.tags``. TQ cannot
     derive it, because it reads ``per_sample_shapes`` off the flattened rows it
-    is handed.
+    is handed. Packed rows in ``empty_rows`` ship zero-length.
     """
     if k in PACKED_MULTIMODAL_FIELDS:
         assert isinstance(v, PackedTensor), (
             f"{k!r}: expected PackedTensor, got {type(v).__name__}"
         )
-        nested, _shapes = v.to_wire()
+        nested, _shapes = v.to_wire(empty_rows)
         return nested  # None for an all-empty batch
     elif k in PER_TOKEN_MULTIMODAL_FIELDS:
         assert isinstance(v, torch.Tensor), (

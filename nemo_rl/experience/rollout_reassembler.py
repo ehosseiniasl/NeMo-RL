@@ -49,7 +49,7 @@ from nemo_rl.data.captured_media import (
     verified_media_items,
     verify_media_geometry,
 )
-from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.multimodal_utils import MEDIA_OWNER_TAG, PackedTensor
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     INVALID_TOOL_CALL_MASK,
@@ -1422,6 +1422,7 @@ class RolloutReassembler:
             weight_version=group_min_wv,
             group_id=group_id,
             prompt_idx=prompt_idx,
+            share_identical_media=True,
         )
         if self._defer_routed_experts_to_policy:
             encoded_sizes = 0
@@ -1455,11 +1456,15 @@ class RolloutReassembler:
                 f"{sample_ids} != {canonical_sample_ids}"
             )
         else:
+            packed_ids = sample_ids
             sample_ids = [row.rollout_id for row in rows]
             if tuple(sample_ids) != planned_ids:
                 raise ValueError("Forest publication IDs differ from the cleanup plan")
+            published_ids = dict(zip(packed_ids, sample_ids, strict=True))
             for tag, owner_tag in zip(tags, logical.tags, strict=True):
                 tag.update(owner_tag)
+                if MEDIA_OWNER_TAG in tag:
+                    tag[MEDIA_OWNER_TAG] = published_ids[tag[MEDIA_OWNER_TAG]]
         _tensorize_ms = (time.perf_counter() - _tensorize_t0) * 1000.0
         _put_t0 = time.perf_counter()
         self._call_dp(
