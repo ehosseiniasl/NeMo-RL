@@ -430,6 +430,8 @@ def test_mimo_mtp_gradients_match_with_explicit_and_derived_labels(
         mtp_num_layers=mtp_layers,
         mtp_detach_heads=False,
         mtp_loss_scaling_factor=0.1,
+        mtp_ce_loss_weight=1.0,
+        mtp_kl_loss_weight=0.0,
         calculate_per_token_loss=True,
         mtp_normalize_loss_by_main_tokens=True,
         grad_scale_func=None,
