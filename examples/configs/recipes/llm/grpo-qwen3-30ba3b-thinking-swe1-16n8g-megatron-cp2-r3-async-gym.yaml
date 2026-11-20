@@ -10,6 +10,8 @@ policy:
   router_replay:
     enabled: true
   generation:
+    vllm_cfg:
+      enable_prefix_caching: false
     vllm_kwargs:
       enable_chunked_prefill: false
 data:

@@ -18,8 +18,7 @@ policy:
 
 When Router Replay is enabled with vLLM, NeMo RL configures rollout generation to return routed expert indices by setting `enable_return_routed_experts=True` in the vLLM kwargs. The generation payload is then carried through the normal rollout and policy data path as the `routed_experts` field.
 
-Keep `policy.generation.vllm_cfg.enable_prefix_caching=true` with Router Replay.
-vLLM stores the routed experts next to its prefix-cache blocks and returns them for cached prefix tokens too, so it refuses to return routed experts with prefix caching off. NeMo RL rejects that combination when the engine is created.
+We recommend setting `policy.generation.vllm_cfg.enable_prefix_caching=false` with Router Replay. With prefix caching and chunked prefill, vLLM has occasionally returned incomplete `routed_experts` for a request, which Router Replay then rejects. Prefix caching is not required by either policy backend.
 
 ### Megatron Inference generation
 
@@ -68,7 +67,7 @@ Reference-policy logprobs never replay rollout routes. Current requirements:
 - Batch padding is never replayed. Rows other than all-`-1` missing routes that are partially negative, out of range, or repeat an expert are rejected as corrupt.
 
 Example: `examples/configs/recipes/llm/dapo-nanov3.5-30BA3B-4n8g-automodel-ep8-r3.yaml` (Nemotron-3.5 Lightning) keeps `train/token_mult_prob_error` near 1.010 for all steps and halves `train/gen_kl_error` (0.00037 vs 0.00086). Without Router Replay (`dapo-nanov3.5-30BA3B-4n8g-automodel-ep8.yaml`), 0-2 tokens per step disagreed by 10-31 nats between vLLM and training, spiking the mean to 1e6-3e9 on about 20% of steps.
-Both recipes leave vLLM prefix caching on.
+The R3 recipe also turns vLLM prefix caching off, while the base recipe leaves it on.
 
 ## Validation
 

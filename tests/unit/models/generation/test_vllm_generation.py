@@ -34,7 +34,7 @@ import pytest
 import ray
 import requests
 import torch
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -1221,7 +1221,7 @@ def _install_fake_vllm_openai_modules(monkeypatch):
     # The server resolves the chat template through vLLM's own loader, so the
     # stub tree needs this leaf even though the test does not assert on it.
     make_module(
-        "vllm.renderers.chat_utils.chat_template",
+        "vllm.entrypoints.chat_utils",
         load_chat_template=MagicMock(return_value=None),
     )
     make_module(
@@ -1720,30 +1720,6 @@ def test_clamp_max_tokens_sets_the_limit_the_request_uses(
     assert vars(request) == expected
 
 
-@pytest.mark.asyncio
-async def test_vllm_parser_does_not_see_parallel_tool_calls_false(monkeypatch):
-    """vLLM 0.33 turns the flag into a grammar that masks sampling."""
-    _, serving_chat, _ = _setup_fake_vllm_chat_handler(monkeypatch)
-    renderer = serving_chat.kwargs["online_renderer"]
-    seen_by_vllm = []
-
-    async def preprocess_chat(self, request, **kwargs):
-        seen_by_vllm.append(request.parallel_tool_calls)
-        return [], [{"prompt_token_ids": [1, 2]}]
-
-    vllm_online_renderer = sys.modules["vllm.renderers.online_renderer"].OnlineRenderer
-    monkeypatch.setattr(
-        vllm_online_renderer, "preprocess_chat", preprocess_chat, raising=False
-    )
-    request = types.SimpleNamespace(parallel_tool_calls=False)
-
-    await renderer._render_chat_call(request, [], {}, admission=None)
-
-    assert seen_by_vllm == [None]
-    # vLLM reads the flag again to trim the response to the first tool call.
-    assert request.parallel_tool_calls is False
-
-
 @pytest.mark.parametrize(
     ("stream", "expected_kind"), [(False, "final_only"), (True, "delta")]
 )
@@ -2238,11 +2214,9 @@ async def test_pinned_with_cancellation_aborts_chat_completion_on_http_disconnec
     await asyncio.wait_for(started.wait(), 1)
     await receive_queue.put({"type": "http.disconnect"})
 
-    # The wrapper returns an empty response once the disconnect listener wins, as
-    # in vLLM's own routes; the handler task is cancelled behind it.
-    response = await asyncio.wait_for(task, 1)
-    assert type(response) is Response
-    assert response.body == b""
+    # The wrapper returns None once the disconnect listener wins, as in vLLM's
+    # own routes; the handler task is cancelled behind it.
+    assert await asyncio.wait_for(task, 1) is None
     await asyncio.wait_for(released.wait(), 1)
     assert cancelled.is_set()
     token_capture.fail_call.assert_called_once_with(call, reason="client_disconnect")
@@ -4376,8 +4350,6 @@ def test_vllm_http_server(cluster, tokenizer):
                 "stop_reason": None,
                 "token_ids": None,
                 "routed_experts": None,
-                # Added in vLLM 0.33.
-                "weight_versions": None,
             }
         ],
         "service_tier": None,
@@ -4421,14 +4393,16 @@ def test_vllm_http_server(cluster, tokenizer):
     ]
     assert _standardize(expected_result) == _standardize(actual_result)
 
-    # vLLM 0.33 treats top_logprobs=None like 0, so the response still carries the
-    # log probabilities the training response contract needs.
+    # The server default requests token IDs, so top_logprobs=None cannot provide
+    # the log probabilities required by the training response contract.
     response = requests.post(
         url=f"{base_urls[0]}/chat/completions",
         json=body | {"top_logprobs": None},
     )
-    assert response.status_code == 200
-    assert response.json()["choices"][0]["logprobs"]["content"]
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == 400
+    assert "top_logprobs" in error["message"]
 
     # Check that tokenization route works
     response = requests.post(url=f"{base_urls[0]}/../tokenize", json=body)
@@ -5902,36 +5876,3 @@ def test_async_vllm_http_client_forwards_admission_checks() -> None:
         client.check_admission(3, request_id="req-3")
 
     assert calls == [(1, None), (2, "req-2"), (3, "req-3")]
-
-
-def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache():
-    events = []
-
-    class EngineCore:
-        def __init__(self):
-            self.batch_queue = ["batch left by generate()"]
-
-    class EngineClient:
-        def __init__(self):
-            self.engine_core = EngineCore()
-
-        def get_output(self):
-            events.append("step")
-            self.engine_core.batch_queue.pop()
-
-    class Engine:
-        def __init__(self):
-            self.engine_core = EngineClient()
-
-        def reset_prefix_cache(self):
-            events.append(
-                f"reset with {len(self.engine_core.engine_core.batch_queue)} queued"
-            )
-
-    worker = VllmGenerationWorkerImpl.__new__(VllmGenerationWorkerImpl)
-    worker.llm = types.SimpleNamespace(llm_engine=Engine())
-    worker.cfg = {"vllm_cfg": {"async_engine": False}}
-
-    worker.reset_prefix_cache()
-
-    assert events == ["step", "reset with 0 queued"]

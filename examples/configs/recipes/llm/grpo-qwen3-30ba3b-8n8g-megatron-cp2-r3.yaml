@@ -24,8 +24,7 @@ policy:
       expert_parallel_size: 4
       precision: bfloat16
       max_model_len: 4096
-      # vLLM returns routed experts through its prefix-cache blocks, so R3 needs this on.
-      enable_prefix_caching: true
+      enable_prefix_caching: false
     vllm_kwargs:
       enable_chunked_prefill: false
 data:

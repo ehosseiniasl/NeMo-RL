@@ -2088,11 +2088,12 @@ def test_async_nemo_gym_rollout_manager(
             None,
         )
         assert last_assistant is not None, f"Completion {i}: no assistant message found"
-        # Sampling runs at temperature 1.0. On vLLM 0.33 the fifth token varies between
-        # requests for the same prompt (279 or 1077), so only the first four ids are fixed.
-        token_ids = last_assistant["token_ids"].tolist()
-        assert len(token_ids) == 5 and token_ids[:4] == [151667, 198, 32313, 11], (
-            f"Completion {i}: last assistant token_ids {token_ids}"
+        assert torch.equal(
+            last_assistant["token_ids"],
+            torch.tensor([151667, 198, 32313, 11, 1077]),
+        ), (
+            f"Completion {i}: last assistant token_ids {last_assistant['token_ids'].tolist()} "
+            f"!= [151667, 198, 32313, 11, 1077]"
         )
 
         # 3. reward
@@ -2217,11 +2218,7 @@ def test_async_nemo_gym_rollout_manager_matches_original(
         assert new_token_ids is not None, (
             f"Completion {i}: no assistant message in manager"
         )
-        # Sampling runs at temperature 1.0. On vLLM 0.33 the fifth token varies between
-        # requests for the same prompt, so only the first four ids are compared.
-        assert len(orig_token_ids) == len(new_token_ids) and torch.equal(
-            orig_token_ids[:4], new_token_ids[:4]
-        ), (
+        assert torch.equal(orig_token_ids, new_token_ids), (
             f"Completion {i}: last assistant token_ids mismatch\n"
             f"  original:  {orig_token_ids.tolist()}\n"
             f"  manager:   {new_token_ids.tolist()}"
