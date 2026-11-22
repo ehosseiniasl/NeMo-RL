@@ -1665,6 +1665,7 @@ Depending on your data shape, you may want to change these values."""
                     server_name=_POLICY_SERVER_NAME,
                     url_path=path,
                     method=method,
+                    _control=True,
                     headers=headers,
                     **kwargs,
                 ),

@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, TCPConnector, web
 from aiohttp.test_utils import TestServer
 from omegaconf import OmegaConf
 
@@ -523,5 +523,79 @@ def test_real_collector_streams_episode_and_flat_http_results(
                     assert result["truncated"] is False
         else:
             actor._control.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("method", "operation"), [("POST", "close-admission"), ("GET", "manifest")]
+)
+def test_ledger_control_uses_reserved_connections(
+    monkeypatch: pytest.MonkeyPatch, method: str, operation: str
+) -> None:
+    async def run() -> None:
+        data_started = asyncio.Event()
+        release_data = asyncio.Event()
+        manifest = {"capture_key": "capture-1", "records": [], "pending_call_ids": []}
+
+        async def model_request(request: web.Request) -> web.Response:
+            data_started.set()
+            await release_data.wait()
+            return web.json_response({"completed": True})
+
+        async def ledger_request(request: web.Request) -> web.Response:
+            assert request.headers["Authorization"] == "Bearer test-control"
+            return web.json_response(manifest)
+
+        path = f"/training-token-capture/control/rollouts/capture-1/{operation}"
+        app = web.Application()
+        app.router.add_get("/model", model_request)
+        app.router.add_route(method, path, ledger_request)
+        async with (
+            TestServer(app) as server,
+            ClientSession(connector=TCPConnector(limit=1)) as data_client,
+            ClientSession(connector=TCPConnector(limit=1)) as control_client,
+        ):
+            http_module = sys.modules[
+                gym_server.get_global_aiohttp_client.__module__
+            ]
+            monkeypatch.setattr(http_module, "_GLOBAL_AIOHTTP_CLIENT", data_client)
+            monkeypatch.setattr(
+                http_module, "_GLOBAL_AIOHTTP_CONTROL_CLIENT", control_client
+            )
+            monkeypatch.delenv("NEMO_GYM_MODEL_SERVER_BASE_URL", raising=False)
+            actor = NemoGym.__ray_metadata__.modified_class({})
+            actor._server_client = gym_server.ServerClient(
+                head_server_config=gym_server.BaseServerConfig(
+                    host=server.host, port=server.port
+                ),
+                global_config_dict=OmegaConf.create(
+                    {
+                        "policy_model": {
+                            "responses_api_models": {
+                                "vllm_model": {
+                                    "host": server.host,
+                                    "port": server.port,
+                                }
+                            }
+                        }
+                    }
+                ),
+            )
+            actor._control_headers = {"Authorization": "Bearer test-control"}
+            actor._control_timeout_s = 1.0
+
+            async def occupy_data_connection() -> None:
+                async with data_client.get(f"{server.make_url('/model')}") as reply:
+                    await reply.read()
+
+            pending_data = asyncio.create_task(occupy_data_connection())
+            try:
+                await asyncio.wait_for(data_started.wait(), timeout=2.0)
+                assert await actor._control(method, path) == manifest
+                assert not pending_data.done()
+            finally:
+                release_data.set()
+                await asyncio.wait_for(pending_data, timeout=2.0)
 
     asyncio.run(run())
