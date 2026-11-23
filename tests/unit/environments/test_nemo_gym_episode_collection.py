@@ -556,9 +556,7 @@ def test_ledger_control_uses_reserved_connections(
             ClientSession(connector=TCPConnector(limit=1)) as data_client,
             ClientSession(connector=TCPConnector(limit=1)) as control_client,
         ):
-            http_module = sys.modules[
-                gym_server.get_global_aiohttp_client.__module__
-            ]
+            http_module = sys.modules[gym_server.get_global_aiohttp_client.__module__]
             monkeypatch.setattr(http_module, "_GLOBAL_AIOHTTP_CLIENT", data_client)
             monkeypatch.setattr(
                 http_module, "_GLOBAL_AIOHTTP_CONTROL_CLIENT", control_client
@@ -597,5 +595,120 @@ def test_ledger_control_uses_reserved_connections(
             finally:
                 release_data.set()
                 await asyncio.wait_for(pending_data, timeout=2.0)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_ledger_control_deadline_includes_response_body(status: int) -> None:
+    async def run() -> None:
+        body_cancelled = asyncio.Event()
+
+        async def stall_body() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                body_cancelled.set()
+                raise
+
+        response = SimpleNamespace(
+            status=status,
+            json=AsyncMock(side_effect=stall_body),
+            text=AsyncMock(side_effect=stall_body),
+        )
+        client = SimpleNamespace(request=AsyncMock(return_value=response))
+        actor = NemoGym.__ray_metadata__.modified_class({})
+        actor._server_client = client
+        actor._control_headers = {"Authorization": "Bearer test-control"}
+        actor._control_timeout_s = 0.05
+
+        # The outer fuse fails the test if the configured deadline misses the body.
+        with pytest.raises(
+            RuntimeError,
+            match=r"ledger control call GET /control/deadline exceeded 0\.05s",
+        ) as error:
+            await asyncio.wait_for(
+                actor._control("GET", "/control/deadline"), timeout=1.0
+            )
+        assert error.value.__cause__ is None
+        assert body_cancelled.is_set()
+        client.request.assert_awaited_once_with(
+            server_name="policy_model",
+            url_path="/control/deadline",
+            method="GET",
+            _control=True,
+            headers={"Authorization": "Bearer test-control"},
+        )
+        (response.json if status == 200 else response.text).assert_awaited_once()
+        (response.text if status == 200 else response.json).assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_ledger_control_body_external_cancellation_propagates(status: int) -> None:
+    async def run() -> None:
+        body_started = asyncio.Event()
+        body_cancelled = asyncio.Event()
+
+        async def stall_body() -> None:
+            body_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                body_cancelled.set()
+                raise
+
+        response = SimpleNamespace(
+            status=status,
+            json=AsyncMock(side_effect=stall_body),
+            text=AsyncMock(side_effect=stall_body),
+        )
+        client = SimpleNamespace(request=AsyncMock(return_value=response))
+        actor = NemoGym.__ray_metadata__.modified_class({})
+        actor._server_client = client
+        actor._control_headers = {}
+        actor._control_timeout_s = 10.0
+        task = asyncio.create_task(actor._control("POST", "/control/cancel"))
+        try:
+            await asyncio.wait_for(body_started.wait(), timeout=1.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=1.0)
+            assert body_cancelled.is_set()
+            client.request.assert_awaited_once_with(
+                server_name="policy_model",
+                url_path="/control/cancel",
+                method="POST",
+                _control=True,
+                headers={},
+            )
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_ledger_control_preserves_http_failure_message() -> None:
+    async def run() -> None:
+        response = SimpleNamespace(
+            status=503,
+            text=AsyncMock(return_value="control unavailable"),
+            json=AsyncMock(),
+        )
+        client = SimpleNamespace(request=AsyncMock(return_value=response))
+        actor = NemoGym.__ray_metadata__.modified_class({})
+        actor._server_client = client
+        actor._control_headers = {}
+        actor._control_timeout_s = 1.0
+        with pytest.raises(
+            RuntimeError,
+            match="ledger control call GET /control/error failed: HTTP 503 control unavailable",
+        ):
+            await actor._control("GET", "/control/error")
+        client.request.assert_awaited_once()
+        response.text.assert_awaited_once()
+        response.json.assert_not_awaited()
 
     asyncio.run(run())
