@@ -3211,29 +3211,52 @@ class TestMimoStreaming:
             torch.testing.assert_close(param, reference)
             w._train_step_state = None
 
-    def test_chunk_failure_restores_hooks_then_abort(self, mock_module_symbols):
+    @pytest.mark.parametrize("failure_phase", ["chunk", "cache"])
+    def test_chunk_failure_restores_hooks_then_abort(
+        self, mock_module_symbols: dict[str, MagicMock], failure_phase: str
+    ) -> None:
         from nemo_rl.algorithms.loss.interfaces import LossType
 
         w = _make_worker(LossType.TOKEN_LEVEL)
         w.mimo_runtime = SimpleNamespace(module_to_grid_tuple=[])
+        w.cfg["megatron_cfg"]["empty_unused_memory_level"] = 1
         original = (
             w.model.config.grad_sync_func,
             w.model.config.no_sync_func,
             w.model.config.finalize_model_grads_func,
         )
-        with patch(
-            "megatron.bridge.training.megatron_mimo_parallel_utils.zero_grad_buffer_for_multimodule"
+        original_zeros = torch.zeros
+
+        def cpu_zeros(*args: Any, **kwargs: Any) -> torch.Tensor:
+            return original_zeros(*args, **{**kwargs, "device": "cpu"})
+
+        with (
+            patch(
+                "megatron.bridge.training.megatron_mimo_parallel_utils.zero_grad_buffer_for_multimodule"
+            ),
+            patch("torch.zeros", side_effect=cpu_zeros),
         ):
             w.begin_train_step(loss_fn=w._test_loss_fn)
-            with patch.object(
-                w,
-                "_train_mimo_microbatch_body",
-                side_effect=RuntimeError("chunk failed"),
+            with (
+                patch.object(
+                    w,
+                    "_train_mimo_microbatch_body",
+                    side_effect=RuntimeError("chunk failed")
+                    if failure_phase == "chunk"
+                    else None,
+                ),
+                patch(
+                    "torch.cuda.empty_cache",
+                    side_effect=RuntimeError("cache failed")
+                    if failure_phase == "cache"
+                    else None,
+                ) as release,
             ):
-                with pytest.raises(RuntimeError, match="chunk failed"):
+                with pytest.raises(RuntimeError, match=f"{failure_phase} failed"):
                     w.train_microbatch(
                         _fake_batch(), num_microbatches=2, sequence_length=16
                     )
+                assert release.call_count == (1 if failure_phase == "cache" else 0)
             assert (
                 w.model.config.grad_sync_func,
                 w.model.config.no_sync_func,
@@ -3340,16 +3363,27 @@ class TestMimoStreaming:
                     == 12
                 )
 
+    @pytest.mark.parametrize(
+        ("level", "keep_on_gpu", "release_expected"),
+        [(0, False, False), (1, False, True), (2, False, True), (1, True, False)],
+    )
     @pytest.mark.parametrize("router_replay", [False, True])
     def test_streaming_preserves_router_replay(
-        self, mock_module_symbols, router_replay
-    ):
+        self,
+        mock_module_symbols: dict[str, MagicMock],
+        router_replay: bool,
+        level: int,
+        keep_on_gpu: bool,
+        release_expected: bool,
+    ) -> None:
         from contextlib import contextmanager
 
         from nemo_rl.algorithms.loss.interfaces import LossType
 
         w = _make_worker(LossType.TOKEN_LEVEL)
         w.mimo_runtime = object()
+        w.cfg["megatron_cfg"]["empty_unused_memory_level"] = level
+        w._keep_train_memory_on_gpu = keep_on_gpu
         w._use_mimo_router_replay = MagicMock(return_value=router_replay)
         w._log_mimo_router_replay_agreement = MagicMock()
         w._reduce_mimo_valid_counts = MagicMock(
@@ -3392,18 +3426,27 @@ class TestMimoStreaming:
             "saved_no_sync_func": no_sync,
             "mimo_losses_reduced": [],
         }
+        w._train_step_state = state
+
+        def release_cache() -> None:
+            assert active == {"sync": False, "trace": False}
+            assert len(state["mimo_losses_reduced"]) == state["num_chunks"]
+
+        release = mock_module_symbols["empty_cache"]
+        release.side_effect = release_cache
         with (
             patch(f"{WORKER_MOD}.maybe_r3_trace_stage", side_effect=trace),
             patch(f"{WORKER_MOD}.router_replay_agreement_enabled", return_value=True),
             patch(f"{WORKER_MOD}.megatron_mimo_forward_backward", side_effect=schedule),
         ):
             for _ in range(2):
-                w._train_mimo_microbatch_body(
-                    state, _fake_batch(), num_microbatches=2, sequence_length=16
+                w.train_microbatch(
+                    _fake_batch(), num_microbatches=2, sequence_length=16
                 )
         assert state["num_chunks"] == 2
         assert len(state["mimo_losses_reduced"]) == 2
         assert active == {"sync": False, "trace": False}
+        assert release.call_count == (2 if release_expected else 0)
         assert w._log_mimo_router_replay_agreement.call_count == (
             2 if router_replay else 0
         )

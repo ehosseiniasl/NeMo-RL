@@ -2493,6 +2493,8 @@ class MegatronPolicyWorkerImpl(
                     sequence_length=sequence_length,
                     split_encoder_media=split_encoder_media,
                 )
+                if self._empty_unused_memory(1):
+                    torch.cuda.empty_cache()
             except Exception:
                 if state.get("mimo_streaming"):
                     self._restore_saved_mcore_hooks(state)
