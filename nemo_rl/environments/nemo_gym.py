@@ -120,6 +120,7 @@ from nemo_rl.experience.failures import (
     GymTerminalEpisodeFailure,
     GymTransportError,
     RolloutDataFailure,
+    RolloutTimeout,
     http_status_is_infra,
 )
 from nemo_rl.experience.interfaces import (
@@ -1681,7 +1682,7 @@ Depending on your data shape, you may want to change these values."""
                 request_and_read(), timeout=self._control_timeout_s
             )
         except asyncio.TimeoutError:
-            raise RuntimeError(
+            raise RolloutTimeout(
                 f"ledger control call {method} {path} exceeded "
                 f"{self._control_timeout_s}s (control plane unreachable or stalled)"
             ) from None

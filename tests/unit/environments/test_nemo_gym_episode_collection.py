@@ -27,12 +27,17 @@ import pytest
 from aiohttp import ClientSession, TCPConnector, web
 from aiohttp.test_utils import TestServer
 from omegaconf import OmegaConf
+from ray import cloudpickle as ray_cloudpickle
+from ray.exceptions import RayTaskError
 
 from nemo_rl.environments.nemo_gym import NemoGym
 from nemo_rl.experience.failures import (
+    FailureClass,
     GymAdmissionClosed,
     GymRowFailure,
     GymTransportError,
+    RolloutTimeout,
+    classify_rollout_failure,
 )
 from nemo_rl.experience.rollouts import _prepare_nemo_gym_rows
 
@@ -599,39 +604,55 @@ def test_ledger_control_uses_reserved_connections(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("status", [200, 503])
-def test_ledger_control_deadline_includes_response_body(status: int) -> None:
+@pytest.mark.parametrize(
+    ("timeout_stage", "status"), [("request", 200), ("body", 200), ("body", 503)]
+)
+def test_ledger_control_timeout_survives_serialization_as_infra(
+    timeout_stage: str, status: int
+) -> None:
     async def run() -> None:
-        body_cancelled = asyncio.Event()
+        call_cancelled = asyncio.Event()
 
-        async def stall_body() -> None:
+        async def stall(*_args: object, **_kwargs: object) -> None:
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                body_cancelled.set()
+                call_cancelled.set()
                 raise
 
         response = SimpleNamespace(
             status=status,
-            json=AsyncMock(side_effect=stall_body),
-            text=AsyncMock(side_effect=stall_body),
+            json=AsyncMock(side_effect=stall),
+            text=AsyncMock(side_effect=stall),
         )
-        client = SimpleNamespace(request=AsyncMock(return_value=response))
+        client = SimpleNamespace(
+            request=AsyncMock(side_effect=stall)
+            if timeout_stage == "request"
+            else AsyncMock(return_value=response)
+        )
         actor = NemoGym.__ray_metadata__.modified_class({})
         actor._server_client = client
         actor._control_headers = {"Authorization": "Bearer test-control"}
         actor._control_timeout_s = 0.05
 
-        # The outer fuse fails the test if the configured deadline misses the body.
+        # The outer fuse fails the test if the configured deadline misses a wait.
         with pytest.raises(
-            RuntimeError,
+            RolloutTimeout,
             match=r"ledger control call GET /control/deadline exceeded 0\.05s",
         ) as error:
             await asyncio.wait_for(
                 actor._control("GET", "/control/deadline"), timeout=1.0
             )
         assert error.value.__cause__ is None
-        assert body_cancelled.is_set()
+        assert call_cancelled.is_set()
+        restored = ray_cloudpickle.loads(ray_cloudpickle.dumps(error.value))
+        assert isinstance(restored, RolloutTimeout)
+        assert str(restored) == str(error.value)
+        assert classify_rollout_failure(restored) is FailureClass.INFRA
+        wrapped = RayTaskError(
+            "run_rollouts", "traceback", restored
+        ).as_instanceof_cause()
+        assert classify_rollout_failure(wrapped) is FailureClass.INFRA
         client.request.assert_awaited_once_with(
             server_name="policy_model",
             url_path="/control/deadline",
@@ -639,8 +660,12 @@ def test_ledger_control_deadline_includes_response_body(status: int) -> None:
             _control=True,
             headers={"Authorization": "Bearer test-control"},
         )
-        (response.json if status == 200 else response.text).assert_awaited_once()
-        (response.text if status == 200 else response.json).assert_not_awaited()
+        if timeout_stage == "request":
+            response.json.assert_not_awaited()
+            response.text.assert_not_awaited()
+        else:
+            (response.json if status == 200 else response.text).assert_awaited_once()
+            (response.text if status == 200 else response.json).assert_not_awaited()
 
     asyncio.run(run())
 
