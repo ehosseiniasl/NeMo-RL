@@ -2657,6 +2657,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._is_ppo = False
     ctrl._streaming_ppo = False
     ctrl._value_dedicated = False
+    ctrl._mimo_group_multiple = 1
     ctrl._ppo_epochs = 1
     ctrl._critic_ppo_epochs = 1
     ctrl._value = None
@@ -4866,6 +4867,14 @@ def test_tail_aware_argument_not_passed_to_legacy_sampler(
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
     assert len(calls) == 1
     assert ctrl._train_steps == int(ppo)
+
+
+def test_mimo_train_pump_selects_whole_lane_shards() -> None:
+    ctrl = _train_pump_controller(sampler=_EmptySampler())
+    ctrl._mimo_group_multiple = 3
+    ctrl._sampler.select = AsyncMock(return_value=(None, 0))
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+    assert ctrl._sampler.select.await_args.kwargs["group_multiple"] == 3
 
 
 @pytest.mark.parametrize("minimum", [32, 33])

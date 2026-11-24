@@ -84,6 +84,10 @@ from nemo_rl.models.generation.vllm.config import (
     parse_nvfp4_pertoken_rollout,
     resolve_vllm_logprobs_mode,
 )
+from nemo_rl.models.megatron.mimo import (
+    mimo_batch_parallel_size,
+    resolve_mimo_sft_config,
+)
 from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -1896,9 +1900,9 @@ def validate_grpo_chunk_cap_alignment(
 ) -> None:
     """Reject a GRPO chunk cap whose samples cannot split across the policy.
 
-    GRPO passes no ``group_multiple`` to the sampler, so a chunk can be any size
-    from the floor up to the cap, and the training dispatch shards it without
-    ``allow_uneven_shards``. The chunk therefore has to satisfy the same
+    Non-MIMO GRPO passes no ``group_multiple`` to the sampler, so a chunk can be
+    any size from the floor up to the cap, and the training dispatch shards it
+    without ``allow_uneven_shards``. The chunk therefore has to satisfy the same
     ``sample_multiple`` PPO aligns to: the DP split, and under static batching the
     microbatch split inside each rank as well. This guards the full-cap chunk
     only: a cap of 3 at 2 generations per prompt is 6 samples, which fails on a
@@ -1939,6 +1943,35 @@ def validate_grpo_chunk_cap_alignment(
             "and dynamic batching are both off -- so each capped chunk shards "
             "evenly across the training ranks and into complete microbatches"
         )
+
+
+def resolve_mimo_group_multiple(master_config: MasterConfig) -> int:
+    """Return the prompt-group multiple whose rows fill every MIMO data lane.
+
+    MIMO trainers shard each chunk evenly over the language module's data
+    lanes, the same count as ``Policy.data_parallel_size``. Non-MIMO runs
+    return 1.
+
+    Raises:
+        ValueError: ``num_prompts_per_step`` is not a multiple of the result.
+    """
+    policy_config = master_config.policy
+    if not policy_config.get("megatron_cfg", {}).get("enabled", False):
+        return 1
+    mimo_config = resolve_mimo_sft_config(policy_config)
+    if mimo_config is None:
+        return 1
+    lanes = mimo_batch_parallel_size(
+        mimo_config.parallelism["module_parallelisms"]["language"]
+    )
+    algo_cfg = algo_config(master_config)
+    group_multiple = lanes // math.gcd(lanes, algo_cfg.num_generations_per_prompt)
+    if algo_cfg.num_prompts_per_step % group_multiple:
+        raise ValueError(
+            "MIMO num_prompts_per_step must be divisible by the group multiple "
+            f"({group_multiple}) so every chunk fills all {lanes} data lanes"
+        )
+    return group_multiple
 
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
@@ -2114,6 +2147,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             f"must be >= async_rl.min_groups_for_streaming_train "
             f"({async_config.min_groups_for_streaming_train})"
         )
+    resolve_mimo_group_multiple(master_config)
 
     rl_step_samples = (
         algo_cfg.num_prompts_per_step * algo_cfg.num_generations_per_prompt

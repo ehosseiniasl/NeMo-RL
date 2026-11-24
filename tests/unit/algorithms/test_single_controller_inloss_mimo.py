@@ -35,6 +35,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     MasterConfig,
     logprob_passes_required,
+    resolve_mimo_group_multiple,
     validate_single_controller_config,
 )
 from nemo_rl.data_plane import KVBatchMeta
@@ -130,6 +131,14 @@ def test_production_ready_first_inloss_configuration_passes(production_sc_config
     assert stage.seq_logprob_error_in_loss
     assert not stage.policy_logprobs_required
     assert not stage.reference_logprobs_required
+
+
+def test_mimo_step_must_fill_every_language_lane(production_sc_config):
+    # DP 4 x dense GTP 16 = 64 lanes; at 16 rollouts per prompt, groups come in 4s.
+    assert resolve_mimo_group_multiple(production_sc_config) == 4
+    production_sc_config.grpo.num_prompts_per_step = 130
+    with pytest.raises(ValueError, match="all 64 data lanes"):
+        validate_single_controller_config(production_sc_config)
 
 
 @pytest.mark.parametrize(

@@ -393,7 +393,10 @@ class BaseSampler(abc.ABC):
         if max_prompt_groups // group_multiple * group_multiple < min_prompt_groups:
             raise ValueError(
                 f"No multiple of {group_multiple} fits selection bounds "
-                f"[{min_prompt_groups}, {max_prompt_groups}]"
+                f"[{min_prompt_groups}, {max_prompt_groups}]. Dropped prompts under "
+                "async_rl.rollout_failure.on_dropped_prompt='shrink', or a "
+                "data-exhausted dynamic-sampling step, can leave a step target "
+                "that is not a multiple; 'replace' holds the target"
             )
         requested_groups = min(len(valid_idxs), max_prompt_groups)
         requested_groups -= requested_groups % group_multiple

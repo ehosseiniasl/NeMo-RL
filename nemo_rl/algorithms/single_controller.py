@@ -133,6 +133,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     algo_config,
     dedicated_value_enabled,
     is_ppo_run,
+    resolve_mimo_group_multiple,
     rollout_snapshots_enabled,
     validate_forest_objective,
 )
@@ -423,6 +424,8 @@ class SingleControllerActor:
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
+        # MIMO shards every chunk evenly over the trainer's language data lanes.
+        self._mimo_group_multiple = resolve_mimo_group_multiple(master_config)
         # GRPO has no epoch knob: it makes one optimizer step per RL step.
         self._ppo_epochs: int = self._algo_cfg.ppo_epochs if self._is_ppo else 1
         self._critic_ppo_epochs: int = (
@@ -2828,14 +2831,15 @@ class SingleControllerActor:
             self._algo_cfg.policy_training_start_step if self._is_ppo else 0
         )
         forest_training = self._master_config.token_capture.forest_training
-        selection_kwargs = (
-            {
+        if self._streaming_ppo:
+            selection_kwargs = {
                 "group_multiple": self._ppo_group_multiple,
                 "min_remaining_groups": self._ppo_min_remaining_groups,
             }
-            if self._streaming_ppo
-            else {}
-        )
+        elif self._mimo_group_multiple > 1:
+            selection_kwargs = {"group_multiple": self._mimo_group_multiple}
+        else:
+            selection_kwargs = {}
 
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
