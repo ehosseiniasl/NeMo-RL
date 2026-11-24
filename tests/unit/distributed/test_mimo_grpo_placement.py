@@ -236,6 +236,37 @@ class PlacementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sizes"):
             self.place()
 
+    def test_dedicated_head_and_generation_only_block(self):
+        # GPU-free Ray head without a block; block 2 holds 3 generation nodes,
+        # which is not a multiple of segment 4.
+        self.nodes = self.nodes[:8]
+        for node in self.nodes[5:]:
+            del node["Resources"]["node_block_0"]
+            node["Resources"]["node_block_2"] = 1
+            # Topology order 5, 6, 7 differs from the ray.nodes() order 7, 6, 5.
+            node["Resources"]["topo_rank"] = int(node["NodeID"])
+        head = {"CPU": 8, "ray_head": 1, "node:10.0.0.99": 1}
+        self.nodes.append(dict(NodeID="99", Alive=True, Resources=head))
+        place = self.ns["mimo_grpo_node_constraints"]
+        kwargs = dict(train_nodes=5, gpus_per_node=4, segment_size=4)
+        # Both fleets stay in topology order; the encoder block stays last.
+        for segment_size in (4, None):
+            with self.subTest(segment_size=segment_size):
+                train, gen = place(
+                    geometry(),
+                    generation_nodes=3,
+                    **dict(kwargs, segment_size=segment_size),
+                )
+                self.assertEqual(
+                    [[next(iter(x)) for x in rows] for rows in (train, gen)],
+                    [
+                        [f"node:10.0.0.{i}" for i in ids]
+                        for ids in ([4, 3, 2, 1, 0], [5, 6, 7])
+                    ],
+                )
+        with self.assertRaisesRegex(ValueError, "sizes"):
+            place(geometry(), generation_nodes=4, **kwargs)
+
     def test_invalid_rank_span(self):
         cfg = geometry()
         cfg["parallelism"]["module_parallelisms"]["images"]["rank_offset"] = 12

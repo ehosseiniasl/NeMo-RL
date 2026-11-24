@@ -389,16 +389,28 @@ sbatch $COMPONENT --nodes=2 --segment=2 : $COMPONENT --nodes=16 --segment=16 ray
 #### MIMO GRPO: separate encoder and shared language/generation blocks
 
 Both standard and single-controller GRPO support two GPU node blocks for MIMO:
-one for `images`, and one shared by `language` and generation. Ascending block
+one for `images`, and one shared by `language` and generation (or a third
+block for generation only, see below). Ascending block
 order follows the modules' ascending `rank_offset` values, as in SFT. Module
 rank spans must be contiguous and cover whole nodes. The encoder block must
 contain exactly the encoder nodes; the shared block must contain the language
 nodes plus generation nodes.
 
-`cluster.segment_size` is measured in **nodes** and applies only when selecting
-disjoint language and generation fleets from the shared block. It does not
-constrain the encoder block. With `null`, the fleets still stay in their assigned
-blocks, but segment selection is disabled.
+An optional third block, which must be the last Ray GPU component because blocks
+map to roles by ascending component index, may hold only the generation
+nodes (exactly `policy.generation.colocated.resources.num_nodes`); the language
+block then holds only the language nodes. `cluster.segment_size` does not apply
+to that block, so give its component its own `--segment`. Put service components
+after it and keep them out of Ray with `RAY_HET_COMPONENTS`. `--segment` does
+not keep an NVL72 rack in one component; check that no rack holds nodes of two
+GPU components, because the first refit broadcast has failed on such a rack.
+
+`cluster.segment_size` is measured in **nodes** and applies to every fleet
+selected from the language block: the language and generation fleets with a
+shared block, and the language fleet alone with a dedicated generation block.
+The language node count must be a multiple of it in either layout. It does not
+constrain the encoder block or a dedicated generation block. With `null`, the
+fleets still stay in their assigned blocks, but segment selection is disabled.
 
 For example,
 [`grpo_clevr_9n_mimo_cp4_8k_het.yaml`](../examples/configs/nm4_nano_rl/grpo_clevr_9n_mimo_cp4_8k_het.yaml)

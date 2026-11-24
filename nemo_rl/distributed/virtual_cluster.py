@@ -851,11 +851,15 @@ def mimo_grpo_node_constraints(
     gpus_per_node: int,
     segment_size: int | None,
 ) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
-    """Place a MIMO encoder block beside a shared language/generation block.
+    """Place MIMO encoder, language and generation nodes on Slurm node blocks.
 
     Slurm owns block allocation. The optional cluster segment size applies
-    only to language/generation selection. Exact node constraints split the block without
-    allowing Ray to swap encoder and language ranks during topology sorting.
+    only to node selection inside the language block. Exact node constraints
+    split the block without allowing Ray to swap encoder and language ranks
+    during topology sorting.
+
+    An optional last block may hold only the generation nodes; the language
+    block then holds only the language nodes.
     """
     parallelism = mimo["parallelism"] if isinstance(mimo, dict) else mimo.parallelism
     modules = parallelism["module_parallelisms"]
@@ -896,10 +900,14 @@ def mimo_grpo_node_constraints(
         if len(labels) != 1:
             raise ValueError("Each MIMO node must belong to exactly one node block.")
         blocks.setdefault(labels[0], []).append(nid)
-    if len(blocks) != len(role_nodes):
-        raise ValueError("MIMO placement requires one node block per module rank span.")
+    if len(blocks) not in (len(role_nodes), len(role_nodes) + 1):
+        raise ValueError(
+            "MIMO placement requires one node block per module rank span "
+            "and an optional generation block."
+        )
+    separate_generation = len(blocks) == len(role_nodes) + 1
     # As in SFT, ascending block order follows ascending module rank offsets.
-    # Only the language block includes additional nodes reserved for generation.
+    # Without a generation block, the language block also holds the generation nodes.
     role_blocks = dict(zip(role_nodes, sorted(blocks)))
     encoder_block = role_blocks["images"]
     shared_block = role_blocks["language"]
@@ -915,12 +923,16 @@ def mimo_grpo_node_constraints(
     ]
     if set(encoder_ids) & set(shared_ids):
         raise ValueError("A Ray node belongs to both MIMO placement blocks.")
+    generation_ids = blocks[max(blocks)] if separate_generation else []
+    shared_generation_nodes = 0 if separate_generation else generation_nodes
     if (
         len(encoder_ids) != role_nodes["images"]
-        or len(shared_ids) != role_nodes["language"] + generation_nodes
+        or len(shared_ids) != role_nodes["language"] + shared_generation_nodes
+        or (separate_generation and len(generation_ids) != generation_nodes)
     ):
         raise ValueError(
             "MIMO node-block sizes do not match encoder/language/generation counts."
+            f" Nodes per block: {sorted((b, len(ids)) for b, ids in blocks.items())}."
         )
     topology = get_ray_cluster_topology()
     shared_topology = {n: topology[n] for n in shared_ids}
@@ -935,6 +947,10 @@ def mimo_grpo_node_constraints(
         ("language", role_nodes["language"]),
         ("generation", generation_nodes),
     ]:
+        if role == "generation" and separate_generation:
+            # The generation component's own Slurm --segment sets its grouping.
+            selected[role] = sorted(generation_ids, key=lambda n: (topology[n], n))
+            continue
         if segment_size is None:
             ordered = sorted(shared_topology, key=lambda n: (shared_topology[n], n))
             selected[role], remaining = ordered[:count], ordered[count:]
