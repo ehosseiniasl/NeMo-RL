@@ -180,6 +180,13 @@ Promotion is separately disabled by default; add `PROMOTE_RL_SQSH=True` to the
 schedule variables to allow the tested squashfs to be promoted after the test
 pipeline succeeds and the existing Nemo-CI cluster checks pass.
 
+To also build and run the suite on H100, add `RL_H100_BUILD=True` to the schedule
+variables. The `rl_posttraining_scripts_h100` job then runs in parallel with the
+default job on `cw_dfw` and runs the `nt4_h100_smoke` suite (dense tests only; MXFP8
+and sparse attention need Blackwell). Builds use `coreai_dlalgo_ci` and the tests
+run under `nemotron_sw_post`. It never promotes the squashfs. The H100 image is built with `RL_EXTRA_BUILD_ARGS` (`TORCH_CUDA_ARCH_LIST=9.0`, `NVTE_CUDA_ARCHS=90`) so the source-built CUDA extensions target sm_90. Use `RL_H100_TEST_REGEX` to select which generated test jobs run
+there.
+
 The GitLab pipeline variables are:
 
 | Variable | Default | Purpose |
@@ -188,6 +195,8 @@ The GitLab pipeline variables are:
 | `TEST_RL_MR` | `False` | Run MR suites from a branch; also set `TEST_NT4=True` to include nightly post-training tests |
 | `TEST_NT4` | `False` | Set to `True` to enable the manual UI, API, or scheduled Post-Training suite bridge |
 | `PROMOTE_RL_SQSH` | `False` | Set to `True` on a schedule to allow promotion of the tested NT4 squashfs |
+| `RL_H100_BUILD` | `False` | Set to `True` to also build and run the post-training suite on H100 (`cw_dfw`) in parallel |
+| `RL_H100_TEST_REGEX` | `NONE` | Regex for selecting generated test job names on the H100 run; `NONE` runs every script in the suite |
 | `POSTTRAINING_SCRIPT_SUITE` | `nt4_nightly` | Suite key from `tests/ci/posttraining_script_suites.yml` |
 | `TEST_REGEX_ON_THIS_COMMIT` | `NONE` | Regex for selecting generated test job names; `NONE` runs every script in the suite |
 | `POSTTRAINING_REF` | _(suite default)_ | Optional branch or tag override for the Post-Training scripts repository |

@@ -64,6 +64,15 @@ variables:
   TEST_REGEX_ON_THIS_COMMIT:
     description: "Optional regex for selecting post-training test job names; NONE runs the full suite"
     value: "NONE"
+  RL_H100_BUILD:
+    description: "Set to True on a schedule or manual NT4 pipeline to also build and run the post-training suite on H100 (cw_dfw) in parallel"
+    value: "False"
+    options:
+      - "False"
+      - "True"
+  RL_H100_TEST_REGEX:
+    description: "Regex for selecting post-training test job names on the H100 run; NONE runs the full suite"
+    value: "NONE"
 
 stages:
   - lint
@@ -170,6 +179,35 @@ rl_image_build_on_merge_request:
     BUILD_IMAGE_REF: "mr-$CI_MERGE_REQUEST_IID"
     BUILD_CACHE_FROM_REFS: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME,mr-$CI_MERGE_REQUEST_IID"
     PIPELINE_NAME: "rl-mr-${CI_MERGE_REQUEST_IID}"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+# H100 counterpart of the MR smoke tests: builds the plain RL image for sm_90 and runs the
+# dense nt4_h100_smoke tests on cw_dfw. The sparse tests need Blackwell and stay on AGA.
+rl_image_build_on_merge_request_h100:
+  extends: .rl_mr_tests_bridge
+  variables:
+    # cw_dfw is x86; skip the arm (sbsa) build.
+    ARCH: "x86"
+    # The H100 MR job runs only the post-training smoke suite; no RL unit tests exist for cw_dfw.
+    TESTS_TO_RUN_ON_THIS_COMMIT: "NONE"
+    # H100 image: compile the source-built CUDA extensions for sm_90 (the default targets Blackwell).
+    RL_EXTRA_BUILD_ARGS: "--build-arg TORCH_CUDA_ARCH_LIST=9.0 --build-arg NVTE_CUDA_ARCHS=90"
+    RL_MR_IID: "$CI_MERGE_REQUEST_IID"
+    RL_SOURCE_BRANCH: "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME"
+    RL_TARGET_BRANCH: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    BUILD_IMAGE_REF: "mr-$CI_MERGE_REQUEST_IID-h100"
+    BUILD_CACHE_FROM_REFS: "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME,mr-$CI_MERGE_REQUEST_IID-h100"
+    PIPELINE_NAME: "rl-mr-${CI_MERGE_REQUEST_IID}-h100"
+    SLURM_ACCOUNT: "coreai_dlalgo_ci"
+    POSTTRAINING_SCRIPT_SUITE: "nt4_h100_smoke"
+    RL_MR_TEST_CLUSTER: "cw_dfw"
+    RL_MR_TEST_CLUSTER_REGEX: "/cw_dfw/"
+    TEST_CLUSTER_REGEX: "/cw_dfw/"
+    RL_CLUSTER_TAG: "/cw_dfw/"
+    TEST_REGEX_ON_THIS_COMMIT: "/nt4_clevr_9n8g_mimo_dense_sft_h100|nt4_clevr_11n8g_mimo_dense_rl_h100/"
+  # Advisory while the H100 lane stabilizes; flip to a hard gate once it is reliably green.
+  allow_failure: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
 
@@ -283,3 +321,32 @@ rl_posttraining_scripts_manual:
         RL_REF: "nt4-posttraining"
     - if: '$CI_PIPELINE_SOURCE == "web" && $TEST_NT4 == "True"'
     - if: '$CI_PIPELINE_SOURCE == "api" && $TEST_NT4 == "True"'
+
+# H100 counterpart of rl_posttraining_scripts_manual. Runs in parallel with it on cw_dfw
+# when RL_H100_BUILD=True. It never promotes the squashfs.
+rl_posttraining_scripts_h100:
+  extends: rl_posttraining_scripts_manual
+  variables:
+    ARCH: "x86"
+    RL_MR_TEST_CLUSTER: "cw_dfw"
+    RL_MR_TEST_CLUSTER_REGEX: "/cw_dfw/"
+    # H100 image: compile the source-built CUDA extensions for sm_90 (the default targets Blackwell).
+    RL_EXTRA_BUILD_ARGS: "--build-arg TORCH_CUDA_ARCH_LIST=9.0 --build-arg NVTE_CUDA_ARCHS=90"
+    TEST_CLUSTER_REGEX: "/cw_dfw/"
+    RL_CLUSTER_TAG: "/cw_dfw/"
+    SLURM_ACCOUNT: "coreai_dlalgo_ci"
+    POSTTRAINING_SCRIPT_SUITE: "nt4_h100_smoke"
+    PROMOTE_RL_SQSH: "False"
+    TEST_REGEX_ON_THIS_COMMIT: "$RL_H100_TEST_REGEX"
+    PIPELINE_NAME: "rl-posttraining-h100-${CI_COMMIT_REF_SLUG}"
+  rules:
+    - if: >-
+        $CI_COMMIT_BRANCH && $TEST_RL_MR == "True" &&
+        ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api" ||
+         $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline")
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_REF_NAME == "nt4-posttraining" && $TEST_NT4 == "True" && $RL_H100_BUILD == "True"'
+      variables:
+        RL_REF: "nt4-posttraining"
+    - if: '$CI_PIPELINE_SOURCE == "web" && $TEST_NT4 == "True" && $RL_H100_BUILD == "True"'
+    - if: '$CI_PIPELINE_SOURCE == "api" && $TEST_NT4 == "True" && $RL_H100_BUILD == "True"'

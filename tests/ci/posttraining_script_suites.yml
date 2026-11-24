@@ -81,3 +81,24 @@ suites:
       - name: nt4_clevr_9n_mimo_sparse_rl
         script: RLVR/scripts/nm4_ci/launch_nt4_clevr_9n_mimo_sparse_rl.sh
         timeout_minutes: 45
+
+  nt4_h100_smoke:
+    posttraining_repo: https://gitlab-master.nvidia.com/kajalj/pipeline-h100-smoke.git
+    posttraining_ref: kajalj/nt4-h100-dense-smoke
+    cluster: cw_dfw
+    slurm_account: nemotron_sw_post
+    slurm_partition: batch
+    slurm_qos: normal
+    wandb_project: nt4-posttraining-ci
+    rl_overlay_path: nemo_rl
+    job_id_pattern: 'Submitted AGA job ([0-9]+)'
+    assignment_overrides:
+      CONTAINER: CONTAINER
+      NRL_MEGATRON_CHECKPOINT_DIR: NRL_MEGATRON_CHECKPOINT_DIR
+      ACCOUNT: SLURM_ACCOUNT
+      QOS: SLURM_QOS
+    tests:
+      - name: nt4_clevr_9n8g_mimo_dense_sft_h100
+        script: SFT/scripts/nm4_ci/launch_nt4_clevr_9n8g_mimo_dense_sft_h100.sh
+      - name: nt4_clevr_11n8g_mimo_dense_rl_h100
+        script: RLVR/scripts/nm4_ci/launch_nt4_clevr_11n8g_mimo_dense_rl_h100.sh
