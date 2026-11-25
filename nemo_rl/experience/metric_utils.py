@@ -40,6 +40,7 @@ def harness_routing_metrics(
         f"env/{quote(routing['env'], safe='')}",
     ]
     if routing["executed_harness"] is not None:
+        scopes.append(f"harness/{quote(routing['executed_harness'], safe='')}")
         scopes.append(
             f"benchmark/{quote(routing['benchmark'], safe='')}/harness/"
             f"{quote(routing['executed_harness'], safe='')}"

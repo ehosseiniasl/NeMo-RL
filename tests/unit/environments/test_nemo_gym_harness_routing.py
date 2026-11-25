@@ -141,6 +141,34 @@ class HarnessRoutingTests(unittest.TestCase):
         self.assertEqual(counters[prefix + "/masked_rollout_count"], 1)
         self.assertEqual(counters[prefix + "/reward_count"], 0)
 
+    def test_overall_actual_harness_pools_benchmarks_and_unequal_groups(self):
+        metrics = {}
+        for benchmark, rewards in (("avb", [0.0, 0.0, 0.0]), ("claw", [1.0])):
+            metadata = routing()
+            metadata["benchmark"] = benchmark
+            group = {}
+            for reward in rewards:
+                for name, value in harness_routing_metrics(
+                    metadata,
+                    reward=reward,
+                    valid=True,
+                    masked=False,
+                    generation_tokens=2,
+                    total_tokens=5,
+                ).items():
+                    group[name] = group.get(name, 0.0) + value
+            for name, value in group.items():
+                metrics.setdefault(name, []).append(value)
+        pooled = aggregate_harness_routing_metrics(metrics)
+        prefix = "nemo_gym/routing/harness/codex"
+        self.assertEqual(pooled[prefix + "/rollout_count"], 4)
+        self.assertEqual(pooled[prefix + "/reward_sum"], 1)
+        self.assertEqual(pooled[prefix + "/reward_count"], 4)
+        self.assertEqual(pooled[prefix + "/reward_mean"], 0.25)
+        self.assertEqual(pooled[prefix + "/generation_token_count"], 8)
+        self.assertEqual(pooled["nemo_gym/routing/benchmark/avb/reward_mean"], 0)
+        self.assertEqual(pooled["nemo_gym/routing/benchmark/claw/reward_mean"], 1)
+
     def test_direct_null_harness_keeps_benchmark_env_totals_and_masked_tokens(self):
         metadata = routing(task_type="non_agentic")
         original = deepcopy(metadata)
