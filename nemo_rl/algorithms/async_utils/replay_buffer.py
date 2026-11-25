@@ -45,6 +45,10 @@ import ray
 from nemo_rl.algorithms.async_utils.interfaces import ReplayBufferProtocol
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
+from nemo_rl.environments.nemo_gym_task import (
+    get_nemo_gym_harness_routing,
+    serialize_nemo_gym_harness_routing,
+)
 from nemo_rl.data_plane.schema import (
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
@@ -1323,6 +1327,10 @@ class TQReplayBuffer:
             group_id=group_id,
             prompt_idx=record.prompt_idx,
         )
+        for tag, completion in zip(tags, record.completions, strict=True):
+            routing = get_nemo_gym_harness_routing(completion.env_extras or {})
+            if routing is not None:
+                tag["harness_routing"] = serialize_nemo_gym_harness_routing(routing)
         if self._require_routed_experts and ROUTED_EXPERTS_FIELD not in fields:
             raise RuntimeError(
                 "policy.router_replay.enabled=true requires routed_experts in "
