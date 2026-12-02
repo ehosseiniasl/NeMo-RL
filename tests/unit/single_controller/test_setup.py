@@ -758,6 +758,44 @@ def _write_nm4_bridge_run_config(
     return str(ckpt_dir)
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {},
+        {"temporal_patch_size": True},
+        {"max_frames": 7},
+        {"max_frames": None},
+        {"frame_count_multiple": 3},
+        {"fps": 2},
+        {"min_frames": 8},
+    ],
+)
+def test_prepared_video_capture_setup_validation(tmp_path: Path, invalid) -> None:
+    mc = _make_master_config(env={"should_use_nemo_gym": True})
+    mc.token_capture.enabled = True
+    mc.policy["model_name"] = _write_nm4_hf_config(
+        tmp_path, "nm4_t2", temporal_patch_size=2
+    )
+    valid = {
+        "video_backend": "nemotron4_prepared",
+        "temporal_patch_size": 2,
+        "frame_count_multiple": 2,
+        "max_frames": 16,
+        "fps": -1,
+        "min_frames": 1,
+    }
+    mc.policy["generation"]["vllm_kwargs"] = {"media_io_kwargs": {"video": valid}}
+    sc_setup_mod._validate_nemotron4_video_capture_config(
+        mc, mc.policy, mc.policy["generation"]
+    )
+    if invalid:
+        valid.update(invalid)
+        with pytest.raises(ValueError, match="nemotron4_prepared"):
+            sc_setup_mod._validate_nemotron4_video_capture_config(
+                mc, mc.policy, mc.policy["generation"]
+            )
+
+
 def test_nemotron4_video_capture_setup_validation(tmp_path: Path) -> None:
     t1_hf = _write_nm4_hf_config(tmp_path, "nm4_t1")
     mc = _make_master_config(
@@ -4663,7 +4701,6 @@ class TestVllmGenerationOverrides:
             sc_setup_mod._apply_vllm_generation_config(mc)
 
 
-
 class TestNativeTQRecoverySetup:
     def test_simple_storage_setup_loads_tq_before_creating_controller_client(
         self, tmp_path, patched_factories
@@ -4755,6 +4792,7 @@ class TestNativeTQRecoverySetup:
             manifest=SimpleNamespace(
                 current_epoch=2,
                 sampler_dispatch_index=7,
+                sampler_empty_assembly_admission_credits=0,
                 next_nemo_gym_task_index=None,
             ),
         )

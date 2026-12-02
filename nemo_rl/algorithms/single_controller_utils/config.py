@@ -2159,7 +2159,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             )
             if not joint_packed_path:
                 raise ValueError(
-                    "policy.megatron_cfg.reuse_logits_storage with score centering "
+                    "policy.megatron_cfg.reuse_logits_storage with loss_fn.score_centering "
                     "requires the joint chunked packed path, unfiltered sampling, "
                     "sampler replay disabled, and draft disabled"
                 )

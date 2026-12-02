@@ -3332,12 +3332,13 @@ def test_router_replay_prefix_resume_keeps_the_parent_boundary_route() -> None:
     )
     assert resolved.routed_experts.flatten().tolist() == [4, 5, 6, 7, -1]
 
-    # Current-policy routes for positions 0..7 plus the unrouted final token.
+    # The engine returns this call's delta, beginning at parent position 2,
+    # through the generated tail and its unrouted final token.
     staged, attachments = _finish_with_routes(
         resumed,
         resumed_request,
         [25],
-        _routes(90, 91, 92, 93, 94, 95, 96, 97, 0),
+        _routes(92, 93, 94, 95, 96, 97, 0),
     )
     # Parent boundary (position 2) and the generated tail come from this
     # call; the restored prefix keeps the routes it was sampled under.

@@ -675,7 +675,7 @@ def test_text_rollout_in_media_partition_issues_no_tensor_read(dp):
     assert all(MEDIA_PRESENT_FIELD in read for read in client.gets[:1])
 
 
-def test_mixed_image_and_video_chain_is_rejected_before_any_tensor_read(dp):
+def test_forged_video_flag_without_video_occurrence_is_rejected(dp):
     a = torch.ones(3, 2, 3)
     root, media = stage(dp, engine_prompt([10, 18, 18, 11], [(Span(1, 2), a)]))
     child, _ = stage(
@@ -694,8 +694,7 @@ def test_mixed_image_and_video_chain_is_rejected_before_any_tensor_read(dp):
     client = RecordingClient(dp)
     row = finalizer(client).finalize_rollout("r0", receipt(root, child), reward=1.0)
     assert not row.valid
-    assert row.rejection_reason.startswith("media_chain_incompatible:mixed")
-    assert client.tensor_reads() == []
+    assert "frame flags disagree" in row.rejection_reason
 
 
 def test_text_only_partition_finalizes_without_media_columns():
@@ -1169,7 +1168,7 @@ def test_video_frame_groups_survive_checkpoint(dp, tmp_path):
 
 
 def test_mixed_image_video_capture_is_explicitly_unsupported():
-    with pytest.raises(ValueError, match="image-only or video-only"):
+    with pytest.raises(ValueError, match="requires the Nemotron4 processor"):
         capture_processed_media(
             video_prompt(
                 [18, 90, 18],
@@ -1883,6 +1882,7 @@ async def test_retained_media_rejection_precedes_inference_and_survives_gym(
 
 @pytest.mark.parametrize("routes", [False, True])
 def test_rl_owned_multimodal_rows_reuse_foundation_media_and_cleanup(dp, routes):
+    from nemo_rl.data_plane.column_io import read_columns
     from nemo_rl.experience.rollout_reassembler import (
         ActionOutputFlags,
         RolloutSelection,
@@ -1933,8 +1933,9 @@ def test_rl_owned_multimodal_rows_reuse_foundation_media_and_cleanup(dp, routes)
         "g_pad0",
         "g_pad1",
     ]
-    fields = dict(dp.get_samples(result.meta.sample_ids, "train", result.meta.fields))
-    reassemble_packed_multimodal(fields, result.meta.tags)
+    # Resolve compact media owners exactly as policy workers do. Padding rows
+    # intentionally store no duplicate pixels on the wire.
+    fields = read_columns(dp, result.meta, result.meta.fields, layout="jagged")
     assert fields["pixel_values"].logical_segment_counts_by_row() == [1, 1, 1, 1]
     # Padding has a borrowed execution layout and zero loss; it owns no action.
     assert fields["sample_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
@@ -2514,6 +2515,7 @@ def test_nemotron4_splice_preserves_row_spans_after_reasoning_shift():
         model_prefix_token_ids=original,
         template_prefix_token_ids=template_prefix,
         template_token_ids=prompt["prompt_token_ids"],
+        eos_token_id=2,
     )
     captured = capture_processed_media(
         prompt,
@@ -3179,17 +3181,20 @@ def test_nemotron4_video_retained_consistency_and_prefix_cut_digests(dp) -> None
     assert exc_cut.value.code == "retained_media_changed"
 
 
-def test_nemotron4_rejects_mixed_image_and_video_conversation() -> None:
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+def test_nemotron4_captures_mixed_image_and_video_conversation(
+    temporal_patch_size: int,
+) -> None:
     spec = Nemotron4CaptureSpec(
         spatial_merge_size=2,
         image_break_token_id=20,
         image_end_token_id=19,
-        temporal_patch_size=2,
+        temporal_patch_size=temporal_patch_size,
     )
     img_prompt = n4_prompt([torch.ones(3, 8, 12)])
     vid_prompt = n4_video_prompt(
         [[torch.ones(3, 8, 12) for _ in range(2)]],
-        temporal_patch_size=2,
+        temporal_patch_size=temporal_patch_size,
         prefix=img_prompt["prompt_token_ids"],
     )
     combined = {
@@ -3203,14 +3208,237 @@ def test_nemotron4_rejects_mixed_image_and_video_conversation() -> None:
             "video": vid_prompt["mm_kwargs"]["video"],
         },
     }
-    with pytest.raises(MediaCaptureRejected, match="image-only or video-only"):
-        capture_processed_media(
-            combined,
-            prev_len=0,
-            image_token_id=18,
-            patch_size=2,
-            media_family="nemotron4",
-            nemotron4=spec,
+    media = capture_processed_media(
+        combined,
+        prev_len=0,
+        image_token_id=18,
+        patch_size=2,
+        media_family="nemotron4",
+        nemotron4=spec,
+    )
+    assert [item.modality for item in media.items] == ["image", "video"]
+    assert media.tensors["num_frames"].tolist() == [1, 2]
+    assert media.tensors["imgs_sizes"].tolist() == [[8, 12]] * 3
+    for item in media.items:
+        item.verify_tokens(combined["prompt_token_ids"], origin=0)
+
+
+def append_nemotron4_observation(
+    previous: dict[str, Any] | None,
+    *,
+    modality: str,
+    frames: list[torch.Tensor],
+    temporal_patch_size: int,
+) -> dict[str, Any]:
+    prefix = previous["prompt_token_ids"] + [31, 2, 76] if previous else [10]
+    if modality == "video":
+        prompt = n4_video_prompt(
+            [frames], temporal_patch_size=temporal_patch_size, prefix=prefix
+        )
+    else:
+        prompt = n4_prompt(frames, prefix=prefix)
+    if previous:
+        for name in ("mm_placeholders", "mm_kwargs"):
+            prompt[name] = {
+                kind: previous[name].get(kind, []) + prompt[name].get(kind, [])
+                for kind in ("image", "video")
+            }
+    return prompt
+
+
+def test_nemotron4_single_frame_t1_video_retains_video_modality(dp) -> None:
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=1,
+    )
+    video = append_nemotron4_observation(
+        None, modality="video", frames=[torch.ones(3, 8, 12)], temporal_patch_size=1
+    )
+    prompt = append_nemotron4_observation(
+        video,
+        modality="image",
+        frames=[torch.full((3, 12, 8), 2.0)],
+        temporal_patch_size=1,
+    )
+    record, media = stage(
+        dp,
+        prompt,
+        capture_kwargs=dict(
+            nemotron4=spec, patch_size=2, image_token_id=18, media_family="nemotron4"
+        ),
+    )
+    assert [item.modality for item in media.items] == ["video", "image"]
+    assert media.tensors["num_frames"].tolist() == [1, 1]
+    row = finalizer(
+        dp, media_columns=MediaColumnSpec(torch.float32, 2)
+    ).finalize_rollout("r0", receipt(record), reward=1.0, forest_training=True)
+    assert row.valid, row.rejection_reason
+    assert row.media["num_frames"].as_tensor().tolist() == [1, 1]
+
+
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+@pytest.mark.parametrize("video_first", [False, True])
+@pytest.mark.parametrize("restore_checkpoint", [False, True])
+def test_nemotron4_mixed_three_turn_history_roundtrips(
+    dp, tmp_path, temporal_patch_size: int, video_first: bool, restore_checkpoint: bool
+) -> None:
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=temporal_patch_size,
+    )
+    kwargs = dict(
+        nemotron4=spec,
+        patch_size=2,
+        image_token_id=18,
+        media_family="nemotron4",
+    )
+    modalities = (
+        ["video", "image", "video"] if video_first else ["image", "video", "image"]
+    )
+    shapes = [(8, 12), (12, 8), (4, 8)]
+    frames_by_turn = [
+        [
+            torch.arange(3 * height * width, dtype=torch.float32).reshape(
+                3, height, width
+            )
+            + 1000 * turn
+            + frame
+            for frame in range((4 if turn == 0 else 2) if modality == "video" else 1)
+        ]
+        for turn, (modality, (height, width)) in enumerate(
+            zip(modalities, shapes, strict=True)
+        )
+    ]
+    parent = prompt = None
+    records, retained = [], ()
+    for turn, (modality, frames) in enumerate(
+        zip(modalities, frames_by_turn, strict=True)
+    ):
+        prompt = append_nemotron4_observation(
+            prompt,
+            modality=modality,
+            frames=frames,
+            temporal_patch_size=temporal_patch_size,
+        )
+        parent, captured = stage(
+            dp,
+            prompt,
+            parent=parent,
+            retained=retained,
+            call_id=f"c{turn + 1}",
+            capture_kwargs=kwargs,
+        )
+        records.append(parent)
+        retained += captured.items
+    if restore_checkpoint:
+        dp.save_checkpoint(tmp_path / "mixed-media")
+        restored = NoOpDataPlaneClient()
+        restored.load_checkpoint(tmp_path / "mixed-media")
+        dp = restored
+    row = finalizer(
+        dp, media_columns=MediaColumnSpec(torch.float32, 2)
+    ).finalize_rollout("r0", receipt(*records), reward=0.5, forest_training=True)
+    assert row.valid, row.rejection_reason
+    assert row.reward == 0.5
+    assert row.token_ids == prompt["prompt_token_ids"] + [31, 2]
+    assert [
+        lp for lp, mask in zip(row.logprobs, row.token_mask, strict=True) if mask
+    ] == [-0.25, -0.5, -0.25, -0.5, -0.25, -0.5]
+    assert row.media["num_frames"].as_tensor().tolist() == [
+        len(frames) for frames in frames_by_turn
+    ]
+    expected = torch.cat(
+        [
+            pack_images(
+                torch.stack(frames),
+                torch.tensor(
+                    [list(frame.shape[-2:]) for frame in frames], dtype=torch.int32
+                ),
+                patch_size=2,
+            )[0]
+            for frames in frames_by_turn
+        ]
+    )
+    torch.testing.assert_close(
+        row.media["pixel_values"].as_tensor(), expected, rtol=0, atol=0
+    )
+    assert sum(length for _, length in row.media_token_validity_spans) == sum(
+        length for item in retained for _, length in item.embedding_spans
+    )
+
+
+def test_nemotron4_worker_retains_mixed_media_and_rejects_changed_pixels(dp) -> None:
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=2,
+    )
+    kwargs = dict(
+        nemotron4=spec, patch_size=2, image_token_id=18, media_family="nemotron4"
+    )
+    image = append_nemotron4_observation(
+        None, modality="image", frames=[torch.ones(3, 8, 12)], temporal_patch_size=2
+    )
+    first, image_media = stage(dp, image, capture_kwargs=kwargs)
+    video = append_nemotron4_observation(
+        image,
+        modality="video",
+        frames=[torch.full((3, 8, 12), 2.0)] * 2,
+        temporal_patch_size=2,
+    )
+    second, video_media = stage(
+        dp,
+        video,
+        parent=first,
+        retained=image_media.items,
+        call_id="c2",
+        capture_kwargs=kwargs,
+    )
+    continuation = append_nemotron4_observation(
+        video,
+        modality="image",
+        frames=[torch.full((3, 12, 8), 3.0)],
+        temporal_patch_size=2,
+    )
+    worker = SimpleNamespace(
+        _capture_media=True,
+        _staging_source=TQTokenSource(
+            dp, staging_partition="staging", capture_media=True
+        ),
+        _capture_patch_size=2,
+        _capture_image_token_id=18,
+        _capture_media_family="nemotron4",
+        _capture_nemotron4=spec,
+        _capture_cast_pixel_dtype=None,
+        _capture_spatial_merge_size=None,
+        _hash_captured_media=False,
+    )
+    admission = CaptureAdmission(
+        capture_key="r0",
+        model_call_id="c3",
+        mode="token_in",
+        parent_call_id="c2",
+        prev_len=second.cum_len,
+        parent_chain_hash=second.chain_hash,
+        required_prefix_token_ids=video["prompt_token_ids"] + [31, 2],
+    )
+    result = VllmAsyncGenerationWorkerImpl._capture_request_media(
+        worker, continuation, admission=admission, verify_retained_media=True
+    )
+    assert [item.modality for item in result.items] == ["image"]
+    assert "num_frames" not in result.tensors
+    assert len(image_media.items + video_media.items) == 2
+    continuation["mm_kwargs"]["video"][0].get_data()["pixel_values_videos"][0][
+        0, 0, 0
+    ] += 1
+    with pytest.raises(MediaCaptureRejected, match="Retained processed media changed"):
+        VllmAsyncGenerationWorkerImpl._capture_request_media(
+            worker, continuation, admission=admission, verify_retained_media=True
         )
 
 

@@ -1321,6 +1321,36 @@ def _validate_nemotron4_video_capture_config(
     loader_t: int | None = None
     if (
         isinstance(media_io_video, Mapping)
+        and media_io_video.get("video_backend") == "nemotron4_prepared"
+    ):
+        loader_t = media_io_video.get("temporal_patch_size")
+        if type(loader_t) is not int or loader_t not in (1, 2):
+            raise ValueError("nemotron4_prepared requires temporal_patch_size=1 or 2")
+        multiple = media_io_video.get("frame_count_multiple", 2)
+        maximum = media_io_video.get("max_frames")
+        if (
+            type(multiple) is not int
+            or multiple < loader_t
+            or multiple % loader_t
+            or type(maximum) is not int
+            or maximum < multiple
+            or maximum % multiple
+        ):
+            raise ValueError(
+                "nemotron4_prepared requires bounded max_frames and "
+                "frame_count_multiple divisible by temporal_patch_size"
+            )
+        if (
+            media_io_video.get("fps") != -1
+            or type(media_io_video.get("min_frames")) is not int
+            or media_io_video["min_frames"] != 1
+        ):
+            raise ValueError(
+                "nemotron4_prepared requires fps=-1 and min_frames=1; "
+                "the tool selects observation frames"
+            )
+    if (
+        isinstance(media_io_video, Mapping)
         and media_io_video.get("video_backend") == "nemotron4_t2"
     ):
         raw_loader_t = media_io_video.get("temporal_patch_size", 2)
