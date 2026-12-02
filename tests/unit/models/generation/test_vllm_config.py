@@ -22,6 +22,7 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    merge_vllm_hf_overrides,
     resolve_vllm_kv_cache_dtype,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
@@ -312,3 +313,62 @@ def test_async_actor_settings_accept_supported_options(vllm_cfg: dict) -> None:
 
 def test_async_actor_settings_allow_omitted_vllm_cfg() -> None:
     validate_vllm_async_actor_settings(cast(VllmConfig, {}))
+
+
+def test_merge_vllm_hf_overrides_dicts_and_empty_sides() -> None:
+    # Dict + dict: preserves generation-only keys and lets policy keys win.
+    vllm_kwargs: dict = {
+        "hf_overrides": {"video_temporal_patch_size": 2, "rope_theta": 10.0}
+    }
+    policy_overrides = {"rope_theta": 20.0, "max_position_embeddings": 4096}
+    merged = merge_vllm_hf_overrides(vllm_kwargs, policy_overrides)
+    assert merged == {
+        "video_temporal_patch_size": 2,
+        "rope_theta": 20.0,
+        "max_position_embeddings": 4096,
+    }
+    assert vllm_kwargs["hf_overrides"] == merged
+
+    # Policy empty keeps existing dict.
+    for empty in (None, {}):
+        kwargs = {"hf_overrides": {"video_temporal_patch_size": 2}}
+        assert merge_vllm_hf_overrides(kwargs, empty) == {
+            "video_temporal_patch_size": 2
+        }
+
+    # Existing empty copies policy dict.
+    for initial in ({}, {"hf_overrides": None}, {"hf_overrides": {}}):
+        kwargs = deepcopy(initial)
+        assert merge_vllm_hf_overrides(kwargs, {"rope_theta": 1.0}) == {
+            "rope_theta": 1.0
+        }
+
+    # Both empty writes {}.
+    kwargs = {}
+    assert merge_vllm_hf_overrides(kwargs, None) == {}
+    assert kwargs["hf_overrides"] == {}
+
+
+def test_merge_vllm_hf_overrides_callable_passthrough_and_conflict() -> None:
+    override_a = lambda cfg: cfg  # noqa: E731
+    override_b = lambda cfg: cfg  # noqa: E731
+
+    # Single-side callable passes through when the other side is empty.
+    kwargs_gen: dict = {"hf_overrides": override_a}
+    assert merge_vllm_hf_overrides(kwargs_gen, None) is override_a
+    assert merge_vllm_hf_overrides(kwargs_gen, {}) is override_a
+
+    kwargs_pol: dict = {}
+    assert merge_vllm_hf_overrides(kwargs_pol, override_a) is override_a
+    # Idempotent re-application with the same callable succeeds.
+    assert merge_vllm_hf_overrides(kwargs_pol, override_a) is override_a
+
+    # Both non-empty with at least one non-mapping raises instead of dropping.
+    with pytest.raises(ValueError, match="Cannot merge"):
+        merge_vllm_hf_overrides({"hf_overrides": override_a}, {"rope_theta": 1.0})
+    with pytest.raises(ValueError, match="Cannot merge"):
+        merge_vllm_hf_overrides(
+            {"hf_overrides": {"video_temporal_patch_size": 2}}, override_a
+        )
+    with pytest.raises(ValueError, match="Cannot merge"):
+        merge_vllm_hf_overrides({"hf_overrides": override_a}, override_b)

@@ -25,6 +25,7 @@ import os
 import threading
 import time
 import warnings
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
@@ -156,7 +157,16 @@ from nemo_rl.models.generation.megatron.megatron_generation import MegatronGener
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
-from nemo_rl.models.generation.vllm.config import VllmConfig
+from nemo_rl.models.generation.vllm.config import (
+    VllmConfig,
+    merge_vllm_hf_overrides,
+)
+from nemo_rl.models.megatron.nm4_video_temporal_compression import (
+    VIDEO_TEMPORAL_COMPRESSION_KEY,
+    _hf_config_video_temporal_patch_size,
+    _policy_video_temporal_patch_size,
+    check_no_video_temporal_compression_model_overrides,
+)
 from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
     router_replay_enabled,
@@ -664,6 +674,20 @@ def _build_clusters(
     return train_cluster, inference_cluster, value_cluster, teacher_topology
 
 
+def _apply_vllm_generation_config(master_config: MasterConfig) -> None:
+    """Write the generation-config keys vLLM derives from the policy (idempotent)."""
+    generation_config = master_config.policy["generation"]
+    # As in sync GRPO setup: a recipe may point generation at another export.
+    if not generation_config.get("model_name"):
+        generation_config["model_name"] = master_config.policy["model_name"]
+    vllm_config = cast(VllmConfig, generation_config)
+    vllm_kwargs = vllm_config.setdefault("vllm_kwargs", {})
+    merge_vllm_hf_overrides(
+        vllm_kwargs, master_config.policy.get("hf_config_overrides")
+    )
+    configure_vllm_for_router_replay(master_config.policy)
+
+
 def _build_generation(
     inference_cluster: RayVirtualCluster,
     master_config: MasterConfig,
@@ -697,11 +721,8 @@ def _build_generation(
     backend = generation_config["backend"]
 
     if backend == "vllm":
+        _apply_vllm_generation_config(master_config)
         vllm_config = cast(VllmConfig, generation_config)
-        vllm_config.setdefault("vllm_kwargs", {})["hf_overrides"] = (
-            master_config.policy.get("hf_config_overrides", {})
-        )
-        configure_vllm_for_router_replay(master_config.policy)
         gen = VllmGeneration(
             cluster=inference_cluster,
             config=vllm_config,
@@ -1231,6 +1252,146 @@ def _move_synchronizer_to_refit_actor(
     return remote
 
 
+def _validate_nemotron4_video_capture_config(
+    master_config: MasterConfig,
+    policy_config: PolicyConfig,
+    generation_config: VllmConfig,
+) -> None:
+    """Validate Nemotron4 native video token-capture settings on the driver."""
+    vllm_cfg = generation_config.get("vllm_cfg") or {}
+    if isinstance(vllm_cfg, Mapping) and vllm_cfg.get("video") is not None:
+        raise ValueError(
+            "Nemotron4 native video capture uses vLLM's built-in video backend "
+            "(policy.generation.vllm_kwargs.media_io_kwargs.video) instead of "
+            "policy.generation.vllm_cfg.video, which is for Nemotron Omni TorchCodec sampling"
+        )
+
+    data_default = (getattr(master_config, "data", None) or {}).get("default") or {}
+    if (
+        isinstance(data_default, Mapping)
+        and data_default.get("video_sampling_style") is not None
+    ):
+        raise ValueError(
+            "Nemotron4 native video capture lets vLLM decode and sample video frames; "
+            "leave data.default.video_sampling_style unset"
+        )
+
+    megatron_cfg = policy_config.get("megatron_cfg") or {}
+    if isinstance(megatron_cfg, Mapping):
+        model_overrides = megatron_cfg.get("model_overrides")
+        if isinstance(model_overrides, Mapping):
+            check_no_video_temporal_compression_model_overrides(model_overrides)
+
+    policy_hf_overrides = policy_config.get("hf_config_overrides")
+    if (
+        isinstance(policy_hf_overrides, Mapping)
+        and "video_temporal_patch_size" in policy_hf_overrides
+    ):
+        raise ValueError(
+            "policy.hf_config_overrides cannot carry video_temporal_patch_size "
+            "(transformers drops undeclared keys on the learner while merging them "
+            "into vLLM). Set learner T via "
+            f"{VIDEO_TEMPORAL_COMPRESSION_KEY}.temporal_patch_size and vLLM T via "
+            "policy.generation.vllm_kwargs.hf_overrides.video_temporal_patch_size."
+        )
+
+    vllm_kwargs = generation_config.get("vllm_kwargs") or {}
+    hf_overrides = (
+        vllm_kwargs.get("hf_overrides") if isinstance(vllm_kwargs, Mapping) else None
+    )
+    hf_override_t: int | None = None
+    if (
+        isinstance(hf_overrides, Mapping)
+        and hf_overrides.get("video_temporal_patch_size") is not None
+    ):
+        raw_hf_t = hf_overrides["video_temporal_patch_size"]
+        if type(raw_hf_t) is not int or raw_hf_t not in (1, 2):
+            raise ValueError(
+                "policy.generation.vllm_kwargs.hf_overrides.video_temporal_patch_size "
+                f"must be 1 or 2, got {raw_hf_t!r}"
+            )
+        hf_override_t = raw_hf_t
+
+    media_io_kwargs = (
+        vllm_kwargs.get("media_io_kwargs") if isinstance(vllm_kwargs, Mapping) else None
+    )
+    media_io_video = (
+        media_io_kwargs.get("video") if isinstance(media_io_kwargs, Mapping) else None
+    )
+    loader_t: int | None = None
+    if (
+        isinstance(media_io_video, Mapping)
+        and media_io_video.get("video_backend") == "nemotron4_prepared"
+    ):
+        loader_t = media_io_video.get("temporal_patch_size")
+        if type(loader_t) is not int or loader_t not in (1, 2):
+            raise ValueError("nemotron4_prepared requires temporal_patch_size=1 or 2")
+        multiple = media_io_video.get("frame_count_multiple", 2)
+        maximum = media_io_video.get("max_frames")
+        if (
+            type(multiple) is not int
+            or multiple < loader_t
+            or multiple % loader_t
+            or type(maximum) is not int
+            or maximum < multiple
+            or maximum % multiple
+        ):
+            raise ValueError(
+                "nemotron4_prepared requires bounded max_frames and "
+                "frame_count_multiple divisible by temporal_patch_size"
+            )
+        if (
+            media_io_video.get("fps") != -1
+            or type(media_io_video.get("min_frames")) is not int
+            or media_io_video["min_frames"] != 1
+        ):
+            raise ValueError(
+                "nemotron4_prepared requires fps=-1 and min_frames=1; "
+                "the tool selects observation frames"
+            )
+    if (
+        isinstance(media_io_video, Mapping)
+        and media_io_video.get("video_backend") == "nemotron4_t2"
+    ):
+        raw_loader_t = media_io_video.get("temporal_patch_size", 2)
+        if type(raw_loader_t) is not int or raw_loader_t != 2:
+            raise ValueError(
+                "policy.generation.vllm_kwargs.media_io_kwargs.video with "
+                "video_backend='nemotron4_t2' requires temporal_patch_size=2, "
+                f"got {raw_loader_t!r}"
+            )
+        loader_t = raw_loader_t
+
+    checkpointing_pretrained = master_config.checkpointing.pretrained_checkpoint
+    effective_policy: Mapping[str, Any] = (
+        {**policy_config, "pretrained_checkpoint": checkpointing_pretrained}
+        if checkpointing_pretrained is not None
+        and policy_config.get("pretrained_checkpoint") != checkpointing_pretrained
+        else policy_config
+    )
+    learner_t = _policy_video_temporal_patch_size(effective_policy)
+    vllm_model_name = generation_config.get("model_name") or policy_config["model_name"]
+    vllm_t = (
+        hf_override_t
+        if hf_override_t is not None
+        else _hf_config_video_temporal_patch_size(vllm_model_name)
+    )
+    if learner_t != vllm_t:
+        raise ValueError(
+            f"The NM4 learner vision encoder uses video_temporal_patch_size={learner_t}, "
+            f"which disagrees with vLLM generation video_temporal_patch_size={vllm_t}. "
+            f"Set {VIDEO_TEMPORAL_COMPRESSION_KEY}.temporal_patch_size and "
+            "policy.generation.vllm_kwargs.hf_overrides.video_temporal_patch_size "
+            "to the same value when overriding the checkpoint's T."
+        )
+    if loader_t is not None and loader_t != vllm_t:
+        raise ValueError(
+            f"vLLM generation uses video_temporal_patch_size={vllm_t}, which disagrees "
+            "with policy.generation.vllm_kwargs.media_io_kwargs.video."
+            f"temporal_patch_size={loader_t}"
+        )
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
@@ -1334,13 +1495,15 @@ def setup_single_controller(
             rollout_checkpoint_cfg.snapshot_attempt_interval_s is None
             and not rollout_checkpoint_cfg.snapshot_on_trainer_checkpoint
             and master_config.checkpointing.checkpoint_must_save_by is None
+            and master_config.checkpointing.max_steps_per_job is None
         ):
             raise ValueError(
                 f"rollout_recovery.target_level={recovery_target!r} would never save "
                 "environment state: set "
                 "rollout_checkpointing.snapshot_on_trainer_checkpoint=true, "
                 "rollout_checkpointing.snapshot_attempt_interval_s, or "
-                "checkpointing.checkpoint_must_save_by"
+                "checkpointing.checkpoint_must_save_by, or "
+                "checkpointing.max_steps_per_job"
             )
         if not master_config.token_capture.enabled:
             raise ValueError(
@@ -1482,6 +1645,10 @@ def setup_single_controller(
             # The vLLM worker captures Pixtral images, but no learner reads that
             # captured layout yet.
             raise ValueError("Pixtral (Mistral3) media capture has no learner yet")
+        if media_family == "nemotron4":
+            _validate_nemotron4_video_capture_config(
+                master_config, policy_config, cast(VllmConfig, generation_config)
+            )
         if not policy_config["megatron_cfg"]["enabled"]:
             raise ValueError(
                 "Media token capture currently requires the Megatron learner"
@@ -1718,6 +1885,9 @@ def setup_single_controller(
         save_state.current_epoch = resolved_snapshot.manifest.current_epoch
         save_state.sampler_dispatch_index = (
             resolved_snapshot.manifest.sampler_dispatch_index
+        )
+        save_state.sampler_empty_assembly_admission_credits = (
+            resolved_snapshot.manifest.sampler_empty_assembly_admission_credits
         )
         if resolved_snapshot.manifest.next_nemo_gym_task_index is not None:
             save_state.next_nemo_gym_task_index = (

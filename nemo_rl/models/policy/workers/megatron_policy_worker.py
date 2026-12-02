@@ -936,7 +936,14 @@ class MegatronPolicyWorkerImpl(
                 config = module.config
                 if (
                     not isinstance(module, TopKRouter)
-                    or module.routing_type in ("sinkhorn", "quantile_balancing")
+                    or module.routing_type == "sinkhorn"
+                    or (
+                        module.routing_type == "quantile_balancing"
+                        and not (
+                            module.frozen_expert_bias
+                            and module.qb_estimation_scope == "global_batch"
+                        )
+                    )
                     or config.moe_expert_capacity_factor is not None
                     or config.moe_expert_rank_capacity_factor is not None
                     or config.moe_pad_experts_for_cuda_graph_inference
@@ -2396,6 +2403,19 @@ class MegatronPolicyWorkerImpl(
                 state["global_valid_seqs"] = torch.zeros_like(state["local_valid_seqs"])
                 state["global_valid_toks"] = torch.zeros_like(state["local_valid_toks"])
             self._train_step_state = state
+            # Momentum/variance are used by optimizer.step(), not backward.
+            # Keep already-configured optimizer offload effective while BF16
+            # MIMO streaming accumulates gradients, including after resume.
+            if (
+                state["mimo_streaming"]
+                and self.cfg.get("precision") == "bfloat16"
+                and self.offload_optimizer_for_refit
+                and not self.optimizer_cpu_offload
+                and not self._keep_train_memory_on_gpu
+                and not (self.fp8_cfg and self.fp8_cfg.get("enabled", False))
+            ):
+                self.move_optimizer("cpu")
+                state["optimizer_state_cpu_parked"] = True
             return
 
         self.model.zero_grad_buffer()
@@ -3181,6 +3201,9 @@ class MegatronPolicyWorkerImpl(
                         eval_mode=False,
                     )
             opt_started = time.monotonic()
+            if state.get("optimizer_state_cpu_parked", False):
+                self.move_optimizer("cuda")
+                state["optimizer_state_cpu_parked"] = False
             update_successful, grad_norm, _ = self.optimizer.step()
             self._add_step_phase("finish_opt", time.monotonic() - opt_started)
 
@@ -3794,6 +3817,15 @@ class MegatronPolicyWorkerImpl(
                 f"tower's patch_dim, which {type(provider).__name__} does not "
                 "carry."
             )
+        provider_temporal_patch_size = getattr(
+            provider, "video_temporal_patch_size", None
+        )
+        temporal_patch_size = (
+            int(provider_temporal_patch_size)
+            if type(provider_temporal_patch_size) is int
+            and provider_temporal_patch_size > 0
+            else mimo_config.encoder_media_split_temporal_patch_size
+        )
         # image_token_id is deliberately left unresolved here. Only GRPO splits
         # media through this worker -- it is the one caller that passes
         # split_encoder_media=True -- while SFT arrives with the Energon task
@@ -3805,7 +3837,7 @@ class MegatronPolicyWorkerImpl(
         return EncoderMediaSplit(
             shard=shard,
             patch_dim=int(patch_dim),
-            temporal_patch_size=mimo_config.encoder_media_split_temporal_patch_size,
+            temporal_patch_size=temporal_patch_size,
             frame_weight=mimo_config.encoder_media_split_frame_weight,
         )
 
@@ -6645,12 +6677,15 @@ class MegatronPolicyWorkerImpl(
         # teacher payload with it on every microbatch.
         self._stage_opd_full_teacher_lm_head_for_training()
 
-        # Training expects optimizer state on CUDA. Keep this unconditional rather
-        # than trying to mirror every path that may have offloaded it to CPU.
+        # Split MIMO accumulation does not consume momentum/variance. Its
+        # finish path restores parked state immediately before optimizer.step().
         if (
             hasattr(self, "optimizer")
             and self.optimizer is not None
             and not self.optimizer_cpu_offload
+            and not (self._train_step_state or {}).get(
+                "optimizer_state_cpu_parked", False
+            )
         ):
             self.move_optimizer("cuda")
 

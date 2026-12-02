@@ -684,6 +684,7 @@ class _NemotronVisualProcessorAdapter:
         video_min_num_frames: int = 8,
         video_max_num_frames: int = 32,
         video_default_fps: int = 2,
+        video_frame_count_multiple: int | None = None,
         video_frame_temporal_jitter: bool = False,
         video_aug_scale_frames_up: int | None = None,
         video_aug_scale_resolution_up: int | None = None,
@@ -704,17 +705,42 @@ class _NemotronVisualProcessorAdapter:
             raise ValueError("patch_dim must be greater than zero.")
         if temporal_patch_size <= 0:
             raise ValueError("temporal_patch_size must be greater than zero.")
-        if video_min_num_frames < temporal_patch_size:
+        frame_count_multiple = (
+            temporal_patch_size
+            if video_frame_count_multiple is None
+            else video_frame_count_multiple
+        )
+        if (
+            type(frame_count_multiple) is not int
+            or frame_count_multiple < temporal_patch_size
+            or frame_count_multiple % temporal_patch_size != 0
+        ):
+            raise ValueError(
+                "video_frame_count_multiple must be an integer >= "
+                f"temporal_patch_size ({temporal_patch_size}) and divisible by it; "
+                f"got {video_frame_count_multiple!r}."
+            )
+        if video_min_num_frames < frame_count_multiple:
             raise ValueError(
                 "video_min_num_frames must be at least temporal_patch_size."
+                if frame_count_multiple == temporal_patch_size
+                else (
+                    "video_min_num_frames must be at least "
+                    f"video_frame_count_multiple ({frame_count_multiple})."
+                )
             )
         if video_max_num_frames < video_min_num_frames:
             raise ValueError(
                 "video_max_num_frames must be at least video_min_num_frames."
             )
-        if video_max_num_frames % temporal_patch_size:
+        if video_max_num_frames % frame_count_multiple:
             raise ValueError(
                 "video_max_num_frames must be divisible by temporal_patch_size."
+                if frame_count_multiple == temporal_patch_size
+                else (
+                    "video_max_num_frames must be divisible by "
+                    f"video_frame_count_multiple ({frame_count_multiple})."
+                )
             )
         if video_default_fps <= 0:
             raise ValueError("video_default_fps must be greater than zero.")
@@ -878,6 +904,7 @@ class _NemotronVisualProcessorAdapter:
         self.video_min_num_frames = video_min_num_frames
         self.video_max_num_frames = video_max_num_frames
         self.video_default_fps = video_default_fps
+        self.video_frame_count_multiple = frame_count_multiple
         self.video_frame_temporal_jitter = video_frame_temporal_jitter
         self.video_aug_scale_frames_up = video_aug_scale_frames_up
         self.video_aug_scale_resolution_up = video_aug_scale_resolution_up
@@ -930,6 +957,10 @@ class _NemotronVisualProcessorAdapter:
             fingerprint_data["visual_geometry"] = visual_geometry
         if self._dynamic_image_budget is not None:
             fingerprint_data["dynamic_image_budget"] = self._dynamic_image_budget
+        if self.video_frame_count_multiple != temporal_patch_size:
+            fingerprint_data["video_frame_count_multiple"] = (
+                self.video_frame_count_multiple
+            )
         encoded = json.dumps(fingerprint_data, sort_keys=True, default=str).encode()
         self._fingerprint = hashlib.sha256(encoded).hexdigest()
 
@@ -941,7 +972,9 @@ class _NemotronVisualProcessorAdapter:
         """Provide the generic adapter method as the lazy pre-encode operation."""
         return self.preencode(sample)
 
-    def _select_video_frames(self, ref: MediaRef) -> _VideoSelection:
+    def _select_video_frames(
+        self, ref: MediaRef, *, data_augment: bool | None = None
+    ) -> _VideoSelection:
         """Select frame timestamps with the Megatron reference algorithm."""
         duration = _required_metadata_float(ref, "video_duration")
         num_source_frames = _required_metadata_int(ref, "video_num_frames")
@@ -959,17 +992,21 @@ class _NemotronVisualProcessorAdapter:
                 f"Nemotron video clip duration must be positive; got {duration}."
             )
 
-        scale_values = [1.0]
-        if self.video_aug_scale_frames_up is not None:
-            scale_values.extend(
-                float(value) for value in range(2, self.video_aug_scale_frames_up + 1)
-            )
-        if self.video_aug_scale_resolution_up is not None:
-            scale_values.extend(
-                1.0 / value
-                for value in range(2, self.video_aug_scale_resolution_up + 1)
-            )
-        aug_scale_frames_up = random.choice(scale_values)
+        if data_augment is False:
+            aug_scale_frames_up = 1.0
+        else:
+            scale_values = [1.0]
+            if self.video_aug_scale_frames_up is not None:
+                scale_values.extend(
+                    float(value)
+                    for value in range(2, self.video_aug_scale_frames_up + 1)
+                )
+            if self.video_aug_scale_resolution_up is not None:
+                scale_values.extend(
+                    1.0 / value
+                    for value in range(2, self.video_aug_scale_resolution_up + 1)
+                )
+            aug_scale_frames_up = random.choice(scale_values)
 
         if num_source_frames < self.video_min_num_frames:
             # The cap counts padded frames: the same rule as the vLLM nemotron4_t2
@@ -994,31 +1031,29 @@ class _NemotronVisualProcessorAdapter:
             sample_num_frames = min(
                 max(int(effective_fps * duration), self.video_min_num_frames),
                 effective_max_num_frames,
+                num_source_frames,
             )
 
-        if sample_num_frames % self.temporal_patch_size:
-            rounded_down = (
-                sample_num_frames // self.temporal_patch_size
-            ) * self.temporal_patch_size
-            rounded_up = rounded_down + self.temporal_patch_size
+        frame_multiple = self.video_frame_count_multiple
+        if sample_num_frames % frame_multiple:
+            rounded_down = (sample_num_frames // frame_multiple) * frame_multiple
+            rounded_up = rounded_down + frame_multiple
             if (
                 rounded_up <= num_source_frames
                 and rounded_up <= effective_max_num_frames
             ):
                 sample_num_frames = rounded_up
             else:
-                sample_num_frames = max(self.temporal_patch_size, rounded_down)
-        if sample_num_frames % self.temporal_patch_size:
+                sample_num_frames = max(frame_multiple, rounded_down)
+        if sample_num_frames % frame_multiple:
             raise ValueError(
                 f"Sampled video frame count {sample_num_frames} is not divisible "
-                f"by temporal_patch_size={self.temporal_patch_size}."
+                f"by video_frame_count_multiple={frame_multiple}."
             )
-        if not (
-            self.temporal_patch_size <= sample_num_frames <= effective_max_num_frames
-        ):
+        if not (frame_multiple <= sample_num_frames <= effective_max_num_frames):
             raise ValueError(
                 f"Sampled video frame count {sample_num_frames} is outside "
-                f"[{self.temporal_patch_size}, {effective_max_num_frames}]."
+                f"[{frame_multiple}, {effective_max_num_frames}]."
             )
 
         segment_size = float(duration - 1) / sample_num_frames
@@ -1031,7 +1066,7 @@ class _NemotronVisualProcessorAdapter:
                 torch.rand(len(timestamps), dtype=torch.float32) * (jitter_size * 2)
                 - jitter_size
             )
-            timestamps = torch.clamp(timestamps, 0, duration)
+        timestamps = torch.clamp(timestamps, 0, duration)
         timestamps += clip_start
         return _VideoSelection(
             timestamps=tuple(float(value) for value in timestamps.tolist()),
@@ -1047,6 +1082,8 @@ class _NemotronVisualProcessorAdapter:
         allow_large_videos = self.allow_large_videos or bool(
             sample.__subflavors__.get("allow_large_videos", False)
         )
+        raw_data_augment = sample.__subflavors__.get("data_augment")
+        data_augment = None if raw_data_augment is None else bool(raw_data_augment)
         for media_index, ref in enumerate(sample.media):
             if ref.modality != "video":
                 continue
@@ -1058,7 +1095,9 @@ class _NemotronVisualProcessorAdapter:
             )
             if not allow_large_videos and clip_duration > 600:
                 raise ValueError(f"Video is too large: {ref.value}")
-            selections[media_index] = self._select_video_frames(ref)
+            selections[media_index] = self._select_video_frames(
+                ref, data_augment=data_augment
+            )
         return selections
 
     def _plan_hf_visual_occurrences(

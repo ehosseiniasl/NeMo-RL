@@ -3332,12 +3332,13 @@ def test_router_replay_prefix_resume_keeps_the_parent_boundary_route() -> None:
     )
     assert resolved.routed_experts.flatten().tolist() == [4, 5, 6, 7, -1]
 
-    # Current-policy routes for positions 0..7 plus the unrouted final token.
+    # The engine returns this call's delta, beginning at parent position 2,
+    # through the generated tail and its unrouted final token.
     staged, attachments = _finish_with_routes(
         resumed,
         resumed_request,
         [25],
-        _routes(90, 91, 92, 93, 94, 95, 96, 97, 0),
+        _routes(92, 93, 94, 95, 96, 97, 0),
     )
     # Parent boundary (position 2) and the generated tail come from this
     # call; the restored prefix keeps the routes it was sampled under.
@@ -4129,6 +4130,42 @@ def test_nemotron4_capture_setup_uses_processor_ids_and_geometry(
         image_end_token_id=103,
     )
     processor.tokenizer.encode.assert_not_called()
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+def test_nemotron4_capture_setup_reads_video_temporal_patch_size(
+    monkeypatch: pytest.MonkeyPatch,
+    nemotron4_capture_worker: tuple[VllmAsyncGenerationWorkerImpl, SimpleNamespace],
+    temporal_patch_size: int,
+) -> None:
+    from vllm.model_executor.models.nemotron4_vl import Nemotron4ProcessingInfo
+
+    worker, _ = nemotron4_capture_worker
+    monkeypatch.setattr(
+        Nemotron4ProcessingInfo,
+        "get_hf_config",
+        lambda self: SimpleNamespace(
+            model_type="nemotron4",
+            video_temporal_patch_size=temporal_patch_size,
+            separate_video_embedder=True,
+        ),
+    )
+    spec = asyncio.run(
+        worker.setup_token_capture(
+            {},
+            staging_partition="staging",
+            capture_media=True,
+            media_family="nemotron4",
+        )
+    )
+    assert spec == MediaColumnSpec(pixel_dtype=torch.bfloat16, patch_size=14)
+    assert worker._capture_nemotron4 == Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=102,
+        image_end_token_id=103,
+        temporal_patch_size=temporal_patch_size,
+    )
 
 
 @pytest.mark.vllm

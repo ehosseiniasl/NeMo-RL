@@ -33,6 +33,7 @@ from typing import (
     Mapping,
     NotRequired,
     Optional,
+    Self,
     TypedDict,
     Union,
 )
@@ -40,7 +41,7 @@ from typing import (
 import numpy as np
 import torch
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from nemo_rl.telemetry.instrumentation import (
     checkpoint_finalize_span,
@@ -228,6 +229,9 @@ class CheckpointingConfig(BaseModel, extra="allow"):
             Requires ft_keep_latest_k to control how many of these are retained.
         checkpoint_must_save_by (Optional[str]): Deadline in DD:HH:MM:SS, measured from job start,
             by which a checkpoint is saved. None disables it.
+        max_steps_per_job (Optional[int]): Positive number of completed SingleController
+            steps before saving resumable state and ending this job. None disables the
+            per-job limit; the global training and scheduler horizons are unchanged.
         pretrained_checkpoint (Optional[PretrainedCheckpointConfig]): Megatron checkpoint overriding
             policy.pretrained_checkpoint for the initial weights. None leaves the policy setting
             unchanged; model_name supplies the weights when neither setting specifies a checkpoint.
@@ -252,10 +256,19 @@ class CheckpointingConfig(BaseModel, extra="allow"):
     ft_keep_latest_k: Optional[int] = None
     ft_save_period: Optional[int] = None
     checkpoint_must_save_by: Optional[str] = None
+    max_steps_per_job: int | None = Field(default=None, gt=0, strict=True)
     pretrained_checkpoint: Optional[PretrainedCheckpointConfig] = None
     save_optimizer: bool = True
     save_data_plane: bool = False
     load_replay_buffer: bool = True
+
+    @model_validator(mode="after")
+    def _require_checkpointing_for_job_budget(self) -> Self:
+        if self.max_steps_per_job is not None and not self.enabled:
+            raise ValueError(
+                "checkpointing.max_steps_per_job requires checkpointing.enabled=true"
+            )
+        return self
 
 
 _AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(

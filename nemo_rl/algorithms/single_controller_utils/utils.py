@@ -198,9 +198,9 @@ class RejectedGroup:
     in the same mutation cut that cleaned the group up (None when the step was
     credited short instead), ``target_step`` the step it was reserved for, and
     ``lineage_group_id`` its ledger reservation when rollout recovery is enabled.
-    ``reward_observations`` are the valid rows' rewards and ``zero_variance``
-    whether the rows that vote carried no signal; the pump still tallies both
-    into the step's reward metrics.
+    ``reward_observations`` retain valid rows' rewards and ``zero_variance``
+    whether the rows that vote carried no signal. Quality rejections contribute
+    those diagnostics; structural drops do not contribute reward tallies.
     """
 
     replacement: Optional[DatumSpec]
@@ -208,6 +208,13 @@ class RejectedGroup:
     target_step: Optional[int]
     reward_observations: list[FinalizedReward]
     zero_variance: bool
+
+
+@dataclass(frozen=True)
+class FinalizerDroppedGroup(RejectedGroup):
+    """A known structural finalizer drop whose cleanup and replacement are settled."""
+
+    drop_reason: str
 
 
 @dataclass(frozen=True)
@@ -228,8 +235,7 @@ class ZeroVarianceGroup(RejectedGroup):
 
 
 type FinalizeOutcome = FinalizedGroup | RejectedGroup | None
-"""What ``_finalize_with_actor`` returns: the group committed, a group the controller
-rejected, or ``None`` when the finalizer dropped it as a structural outcome."""
+"""A committed group, a rejection with settled recovery, or no commit result."""
 
 
 def reduce_advantage_pump_metrics(

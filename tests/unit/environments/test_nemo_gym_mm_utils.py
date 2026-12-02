@@ -12,14 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import contextlib
+import io
+import struct
+import zlib
 from copy import deepcopy
+from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pytest
-from PIL import Image
+from PIL import (
+    Image,
+    ImageCms,
+    ImageFile,
+    ImageOps,
+    UnidentifiedImageError,
+    WebPImagePlugin,
+)
 
 from nemo_rl.data.multimodal_utils import (
     extract_input_media_sources_from_responses_messages,
     image_to_data_url,
+    resolve_to_image,
 )
 from nemo_rl.environments.nemo_gym_multimodal import (
     _extract_input_images_from_message,
@@ -27,6 +43,7 @@ from nemo_rl.environments.nemo_gym_multimodal import (
     _has_image_before_first_trainable_output,
     _index_per_turn_images,
     _initial_image_request_url,
+    _initial_video_request_url,
     _inject_vllm_mm_processor_kwargs,
     _make_overlength_filtered_video_example,
     _remove_vllm_mm_processor_kwargs,
@@ -427,3 +444,476 @@ def test_initial_image_request_url_sends_only_plain_rgb_pngs_as_file_urls(tmp_pa
     ]
     assert urls[0] == plain.resolve().as_uri()
     assert all(url.startswith("data:image/") for url in urls[1:])
+
+
+def _make_png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _inject_png_chunk_after_ihdr(
+    png_bytes: bytes, chunk_type: bytes, data: bytes
+) -> bytes:
+    # 8-byte PNG signature + 25-byte IHDR chunk (4 len + 4 type + 13 body + 4 CRC).
+    return png_bytes[:33] + _make_png_chunk(chunk_type, data) + png_bytes[33:]
+
+
+def _inject_png_chunk_before_iend(
+    png_bytes: bytes, chunk_type: bytes, data: bytes
+) -> bytes:
+    # Trailing IEND chunk is always 12 bytes (len=0 + b"IEND" + 4-byte CRC).
+    assert png_bytes[-12:] == _make_png_chunk(b"IEND", b"")
+    return png_bytes[:-12] + _make_png_chunk(chunk_type, data) + png_bytes[-12:]
+
+
+def _vllm_equivalent_image_decode(url_or_path: str | Path) -> Image.Image:
+    """Mirror vLLM's ImageMediaIO.load_file / load_base64 decode pipeline."""
+    if isinstance(url_or_path, Path):
+        data = url_or_path.read_bytes()
+    elif url_or_path.startswith("data:"):
+        _, encoded = url_or_path.split(",", 1)
+        data = base64.b64decode(encoded)
+    elif url_or_path.startswith("file://"):
+        data = Path(url_or_path.removeprefix("file://")).read_bytes()
+    else:
+        data = Path(url_or_path).read_bytes()
+    image = Image.open(io.BytesIO(data))
+    with contextlib.suppress(Exception):
+        transposed = ImageOps.exif_transpose(image)
+        if transposed is not None:
+            image = transposed
+    image.load()
+    has_transparency = image.mode in ("RGBA", "LA", "PA") or "transparency" in getattr(
+        image, "info", {}
+    )
+    if has_transparency:
+        if image.mode != "RGBA":
+            image = image.convert("RGBA")
+        composited = Image.new("RGB", image.size, (255, 255, 255))
+        composited.paste(image, mask=image.split()[3])
+        return composited
+    if image.mode == "RGB":
+        return image
+    return image.convert("RGB")
+
+
+def test_initial_image_request_url_passes_through_allowlisted_file_urls(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    sibling = tmp_path / "root_evil"
+    root.mkdir()
+    sibling.mkdir()
+
+    jpg = root / "frame_0001.jpg"
+    jpeg = root / "frame_0002.JPEG"
+    png = root / "sub" / "frame_0003.png"
+    png.parent.mkdir()
+    webp = root / "frame_0004.webp"
+    outside = tmp_path / "outside.jpg"
+    sibling_img = sibling / "sneaky.jpg"
+    escaped = root / "has #.jpg"
+    symlink_outside = root / "escape.jpg"
+    symlink_inside = root / "alias.jpg"
+    symlink_outside.symlink_to(outside)
+    symlink_inside.symlink_to(jpg)
+    for path in (jpg, jpeg, png, webp, outside, sibling_img, escaped):
+        Image.new("RGB", (4, 6), color=(10, 20, 30)).save(path)
+
+    # Allowlisted valid RGB file:// images must only read headers — never decode
+    # pixels or re-encode to base64.
+    for target, attr in (
+        (ImageFile.ImageFile, "load"),
+        (WebPImagePlugin.WebPImageFile, "load"),
+    ):
+        monkeypatch.setattr(
+            target,
+            attr,
+            lambda *args, **kwargs: pytest.fail(
+                "allowlisted file:// image URL must not decode pixels"
+            ),
+        )
+    monkeypatch.setattr(
+        "nemo_rl.environments.nemo_gym_multimodal.resolve_to_image",
+        lambda *args, **kwargs: pytest.fail(
+            "allowlisted file:// image URL must not call resolve_to_image"
+        ),
+    )
+    monkeypatch.setattr(
+        "nemo_rl.environments.nemo_gym_multimodal.image_to_data_url",
+        lambda *args, **kwargs: pytest.fail(
+            "allowlisted file:// image URL must not base64-encode"
+        ),
+    )
+    for path in (jpg, jpeg, png, webp):
+        assert (
+            _initial_image_request_url(
+                "file://" + str(path), allowed_local_media_path=str(root)
+            )
+            == path.resolve().as_uri()
+        )
+    assert (
+        _initial_image_request_url(
+            "file://" + str(symlink_inside), allowed_local_media_path=str(root)
+        )
+        == jpg.resolve().as_uri()
+    )
+    assert (
+        _initial_image_request_url(
+            "https://example.com/frame.jpg", allowed_local_media_path=str(root)
+        )
+        == "https://example.com/frame.jpg"
+    )
+    assert (
+        _initial_image_request_url(
+            "data:image/png;base64,AA", allowed_local_media_path=str(root)
+        )
+        == "data:image/png;base64,AA"
+    )
+
+    monkeypatch.undo()
+
+    # Out-of-root, symlink escape, sibling-prefix, escaped, or unconfigured
+    # allowlist fall back to base64 inlining.
+    fallback_cases = [
+        ("file://" + str(outside), str(root)),
+        ("file://" + str(sibling_img), str(root)),
+        ("file://" + str(symlink_outside), str(root)),
+        ("file://" + str(escaped), str(root)),
+        (escaped.resolve().as_uri(), str(root)),
+        ("file://" + str(jpg), None),
+        ("file://" + str(jpg), ""),
+    ]
+    for source, allowlist in fallback_cases:
+        result = _initial_image_request_url(source, allowed_local_media_path=allowlist)
+        assert result.startswith("data:image/"), (source, allowlist)
+
+    with pytest.raises(FileNotFoundError):
+        _initial_image_request_url(
+            "file://" + str(root / "missing.jpg"),
+            allowed_local_media_path=str(root),
+        )
+
+
+def test_initial_image_request_url_validates_file_url_headers_and_falls_back(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+
+    arr = np.arange(8 * 12 * 3, dtype=np.uint8).reshape(8, 12, 3)
+    rgb = Image.fromarray(arr, mode="RGB")
+
+    # Unsupported extension with valid image -> driver normalizes to data URL.
+    bmp = root / "valid.bmp"
+    rgb.save(bmp, format="BMP")
+
+    # Extension / container format mismatch -> driver normalizes to data URL.
+    base_png_path = root / "base.png"
+    rgb.save(base_png_path, format="PNG")
+    base_png_bytes = base_png_path.read_bytes()
+    png_named_jpg = root / "actually_png.jpg"
+    png_named_jpg.write_bytes(base_png_bytes)
+
+    # Non-RGB modes and RGB PNG with tRNS transparency -> driver normalizes.
+    rgba_png = root / "rgba.png"
+    Image.new("RGBA", (8, 8), color=(10, 20, 30, 128)).save(rgba_png, format="PNG")
+    rgba_webp = root / "rgba.webp"
+    Image.new("RGBA", (8, 8), color=(10, 20, 30, 128)).save(rgba_webp, format="WEBP")
+    cmyk_jpg = root / "cmyk.jpg"
+    Image.new("CMYK", (8, 8), color=(10, 20, 30, 40)).save(cmyk_jpg, format="JPEG")
+    gray_jpg = root / "gray.jpg"
+    Image.new("L", (8, 8), color=128).save(gray_jpg, format="JPEG")
+    rgb_trns_png = root / "rgb_trns.png"
+    rgb_trns_png.write_bytes(
+        _inject_png_chunk_after_ihdr(
+            base_png_bytes, b"tRNS", struct.pack(">HHH", 0, 1, 2)
+        )
+    )
+
+    # EXIF and XMP orientation != 1 -> driver normalizes.
+    exif6 = Image.Exif()
+    exif6[0x0112] = 6
+    exif6_jpg = root / "exif6.jpg"
+    rgb.save(exif6_jpg, format="JPEG", exif=exif6)
+    exif6_webp = root / "exif6.webp"
+    rgb.save(exif6_webp, format="WEBP", exif=exif6)
+    exif6_png = root / "exif6.png"
+    rgb.save(exif6_png, format="PNG", exif=exif6)
+    exif6_after_idat_png = root / "exif6_after_idat.png"
+    exif6_after_idat_png.write_bytes(
+        _inject_png_chunk_before_iend(base_png_bytes, b"eXIf", exif6.tobytes()[6:])
+    )
+
+    xmp_doc = (
+        b"<x:xmpmeta><rdf:RDF>"
+        b'<rdf:Description tiff:Orientation="6"/>'
+        b"</rdf:RDF></x:xmpmeta>"
+    )
+    base_jpg_path = root / "base.jpg"
+    rgb.save(base_jpg_path, format="JPEG")
+    base_jpg_bytes = base_jpg_path.read_bytes()
+    xmp_payload = b"http://ns.adobe.com/xap/1.0/\x00" + xmp_doc
+    app1_xmp = b"\xff\xe1" + struct.pack(">H", len(xmp_payload) + 2) + xmp_payload
+    xmp6_jpg = root / "xmp6.jpg"
+    xmp6_jpg.write_bytes(base_jpg_bytes[:2] + app1_xmp + base_jpg_bytes[2:])
+    xmp6_webp = root / "xmp6.webp"
+    rgb.save(xmp6_webp, format="WEBP", xmp=xmp_doc)
+    xmp6_after_idat_png = root / "xmp6_after_idat.png"
+    xmp6_after_idat_png.write_bytes(
+        _inject_png_chunk_before_iend(
+            base_png_bytes, b"iTXt", b"XML:com.adobe.xmp\x00\x00\x00\x00\x00" + xmp_doc
+        )
+    )
+
+    # Animated WebP -> driver normalizes.
+    anim_webp = root / "anim.webp"
+    rgb.save(
+        anim_webp,
+        format="WEBP",
+        save_all=True,
+        append_images=[Image.new("RGB", (12, 8), color=(255, 0, 0))],
+    )
+
+    fallback_paths = [
+        bmp,
+        png_named_jpg,
+        rgba_png,
+        rgba_webp,
+        cmyk_jpg,
+        gray_jpg,
+        rgb_trns_png,
+        exif6_jpg,
+        exif6_webp,
+        exif6_png,
+        exif6_after_idat_png,
+        xmp6_jpg,
+        xmp6_webp,
+        xmp6_after_idat_png,
+        anim_webp,
+    ]
+    for path in fallback_paths:
+        url = _initial_image_request_url(
+            "file://" + str(path), allowed_local_media_path=str(root)
+        )
+        assert url.startswith("data:image/png;base64,"), path.name
+
+    # Non-image and corrupt/truncated files must fail up front on the driver
+    # instead of passing through as file:// to vLLM.
+    non_image_txt = root / "notes.txt"
+    non_image_txt.write_text("not an image")
+    corrupt_jpg = root / "corrupt.jpg"
+    corrupt_jpg.write_bytes(b"not a real jpeg")
+    empty_png = root / "empty.png"
+    empty_png.write_bytes(b"")
+
+    rng = np.random.default_rng(7)
+    large_rgb = Image.fromarray(
+        rng.integers(0, 256, size=(128, 128, 3), dtype=np.uint8), mode="RGB"
+    )
+    full_jpg = root / "full.jpg"
+    large_rgb.save(full_jpg, format="JPEG", quality=85)
+    trunc_jpg = root / "trunc.jpg"
+    trunc_jpg.write_bytes(full_jpg.read_bytes()[: len(full_jpg.read_bytes()) // 2])
+
+    full_png = root / "full.png"
+    large_rgb.save(full_png, format="PNG")
+    trunc_png = root / "trunc.png"
+    trunc_png.write_bytes(full_png.read_bytes()[: len(full_png.read_bytes()) // 2])
+
+    full_webp = root / "full.webp"
+    large_rgb.save(full_webp, format="WEBP", quality=85)
+    trunc_webp = root / "trunc.webp"
+    trunc_webp.write_bytes(full_webp.read_bytes()[: len(full_webp.read_bytes()) // 2])
+
+    for bad_path, exc_type in (
+        (non_image_txt, UnidentifiedImageError),
+        (corrupt_jpg, UnidentifiedImageError),
+        (empty_png, UnidentifiedImageError),
+        (trunc_jpg, OSError),
+        (trunc_png, OSError),
+        (trunc_webp, OSError),
+    ):
+        with pytest.raises(exc_type):
+            _initial_image_request_url(
+                "file://" + str(bad_path), allowed_local_media_path=str(root)
+            )
+
+
+def test_initial_image_request_url_file_passthrough_matches_vllm_and_training_decode(
+    tmp_path,
+):
+    root = tmp_path / "root"
+    root.mkdir()
+
+    arr = np.arange(8 * 12 * 3, dtype=np.uint8).reshape(8, 12, 3)
+    rgb = Image.fromarray(arr, mode="RGB")
+    exif1 = Image.Exif()
+    exif1[0x0112] = 1
+    srgb_icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+    passthrough_specs: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("baseline.jpg", {"format": "JPEG", "quality": 90}),
+        ("progressive.jpeg", {"format": "JPEG", "progressive": True}),
+        ("uppercase.JPG", {"format": "JPEG", "exif": exif1}),
+        ("plain.png", {"format": "PNG"}),
+        ("icc.png", {"format": "PNG", "icc_profile": srgb_icc}),
+        ("lossy.webp", {"format": "WEBP", "quality": 90}),
+        ("lossless.webp", {"format": "WEBP", "lossless": True, "exif": exif1}),
+    )
+    passthrough_paths = []
+    for name, save_kwargs in passthrough_specs:
+        path = root / name
+        rgb.save(path, **save_kwargs)
+        passthrough_paths.append(path)
+
+    # PNG with standard non-transforming color/physical chunks also passes through.
+    png_with_chunks = root / "srgb_gama_phys.png"
+    base_png = (root / "plain.png").read_bytes()
+    chunked = _inject_png_chunk_after_ihdr(base_png, b"sRGB", b"\x00")
+    chunked = _inject_png_chunk_after_ihdr(chunked, b"gAMA", struct.pack(">I", 45455))
+    chunked = _inject_png_chunk_after_ihdr(
+        chunked, b"pHYs", struct.pack(">IIB", 2835, 2835, 1)
+    )
+    png_with_chunks.write_bytes(chunked)
+    passthrough_paths.append(png_with_chunks)
+
+    for path in passthrough_paths:
+        url = _initial_image_request_url(
+            "file://" + str(path), allowed_local_media_path=str(root)
+        )
+        assert url == path.resolve().as_uri(), path.name
+        vllm_pixels = np.asarray(_vllm_equivalent_image_decode(url))
+        training_pixels = np.asarray(resolve_to_image("file://" + str(path)))
+        assert np.array_equal(vllm_pixels, training_pixels), path.name
+
+    # Cases where raw vLLM decode diverges from resolve_to_image must fall back
+    # to driver normalization instead of passing through as file://.
+    exif6 = Image.Exif()
+    exif6[0x0112] = 6
+    rotated_jpg = root / "rotated.jpg"
+    rgb.save(rotated_jpg, format="JPEG", exif=exif6)
+    rotated_png = root / "rotated_after_idat.png"
+    rotated_png.write_bytes(
+        _inject_png_chunk_before_iend(base_png, b"eXIf", exif6.tobytes()[6:])
+    )
+    rgba_png = root / "alpha.png"
+    Image.new("RGBA", (8, 8), color=(10, 20, 30, 128)).save(rgba_png, format="PNG")
+    rgba_webp = root / "alpha.webp"
+    Image.new("RGBA", (8, 8), color=(10, 20, 30, 128)).save(rgba_webp, format="WEBP")
+
+    for path in (rotated_jpg, rotated_png, rgba_png, rgba_webp):
+        training_pixels = np.asarray(resolve_to_image("file://" + str(path)))
+        raw_vllm_pixels = np.asarray(_vllm_equivalent_image_decode(path))
+        assert not np.array_equal(raw_vllm_pixels, training_pixels), path.name
+
+        normalized_url = _initial_image_request_url(
+            "file://" + str(path), allowed_local_media_path=str(root)
+        )
+        assert normalized_url.startswith("data:image/png;base64,"), path.name
+        normalized_vllm_pixels = np.asarray(
+            _vllm_equivalent_image_decode(normalized_url)
+        )
+        assert np.array_equal(normalized_vllm_pixels, training_pixels), path.name
+
+    # RGB PNG with tRNS also diverges under vLLM white-background compositing
+    # and must not pass through as file:// (falls back to driver encoding).
+    trns_png = root / "trns.png"
+    trns_png.write_bytes(
+        _inject_png_chunk_after_ihdr(base_png, b"tRNS", struct.pack(">HHH", 0, 1, 2))
+    )
+    assert not np.array_equal(
+        np.asarray(_vllm_equivalent_image_decode(trns_png)),
+        np.asarray(resolve_to_image("file://" + str(trns_png))),
+    )
+    assert _initial_image_request_url(
+        "file://" + str(trns_png), allowed_local_media_path=str(root)
+    ).startswith("data:image/png;base64,")
+
+
+def test_initial_video_request_url_allows_local_videos_under_root(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "root"
+    sibling = tmp_path / "root_evil"
+    root.mkdir()
+    sibling.mkdir()
+
+    mp4 = root / "clip.mp4"
+    nested_mkv = root / "sub" / "clip.mkv"
+    nested_mkv.parent.mkdir()
+    outside = tmp_path / "outside.mp4"
+    sibling_mp4 = sibling / "sneaky.mp4"
+    escaped = root / "has #.mp4"
+    symlink_outside = root / "escape.mp4"
+    symlink_inside = root / "alias.mp4"
+    bad_ext = root / "notes.txt"
+    for path in (mp4, nested_mkv, outside, sibling_mp4, escaped, bad_ext):
+        path.write_bytes(b"toy-video")
+    symlink_outside.symlink_to(outside)
+    symlink_inside.symlink_to(mp4)
+
+    # Allowlisted local videos (plain path or file:// URL) must not base64-encode.
+    monkeypatch.setattr(
+        "nemo_rl.environments.nemo_gym_multimodal.video_path_to_data_url",
+        lambda *args, **kwargs: pytest.fail(
+            "allowlisted local video must not base64-encode"
+        ),
+    )
+    assert (
+        _initial_video_request_url(str(mp4), allowed_local_media_path=str(root))
+        == mp4.resolve().as_uri()
+    )
+    assert (
+        _initial_video_request_url(
+            "file://" + str(mp4), allowed_local_media_path=str(root)
+        )
+        == mp4.resolve().as_uri()
+    )
+    assert (
+        _initial_video_request_url(str(nested_mkv), allowed_local_media_path=str(root))
+        == nested_mkv.resolve().as_uri()
+    )
+    assert (
+        _initial_video_request_url(
+            str(symlink_inside), allowed_local_media_path=str(root)
+        )
+        == mp4.resolve().as_uri()
+    )
+    assert (
+        _initial_video_request_url(
+            "https://example.com/clip.mp4", allowed_local_media_path=str(root)
+        )
+        == "https://example.com/clip.mp4"
+    )
+    assert (
+        _initial_video_request_url(
+            "data:video/mp4;base64,AA", allowed_local_media_path=str(root)
+        )
+        == "data:video/mp4;base64,AA"
+    )
+
+    monkeypatch.undo()
+
+    # Out-of-root, symlink escape, sibling-prefix, escaped, or unconfigured
+    # allowlist fall back to base64 inlining.
+    fallback_cases = [
+        (str(outside), str(root)),
+        ("file://" + str(outside), str(root)),
+        (str(sibling_mp4), str(root)),
+        (str(symlink_outside), str(root)),
+        ("file://" + str(symlink_outside), str(root)),
+        (str(escaped), str(root)),
+        (escaped.resolve().as_uri(), str(root)),
+        (str(mp4), None),
+        ("file://" + str(mp4), None),
+    ]
+    for source, allowlist in fallback_cases:
+        result = _initial_video_request_url(source, allowed_local_media_path=allowlist)
+        assert result.startswith("data:video/mp4;base64,"), (source, allowlist)
+
+    with pytest.raises(ValueError, match="Unsupported video extension"):
+        _initial_video_request_url(str(bad_ext), allowed_local_media_path=str(root))
+
+    with pytest.raises(FileNotFoundError):
+        _initial_video_request_url(
+            str(root / "missing.mp4"), allowed_local_media_path=str(root)
+        )

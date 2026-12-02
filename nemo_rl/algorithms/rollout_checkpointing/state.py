@@ -117,6 +117,7 @@ class CapturedRolloutState:
     recovery_state_build_seconds: float
     recovery_state_serialize_seconds: float
     staging_inventory_seconds: float
+    sampler_empty_assembly_admission_credits: int = 0
 
 
 @dataclass(frozen=True)

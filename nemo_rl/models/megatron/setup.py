@@ -588,6 +588,7 @@ from nemo_rl.models.megatron.nm4_video_temporal_compression import (
     check_mimo_checkpoint_video_temporal_patch_size,
     check_no_video_temporal_compression_model_overrides,
     check_provider_video_temporal_patch_size,
+    enable_homogeneous_native_video,
     resolve_video_temporal_compression,
 )
 from nemo_rl.models.megatron.router_replay import (
@@ -1404,6 +1405,13 @@ def setup_model_config(
         model_cfg.finalize()
 
     model_cfg.__post_init__()
+
+    if (
+        not config["megatron_cfg"].get("mimo")
+        and "nemotron4" in type(model_cfg).__module__
+        and getattr(model_cfg, "video_temporal_patch_size", 1) > 1
+    ):
+        enable_homogeneous_native_video()
 
     # Derive fp8_param_enabled once from the config dict so that load_main_params_from_ckpt
     # and _create_megatron_config both use the same canonical check (fp8 enabled AND fp8_param).
@@ -3442,6 +3450,14 @@ def freeze_moe_router_weights(megatron_model: Any) -> Any:
         for layer in model_module.decoder.modules():
             if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
                 layer.mlp.router.weight.requires_grad = False
+        # Freezing also stops expert-bias updates, MTP routers included: global-batch quantile
+        # balancing would otherwise re-derive the bias from every RL batch (ported from NeMo RL
+        # 75920da209, Run 4; requires_grad=False alone does not stop it).
+        mtp = getattr(model_module, "mtp", None)
+        mtp_modules = mtp.modules() if mtp is not None else ()
+        for module in (*model_module.decoder.modules(), *mtp_modules):
+            if hasattr(module, "frozen_expert_bias"):
+                module.frozen_expert_bias = True
 
     return original_model
 

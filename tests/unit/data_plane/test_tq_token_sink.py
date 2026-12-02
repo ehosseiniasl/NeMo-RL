@@ -230,10 +230,15 @@ def test_media_rows_round_trip_in_a_single_put(tq_client, media_partition):
     _assert_same_tensor(got_video.imgs, video["imgs"])
     _assert_same_tensor(got_video.num_frames, video["num_frames"])
     assert client.gets[-1] == list(MEDIA_TENSOR_COLUMNS.values())
-    # Rows that cannot share one nested column are rejected before the read.
+    # Mixed calls are fetched in homogeneous groups and restored to request order.
     reads = len(client.gets)
-    with pytest.raises(ValueError, match="uniform media_has_frames"):
-        source.fetch_media([fetched[0], fetched[1]])
+    mixed = source.fetch_media([fetched[1], fetched[0]])
+    _assert_same_tensor(mixed[0].imgs, video["imgs"])
+    _assert_same_tensor(mixed[0].num_frames, video["num_frames"])
+    _assert_same_tensor(mixed[1].imgs, still["imgs"])
+    assert mixed[1].num_frames is None
+    assert len(client.gets) == reads + 2
+    reads = len(client.gets)
     with pytest.raises(ValueError, match="media_present=True"):
         source.fetch_media([fetched[2]])
     assert len(client.gets) == reads

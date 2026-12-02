@@ -385,3 +385,138 @@ def test_single_shard_keeps_media_objects_after_a_wire_round_trip():
     )
     for key, value in received.items():
         assert batch[key] is value
+
+
+def _video_rollout_batch(sizes_per_pack, frames_per_pack):
+    batch = _rollout_media_batch(sizes_per_pack)
+    batch["num_frames"] = PackedTensor(
+        [torch.tensor(frames, dtype=torch.int32) for frames in frames_per_pack],
+        dim_to_pack=0,
+    )
+    return batch
+
+
+def test_attach_mimo_media_output_counts_video_tubelets_t1_and_t2():
+    # Four 560x560 frames (40x40 patches -> 400 RADIO tokens per frame/tubelet).
+    sizes = [[560, 560]] * 4
+    batch_t1 = _video_rollout_batch([sizes], [[4]])
+    attach_mimo_media_output_counts(
+        batch_t1, patch_dim=NT4_PATCH_DIM, temporal_patch_size=1
+    )
+    t1 = batch_t1[MIMO_MEDIA_OUTPUT_COUNTS_KEY].tensors[0]
+
+    batch_t2 = _video_rollout_batch([sizes], [[4]])
+    attach_mimo_media_output_counts(
+        batch_t2, patch_dim=NT4_PATCH_DIM, temporal_patch_size=2
+    )
+    t2 = batch_t2[MIMO_MEDIA_OUTPUT_COUNTS_KEY].tensors[0]
+
+    assert t1.tolist() == [400, 400, 400, 400]
+    assert t2.tolist() == [400, 400]
+    assert t1.dtype == torch.int32 and t2.dtype == torch.int32
+
+    # Mixed image (1 frame) + video (4 frames) pack under T=2 -> 1 + 2 = 3 units.
+    mixed_sizes = [[1036, 1036], [560, 560], [560, 560], [560, 560], [560, 560]]
+    mixed_batch = _video_rollout_batch([mixed_sizes], [[1, 4]])
+    attach_mimo_media_output_counts(
+        mixed_batch, patch_dim=NT4_PATCH_DIM, temporal_patch_size=2
+    )
+    assert mixed_batch[MIMO_MEDIA_OUTPUT_COUNTS_KEY].tensors[0].tolist() == [
+        1369,
+        400,
+        400,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sizes", "num_frames", "temporal_patch_size", "match"),
+    [
+        ([[560, 560]] * 3, [3], 2, "not divisible by temporal_patch_size=2"),
+        ([[560, 560]] * 4, [2], 2, "must describe every frame"),
+        ([[560, 560]] * 2, [0, 2], 2, "must be positive"),
+        ([[560, 560]] * 2, [2], 0, "temporal_patch_size must be positive"),
+        ([[14, 14]] * 2, [2], 2, "2x2 RADIO pixel shuffle"),
+    ],
+)
+def test_attach_mimo_media_output_counts_video_rejects_invalid_geometry(
+    sizes, num_frames, temporal_patch_size, match
+):
+    batch = _video_rollout_batch([sizes], [num_frames])
+    with pytest.raises(ValueError, match=match):
+        attach_mimo_media_output_counts(
+            batch,
+            patch_dim=NT4_PATCH_DIM,
+            temporal_patch_size=temporal_patch_size,
+        )
+
+
+def test_attach_mimo_media_output_counts_rejects_non_matching_num_frames():
+    bad_type = _rollout_media_batch([[[560, 560]] * 2])
+    bad_type["num_frames"] = torch.tensor([2], dtype=torch.int32)
+    with pytest.raises(ValueError, match="matching 'num_frames'"):
+        attach_mimo_media_output_counts(
+            bad_type, patch_dim=NT4_PATCH_DIM, temporal_patch_size=2
+        )
+
+    bad_len = _rollout_media_batch([[[560, 560]] * 2, [[560, 560]] * 2])
+    bad_len["num_frames"] = PackedTensor(
+        [torch.tensor([2], dtype=torch.int32)], dim_to_pack=0
+    )
+    with pytest.raises(ValueError, match="matching 'num_frames'"):
+        attach_mimo_media_output_counts(
+            bad_len, patch_dim=NT4_PATCH_DIM, temporal_patch_size=2
+        )
+
+
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+@pytest.mark.parametrize("shard_count", [1, 2])
+def test_apply_encoder_media_split_video_rollout_t1_and_t2(
+    temporal_patch_size: int, shard_count: int
+):
+    # One 8-frame 560x560 video -> 8 units for T=1 (3200 placeholders) or
+    # 4 tubelet units for T=2 (1600 placeholders).
+    num_frames = 8
+    patches_per_frame = (560 // NT4_PATCH_DIM) ** 2
+    outputs_per_unit = patches_per_frame // 4
+    num_units = num_frames // temporal_patch_size
+    full_pixels = torch.arange(
+        num_frames * patches_per_frame * 4, dtype=torch.float32
+    ).reshape(num_frames * patches_per_frame, 4)
+    input_ids = torch.full((1, num_units * outputs_per_unit), 99, dtype=torch.long)
+
+    kept_pixels = []
+    kept_counts = []
+    kept_frames = []
+    for index in range(shard_count):
+        batch = {
+            "pixel_values": PackedTensor([full_pixels.clone()], dim_to_pack=0),
+            "imgs_sizes": PackedTensor(
+                [torch.tensor([[560, 560]] * num_frames, dtype=torch.int32)],
+                dim_to_pack=0,
+            ),
+            "num_frames": PackedTensor(
+                [torch.tensor([num_frames], dtype=torch.int32)], dim_to_pack=0
+            ),
+            "input_ids": input_ids,
+        }
+        apply_encoder_media_split(
+            batch,
+            EncoderMediaSplit(
+                shard=EncoderShard(index=index, count=shard_count),
+                patch_dim=NT4_PATCH_DIM,
+                temporal_patch_size=temporal_patch_size,
+                frame_weight=165,
+                image_token_id=99,
+            ),
+            row_groups=[(0, 1)],
+        )
+        kept_pixels.append(batch["pixel_values"].as_tensor())
+        kept_counts.append(batch[MIMO_MEDIA_OUTPUT_COUNTS_KEY].as_tensor())
+        kept_frames.append(batch["num_frames"].as_tensor())
+
+    assert torch.equal(torch.cat(kept_pixels, dim=0), full_pixels)
+    assert torch.cat(kept_counts, dim=0).tolist() == [outputs_per_unit] * num_units
+    assert sum(int(t.sum()) for t in kept_frames) == num_frames
+    if shard_count == 2:
+        for shard_frames in kept_frames:
+            assert int(shard_frames.sum()) % temporal_patch_size == 0

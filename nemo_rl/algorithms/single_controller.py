@@ -80,6 +80,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    ReadyFirstSampler,
     ReadyFirstSamplerConfig,
     TransactionalAdmissionSampler,
     create_sampler,
@@ -143,6 +144,7 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
 )
 from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
     has_logical_owners,
+    validate_logical_owner_metadata,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
@@ -155,6 +157,7 @@ from nemo_rl.algorithms.single_controller_utils.step_assembly import (
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
+    FinalizerDroppedGroup,
     FinalizeOutcome,
     RejectedGroup,
     ZeroVarianceGroup,
@@ -702,6 +705,10 @@ class SingleControllerActor:
             self._sampler.set_dispatch_index(restored_trainer_version)
         else:
             self._sampler.restore_dispatch_index(restored_dispatch_index)
+            if isinstance(self._sampler, ReadyFirstSampler):
+                self._sampler.restore_empty_assembly_admission_credits(
+                    getattr(actor_args.save_state, "sampler_empty_assembly_admission_credits", 0)
+                )
         if (
             self._master_config.checkpointing.enabled
             and self._sampler.supports_buffer_checkpoint
@@ -826,6 +833,7 @@ class SingleControllerActor:
 
         self._trainer_version: int = restored_trainer_version
         self._train_steps: int = actor_args.save_state.current_step
+        self._restored_start_step: int = actor_args.save_state.current_step
         self._current_epoch: int = actor_args.save_state.current_epoch
         self._step_log_dict: dict[str, list] = {
             "reward_partials": [],
@@ -1467,10 +1475,10 @@ class SingleControllerActor:
     ) -> FinalizeOutcome:
         """Finalize and index one group atomically with respect to TQ saves.
 
-        Returns the committed FinalizedGroup once the group is committed to
-        the replay buffer, or None when the finalizer itself dropped it as a
-        structural outcome (ownership already cleaned up; the caller credits
-        the step short).
+        Return the committed FinalizedGroup, or a typed rejection whose known
+        ownership cleanup and replacement decision share one mutation cut.
+        Structural drops return FinalizerDroppedGroup and use the configured
+        rollout-failure replacement policy without publishing dummy rows.
 
         A group below ``token_capture.min_valid_fraction_per_group``, or with
         dynamic sampling on one whose voting rewards carry no signal, is
@@ -1554,6 +1562,18 @@ class SingleControllerActor:
                         f"  finalize: group {request.group_id} dropped "
                         f"({finalized.drop_reason or 'unspecified reason'})",
                         flush=True,
+                    )
+                    replacement = self._take_replacement(replacements_used)
+                    lineage_group_id, replacement_step = self._substitute_dropped_group(
+                        cut, replacement, target_step
+                    )
+                    rejected = FinalizerDroppedGroup(
+                        replacement=replacement,
+                        lineage_group_id=lineage_group_id,
+                        target_step=replacement_step,
+                        reward_observations=list(finalized.reward_observations),
+                        zero_variance=False,
+                        drop_reason=finalized.drop_reason or "unspecified reason",
                     )
                     committed = False
                 elif finalized.meta is None:
@@ -1731,6 +1751,69 @@ class SingleControllerActor:
             finalized.metrics
         )
         return finalized
+
+    def _validate_empty_forest_assembly(
+        self,
+        metas: list[KVBatchMeta],
+        *,
+        version: int,
+        groups_dispatched: int,
+        logical_owners: set[str],
+        claimed_group_ids: list[str],
+        finalizer_group_ids: set[str],
+    ) -> None:
+        """Require complete Forest owners and exact replay ownership before retirement.
+
+        The advantage stage already checked tensor-level reward, prompt and mask
+        invariants. Recheck the metadata boundary before destructive cleanup so
+        every physical segment, padding row and deferred capture delta we clear
+        belongs to the complete assembly retained by the checkpoint claims.
+        """
+        if (
+            groups_dispatched != self._target_groups_for_step(version)
+            or len(logical_owners)
+            != groups_dispatched * self._algo_cfg.num_generations_per_prompt
+        ):
+            raise ValueError("Forest empty assembly requires complete retained logical groups")
+        groups: set[str] = set()
+        owners: set[str] = set()
+        canonical_rows = {}
+        for meta in metas:
+            layout = validate_logical_owner_metadata(
+                meta, expected_group_size=self._algo_cfg.num_generations_per_prompt
+            )
+            if set(layout) != set(self._group_ids_from_meta(meta)) or groups.intersection(layout):
+                raise ValueError("Forest empty assembly dispatch groups disagree or repeat")
+            groups.update(layout)
+            owners.update(f"{group}_g{slot}" for group, slots in layout.items() for slot in slots)
+            assert meta.tags is not None
+            for sample_id, tag in zip(meta.sample_ids, meta.tags, strict=True):
+                plan = tag.get(ROUTE_PLAN_TAG)
+                if plan is not None:
+                    decode_route_plan(plan)
+                if sample_id in canonical_rows:
+                    raise ValueError("Forest empty assembly repeats a canonical row")
+                canonical_rows[sample_id] = (meta.partition_id, plan)
+        if (
+            len(groups) != groups_dispatched
+            or owners != logical_owners
+            or len(claimed_group_ids) != len(set(claimed_group_ids))
+            or groups != set(claimed_group_ids)
+            or groups != finalizer_group_ids
+        ):
+            raise ValueError("Forest empty assembly must own exactly its complete claimed groups")
+        claimed = self._buffer.training_owned_replay_groups()
+        if {group["group_id"] for group in claimed} != groups:
+            raise ValueError("Forest empty assembly replay claims disagree")
+        claimed_rows = {}
+        for group in claimed:
+            meta = group["meta"]
+            for sample_id, tag in zip(meta.sample_ids, meta.tags or [], strict=True):
+                if sample_id in claimed_rows:
+                    raise ValueError("Forest empty assembly has duplicate claimed canonical rows")
+                claimed_rows[sample_id] = (meta.partition_id, tag.get(ROUTE_PLAN_TAG))
+        if claimed_rows != canonical_rows:
+            raise ValueError("Forest empty assembly canonical or capture-delta ownership changed")
 
     async def _cleanup_consumed_metas_unlocked(
         self, cut: DataPlaneMutationCut, metas: list[KVBatchMeta]
@@ -1955,12 +2038,13 @@ class SingleControllerActor:
                                 self._buffer_capacity.release()
                                 self._step_assembler.credit_shortfall(target_step)
                                 return
-                            self._rollout_manager.record_group_rewards(
-                                target_step,
-                                [row.reward for row in finalized.reward_observations],
-                                replacement_index=replacements + filtered_replacements,
-                                zero_variance=finalized.zero_variance,
-                            )
+                            if not isinstance(finalized, FinalizerDroppedGroup):
+                                self._rollout_manager.record_group_rewards(
+                                    target_step,
+                                    [row.reward for row in finalized.reward_observations],
+                                    replacement_index=replacements + filtered_replacements,
+                                    zero_variance=finalized.zero_variance,
+                                )
                             if not isinstance(finalized, RejectedGroup):
                                 self._rollout_manager.stats.committed += 1
                                 ownership_transferred = True
@@ -1985,12 +2069,17 @@ class SingleControllerActor:
                                     return
                                 filtered_replacements += 1
                             else:
-                                # Too few rollouts verified to be worth training on.
+                                if isinstance(finalized, BelowValidFractionGroup):
+                                    detail = (
+                                        "below min_valid_fraction_per_group "
+                                        f"({finalized.valid_count}/{finalized.total_count} < "
+                                        f"{self._master_config.token_capture.min_valid_fraction_per_group})"
+                                    )
+                                else:
+                                    assert isinstance(finalized, FinalizerDroppedGroup)
+                                    detail = f"structurally dropped ({finalized.drop_reason})"
                                 print(
-                                    f"  finalize: group {request.group_id} below "
-                                    "min_valid_fraction_per_group "
-                                    f"({finalized.valid_count}/{finalized.total_count} < "
-                                    f"{self._master_config.token_capture.min_valid_fraction_per_group}); "
+                                    f"  finalize: group {request.group_id} {detail}; "
                                     + (
                                         "substituting a spare prompt"
                                         if finalized.replacement is not None
@@ -1999,7 +2088,8 @@ class SingleControllerActor:
                                     flush=True,
                                 )
                                 if finalized.replacement is None:
-                                    self._rollout_manager.record_finalizer_dropped_prompt()
+                                    if isinstance(finalized, BelowValidFractionGroup):
+                                        self._rollout_manager.record_finalizer_dropped_prompt()
                                     self._buffer_capacity.release()
                                     return
                                 replacements += 1
@@ -2841,6 +2931,7 @@ class SingleControllerActor:
         else:
             selection_kwargs = {}
 
+        consecutive_empty_grpo_assemblies = 0
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
@@ -3438,6 +3529,112 @@ class SingleControllerActor:
                             await asyncio.to_thread(self._value.prepare_for_inference)
                         value_inference_prepared = True
 
+                # Split-role ready-first GRPO can discard an entirely filtered
+                # assembly without an optimizer update. Forest retirement first
+                # verifies complete owners and their retained capture ownership.
+                # Other execution modes retain their existing stop/wake contracts.
+                if (
+                    not self._is_ppo
+                    and not self._gen.blocks_training()
+                    and not step_has_valid_training_tokens
+                    and groups_dispatched > 0
+                    and isinstance(self._sampler, ReadyFirstSampler)
+                ):
+                    assert not step_open
+                    if forest_training:
+                        self._validate_empty_forest_assembly(
+                            consumed_metas,
+                            version=version_during_step,
+                            groups_dispatched=groups_dispatched,
+                            logical_owners=logical_owners,
+                            claimed_group_ids=consumed_training_claim_ids,
+                            finalizer_group_ids=step_finalizer_group_ids,
+                        )
+                    if starvation_span is not None:
+                        safe_set_span_attributes(
+                            starvation_span, {RL_IDLE_POLLS_ATTR: starvation_polls}
+                        )
+                        starvation_span.end()
+                    if self._train_data_dump is not None:
+                        await self._discard_advantage_dumps()
+                    mask_counts: dict[str, int] = {}
+                    for counts in self._step_log_dict.get("sample_mask_metrics", []):
+                        for name, count in counts.items():
+                            mask_counts[name] = mask_counts.get(name, 0) + int(count)
+                    # Physical-row reason counts do not describe logical owners.
+                    forest_diagnostics = (
+                        {
+                            "sample_mask_reason_counts": None,
+                            "rollout_mask_flagged_owners": sum(
+                                self._step_log_dict["num_mask_sample_filtered"]
+                            ),
+                            "finalizer_count_sums": {
+                                name: sum(values)
+                                for name, values in step_finalizer_metrics.items()
+                                if name in (
+                                    "finalize/logical_owner_count",
+                                    "finalize/valid_logical_owner_count",
+                                    "finalize/capture_poisoned_rollouts",
+                                    "finalize/selection_not_closed_rollouts",
+                                    "finalize/truncated_count",
+                                    "finalize/execution_padding_rows",
+                                )
+                                or (
+                                    name.startswith("finalize/capture_failure_reason_")
+                                    and name.endswith("_count")
+                                )
+                            },
+                        }
+                        if forest_training
+                        else None
+                    )
+                    async with self._data_plane_checkpoint_barrier.mutation(
+                        "sample_clears"
+                    ) as cut:
+                        await self._cleanup_consumed_metas_unlocked(cut, consumed_metas)
+                        self._buffer.release_training_claims(consumed_training_claim_ids)
+                        for group_id in step_finalizer_group_ids:
+                            self._rollout_runtime.finalizer_metrics_by_group.pop(group_id, None)
+                            self._rollout_runtime.finalizer_rewards_by_group.pop(group_id, None)
+                        self._step_assembler.discard_step_for_retry(version_during_step)
+                        for field in (
+                            "_batch_replacements", "_batch_promotions", "_filtered_prompts_by_step"
+                        ):
+                            setattr(self, field, {
+                                key - int(key > version_during_step): value
+                                for key, value in getattr(self, field).items()
+                                if key != version_during_step
+                            })
+                        self._sampler.discard_empty_training_assembly(cut)
+                    for _ in range(consumed_group_count):
+                        self._buffer_capacity.release()
+                    self._train_data_dump_receipts = []
+                    self._step_log_dict = {key: [] for key in self._step_log_dict}
+                    self._opd_gap_sum = self._opd_stat_sum = self._opd_stat_sumsq = 0.0
+                    self._opd_stat_count = 0
+                    consecutive_empty_grpo_assemblies += 1
+                    log.warning(
+                        "train_pump: discarded empty GRPO assembly at version %d: "
+                        "%d groups, consecutive=%d, masks=%s, forest_diagnostics=%s; "
+                        "no optimizer update/refit",
+                        version_during_step,
+                        groups_dispatched,
+                        consecutive_empty_grpo_assemblies,
+                        None if forest_training else mask_counts,
+                        forest_diagnostics,
+                    )
+                    if self._timeout.check_save():
+                        await self._finish_pending_save(blocking=True)
+                        if self._master_config.checkpointing.enabled:
+                            await self._rollout_snapshots.save_at_deadline()
+                        print(
+                            "Checkpoint deadline reached after an empty GRPO assembly; "
+                            "stopping without an optimizer update",
+                            flush=True,
+                        )
+                        break
+                    continue
+
                 # No await separates the final target check from this advance.
                 self._step_assembler.finish_step(version_during_step)
 
@@ -3616,6 +3813,9 @@ class SingleControllerActor:
                     await self._rollout_snapshots.begin_optimizer_commit(
                         drain_snapshot=False
                     )
+
+                if not self._is_ppo and not skipped_step:
+                    consecutive_empty_grpo_assemblies = 0
 
                 # Aggregate step metrics
                 step_metrics: dict[str, Any] = {"skipped_step": int(skipped_step)}
@@ -3799,8 +3999,16 @@ class SingleControllerActor:
                 )
                 # Call once per step and reuse the bool.
                 should_save_by_timeout = self._timeout.check_save()
+                max_steps_per_job = self._master_config.checkpointing.max_steps_per_job
+                should_stop_for_job_budget = (
+                    not is_last_step
+                    and max_steps_per_job is not None
+                    and self._train_steps - self._restored_start_step
+                    >= max_steps_per_job
+                )
+                should_stop_early = should_save_by_timeout or should_stop_for_job_budget
                 will_save_checkpoint = self._master_config.checkpointing.enabled and (
-                    should_save_by_step or should_save_by_timeout
+                    should_save_by_step or should_stop_early
                 )
                 # A colocated Megatron wake is itself the refit (prepare_for_generation reshards or
                 # shares the trainer's tensors), so a save-bound step skips _sync_weights and
@@ -3902,12 +4110,12 @@ class SingleControllerActor:
                             step_metrics,
                             is_policy_training_step=is_policy_training_step,
                             is_final_checkpoint=is_last_step,
-                            publish_now=should_save_by_timeout,
+                            publish_now=should_stop_early,
                         )
                     if defer_refit_for_save:
                         # The save is done; wake the engine unless the loop is about to exit.
                         # Deliberately a bare wake, not `_sync_weights`.
-                        loop_will_exit = is_last_step or should_save_by_timeout
+                        loop_will_exit = is_last_step or should_stop_early
                         if not loop_will_exit:
                             with self._timer.time("weight_sync"):
                                 # The save onloaded model+optimizer; generation needs offload.
@@ -3986,14 +4194,26 @@ class SingleControllerActor:
                 flush=True,
             )
 
-            if should_save_by_timeout:
+            if should_stop_early:
                 if self._master_config.checkpointing.enabled:
                     # The trainer checkpoint holds no environment state, and no
                     # later step will wake the pump to snapshot it. step_N is
                     # already being published in the background, so the snapshot
                     # runs while its policy write lands and moves in after.
                     await self._rollout_snapshots.save_at_deadline()
-                print("Timeout has been reached, stopping training early", flush=True)
+                if should_stop_for_job_budget:
+                    print(
+                        "Per-job step budget reached: "
+                        f"restored_start_step={self._restored_start_step}, "
+                        f"current_step={self._train_steps}, "
+                        f"max_steps_per_job={max_steps_per_job}, "
+                        f"global_target={self._algo_cfg.max_num_steps}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "Timeout has been reached, stopping training early", flush=True
+                    )
                 break
         await self._finish_pending_save(blocking=True)
 
@@ -4912,6 +5132,9 @@ class SingleControllerActor:
                 _save_adaptive_loss_state(save_state, self._loss_fn)
                 save_state.sampler_name = self._async_cfg.sampler.name
                 save_state.sampler_dispatch_index = self._sampler.dispatch_index
+                save_state.sampler_empty_assembly_admission_credits = getattr(
+                    self._sampler, "empty_assembly_admission_credits", 0
+                )
                 save_state.next_nemo_gym_task_index = (
                     self._rollout_manager.get_next_nemo_gym_task_index()
                 )
@@ -5544,6 +5767,21 @@ class SingleControllerActor:
         # Shards only ever add field names, never touch per-sample rows, so the
         # full-batch meta carrying the union of those names is the whole result.
         return meta.with_fields(new_fields), has_valid_training_tokens
+
+    async def _discard_advantage_dumps(self) -> None:
+        """Reap and reset uncommitted shard dumps before a same-step retry."""
+        if not self._advantage_actors:
+            await asyncio.to_thread(
+                self._advantage_computer.discard_train_data_dump, self._train_steps
+            )
+        else:
+            await asyncio.gather(
+                *(
+                    actor.discard_train_data_dump.remote(self._train_steps)
+                    for actor in self._advantage_actors
+                )
+            )
+        self._train_data_dump.discard_step(self._train_steps)
 
     async def _flush_advantage_dumps(self) -> None:
         """Wait until every advantage writer has stored this step's dump chunks."""

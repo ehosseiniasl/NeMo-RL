@@ -1,0 +1,113 @@
+# Minimal single-turn native video RL config for Nemotron4 (MIMO GRPO + async
+# vLLM media token capture + NeMo-Gym MCQA + nemotron4_t2 / temporal_patch_size=2).
+#
+# Inherits the 8-node NT4 Nano MIMO layout from grpo_clevr_8n_mimo_cp2_8k.yaml
+# and swaps the dataset/environment/generation blocks to single-turn input_video
+# rollouts. Override /data paths with your cluster's checkpoint, processor, and
+# NeMo-Gym video JSONL (built via examples/nemo_gym/prepare_video_dataset.py).
+#
+# Notes:
+# - Native Nemotron4 video lets vLLM decode and sample frames via the built-in
+#   nemotron4_t2 backend (policy.generation.vllm_kwargs.media_io_kwargs.video).
+#   Leave policy.generation.vllm_cfg.video and data.default.video_sampling_style
+#   unset (those belong to the Nemotron Omni TorchCodec path).
+# - init_missing_video_embedder is true because the default checkpoint is a T=1
+#   export without a video patch embedder. Set it to false once the checkpoint
+#   already carries a T=2 video_patch_embed, and then also drop
+#   policy.generation.vllm_kwargs.hf_overrides.video_temporal_patch_size.
+# - Keep policy.generation.vllm_kwargs.mm_processor_cache_gb=0 so vLLM retains
+#   concrete processed frame tensors for media token capture.
+# - Phase-1 keeps video inputs inline (file-URL video loading is not supported).
+defaults: ../configs/nm4_CI/grpo_clevr_8n_mimo_cp2_8k.yaml
+
+grpo:
+  num_prompts_per_step: 4
+  num_generations_per_prompt: 4
+  max_num_steps: 5
+  deduplicate_multimodal_data: false
+
+token_capture:
+  enabled: true
+  staging_partition: rollout_staging
+
+data:
+  _override_: true
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    data_path: /data/datasets/video_mcqa_gym/train.jsonl
+  validation:
+    data_path: /data/datasets/video_mcqa_gym/val.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+
+env:
+  _override_: true
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: false
+  should_mask_flagged_samples: true
+  nemo_gym:
+    is_trajectory_collection: false
+    skip_venv_if_present: true
+    port_range_low: 5000
+    port_range_high: 5999
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/mcqa/configs/mcqa.yaml
+    mcqa_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: mcqa_simple_agent
+    mcqa_simple_agent:
+      responses_api_agents:
+        simple_agent:
+          max_steps: 1
+
+policy:
+  max_total_sequence_length: 16384
+  megatron_cfg:
+    mimo:
+      video_temporal_compression:
+        temporal_patch_size: 2
+        init_missing_video_embedder: true
+  generation:
+    backend: vllm
+    max_new_tokens: 4096
+    vllm_cfg:
+      async_engine: true
+      expose_http_server: true
+      enable_prefix_caching: false
+      logprobs_mode: raw_logprobs
+      video: null
+    vllm_kwargs:
+      mm_processor_cache_gb: 0
+      limit_mm_per_prompt:
+        image: 0
+        video: 1
+      hf_overrides:
+        video_temporal_patch_size: 2
+      media_io_kwargs:
+        video:
+          video_backend: nemotron4_t2
+          temporal_patch_size: 2
+          max_frames: 64
+          min_frames: 8
+          fps: 2
+          backend: opencv
+
+logger:
+  wandb_enabled: false
+  tensorboard_enabled: true
+  log_dir: logs/nt4_native_video_t2_grpo_smoke
+  wandb:
+    name: nt4-native-video-t2-grpo-smoke

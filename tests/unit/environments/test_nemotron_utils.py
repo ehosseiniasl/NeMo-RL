@@ -18,6 +18,7 @@ import torch
 from PIL import Image
 
 from nemo_rl.environments.nemotron_utils import (
+    NEMOTRON_NATIVE_VLLM_VIDEO_PROCESSOR_NAMES,
     NEMOTRON_VIDEO_PROCESSOR_NAMES,
     _resize_and_normalize_nemotron_video_frame,
     get_image_placeholder_token_ids,
@@ -66,6 +67,13 @@ def test_policy_video_resize_matches_stock_vllm() -> None:
 )
 def test_omni_processor_aliases_are_nemotron_video_processors(processor_name):
     assert processor_name in NEMOTRON_VIDEO_PROCESSOR_NAMES
+    assert processor_name in NEMOTRON_NATIVE_VLLM_VIDEO_PROCESSOR_NAMES
+
+
+def test_nemotron4_processor_is_registered_for_native_vllm_video_only() -> None:
+    assert "Nemotron4Processor" in NEMOTRON_NATIVE_VLLM_VIDEO_PROCESSOR_NAMES
+    assert "Nemotron4Processor" not in NEMOTRON_VIDEO_PROCESSOR_NAMES
+    assert NEMOTRON_VIDEO_PROCESSOR_NAMES <= NEMOTRON_NATIVE_VLLM_VIDEO_PROCESSOR_NAMES
 
 
 class _Tokenizer:

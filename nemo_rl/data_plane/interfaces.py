@@ -55,6 +55,10 @@ from nemo_rl.data_plane.checkpoint import CheckpointCapture
 
 DATA_PLANE_CHECKPOINT_SCHEMA_VERSION = 2
 
+# Read-side row provenance when a batch crosses the optional media-mask schema.
+MEDIA_TOKEN_VALIDITY_MASK_FIELD = "media_token_validity_mask"
+MEDIA_TOKEN_VALIDITY_PRESENT_TAG = "_nrl_media_token_validity_mask_present"
+
 
 class SsdOffloadConfig(BaseModel, extra="allow"):
     """TQ SimpleStorage SSD offload: large field values live on node-local SSD.
@@ -576,7 +580,8 @@ class KVBatchMeta:
 
         Sample IDs are concatenated in argument order, while fields are
         unioned in first-seen order. Sequence lengths and tags are retained
-        only when every input provides them.
+        only when every input provides them, except that mixed media-mask
+        schemas retain copied per-row tags to preserve column presence.
 
         Args:
             *others: Metadata batches whose ``partition_id`` matches this
@@ -603,6 +608,46 @@ class KVBatchMeta:
         merged_fields = list(
             dict.fromkeys(field for meta in all_m for field in (meta.fields or []))
         )
+        # Older canonical rows have no image-anchor validity column. Preserve
+        # which rows actually wrote it before the fields union loses that fact.
+        # This is a copy on the working meta, never a TQ or replay-row rewrite.
+        presence = []
+        row_tags = []
+        legacy_geometry = []
+        has_presence_tag = False
+        for meta in all_m:
+            declared = MEDIA_TOKEN_VALIDITY_MASK_FIELD in (meta.fields or ())
+            for index in range(meta.size):
+                tag = meta.tags[index] if meta.tags is not None else {}
+                has_presence_tag |= MEDIA_TOKEN_VALIDITY_PRESENT_TAG in tag
+                present = tag.get(MEDIA_TOKEN_VALIDITY_PRESENT_TAG, declared)
+                if type(present) is not bool:
+                    raise ValueError("media-token validity column presence must be bool")
+                presence.append(present)
+                row_tags.append(tag)
+                legacy_geometry.append(None if meta.fields is None else tuple(
+                    name for name in ("pixel_values", "imgs_sizes") if name in meta.fields
+                ))
+        if has_presence_tag or (any(presence) and not all(presence)):
+            # Delay the multimodal import to this optional-schema path; the
+            # schema module is also used while multimodal types are importing.
+            from nemo_rl.data.multimodal_utils import ROW_GEOMETRY_SHAPES, row_shapes_key
+
+            for tag, present, geometry_fields in zip(row_tags, presence, legacy_geometry, strict=True):
+                if present or MEDIA_TOKEN_VALIDITY_PRESENT_TAG in tag:
+                    continue
+                if geometry_fields is None:
+                    raise ValueError("legacy media-mask rows require declared source fields")
+                for name in geometry_fields:
+                    geometry = tag.get(row_shapes_key(name))
+                    if not isinstance(geometry, dict) or not isinstance(
+                        geometry.get(ROW_GEOMETRY_SHAPES), (list, tuple)
+                    ):
+                        raise ValueError("legacy media-mask rows require per-row image geometry")
+            tags = [
+                {**tag, MEDIA_TOKEN_VALIDITY_PRESENT_TAG: present}
+                for tag, present in zip(row_tags, presence, strict=True)
+            ]
         result = self._replace(
             sample_ids=sample_ids, sequence_lengths=seq_lens, tags=tags
         )

@@ -31,6 +31,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Optional, Self, TypeAlias
 
 from nemo_rl.environments.checkpointing.interfaces import EnvironmentEpisode
+from nemo_rl.experience.failures import RolloutRedispatchExhausted
 from nemo_rl.experience.reward_penalties import (
     CaptureRewardSettings,
     FinalizedReward,
@@ -326,6 +327,20 @@ class RolloutAttemptRecord:
             self.status is RolloutAttemptStatus.RESERVED
             and self.environment_attempt > 0
         )
+
+
+def _has_failed_capture_receipt(attempt: RolloutAttemptRecord) -> bool:
+    """Identify an explicitly failed Forest capture independently of its reward."""
+    receipt = attempt.receipt
+    selection = attempt.logical_selection
+    return (
+        attempt.status is RolloutAttemptStatus.SEALED
+        and receipt is not None
+        and receipt.get("capture_poisoned") is True
+        and receipt.get("failure_reason") == "capture_incomplete"
+        and selection is not None
+        and not selection.response_ids
+    )
 
 
 @dataclass
@@ -705,6 +720,9 @@ class RolloutRecoveryLedger:
         # processes, so these stay in memory too.
         self._environment_forgets: dict[str, set[EnvironmentEpisode]] = {}
         self._event_sink: Optional[RolloutEventSink] = None
+        self._loaded_attempt_ids: set[uuid.UUID] = set()
+        # Original custody is validated before restart arms these one-use retries.
+        self._restored_capture_failures: set[uuid.UUID] = set()
 
     def set_event_sink(self, sink: Optional[RolloutEventSink]) -> None:
         """Report every attempt and group transition to ``sink``, or stop with ``None``.
@@ -877,8 +895,14 @@ class RolloutRecoveryLedger:
                 else:
                     for sibling in record.siblings:
                         attempt = sibling.current_attempt
+                        if attempt.status is RolloutAttemptStatus.SEALED:
+                            if (
+                                attempt.attempt_uuid in self._loaded_attempt_ids
+                                and _has_failed_capture_receipt(attempt)
+                            ):
+                                self._restored_capture_failures.add(attempt.attempt_uuid)
+                            continue
                         if attempt.status in {
-                            RolloutAttemptStatus.SEALED,
                             # Given up before the stop; already reported.
                             RolloutAttemptStatus.ABANDONED,
                             RolloutAttemptStatus.FAILED,
@@ -907,11 +931,12 @@ class RolloutRecoveryLedger:
                                 "attempt_resumed", record, sibling.generation_index
                             )
                             continue
-                        # A reserved restored attempt continues environment state; one
-                        # this restart did not restore again starts over.
+                        # Loaded reservations can have journal writes after the saved
+                        # cut. Only reservations created here can reuse their owner.
                         if (
                             attempt.status is RolloutAttemptStatus.RESERVED
                             and attempt.environment_attempt == 0
+                            and attempt.attempt_uuid not in self._loaded_attempt_ids
                         ):
                             continue
                         attempt.status = RolloutAttemptStatus.ABANDONED
@@ -921,6 +946,7 @@ class RolloutRecoveryLedger:
                             sibling.generation_index,
                             reason="restart",
                         )
+        self._loaded_attempt_ids.clear()
         unused_restores = restored - consumed_restores
         if unused_restores:
             raise ValueError(
@@ -1185,6 +1211,8 @@ class RolloutRecoveryLedger:
         self,
         cut: DataPlaneMutationCut,
         group_id: str,
+        *,
+        max_capture_attempts: Optional[int] = None,
     ) -> PromptGroupRecoveryRecord:
         """Mint fresh physical attempts according to the persisted granularity."""
         cut.require_live()
@@ -1220,16 +1248,39 @@ class RolloutRecoveryLedger:
                 "or failed together"
             )
 
+        retry_indices: list[int] = []
         for sibling in record.siblings:
             attempt = sibling.current_attempt
             if (
                 record.recovery_granularity is RecoveryGranularity.SIBLING
-                and attempt.status == RolloutAttemptStatus.SEALED
+                and attempt.status is RolloutAttemptStatus.SEALED
             ):
+                if attempt.attempt_uuid not in self._restored_capture_failures:
+                    continue
+                if not _has_failed_capture_receipt(attempt) or _attempt_staging_keys(
+                    record.gate_rollout_id(sibling.generation_index),
+                    attempt.receipt,
+                    attempt.logical_selection,
+                ) != attempt.staging_keys:
+                    raise ValueError("restored capture-failure custody changed")
+                if (
+                    not isinstance(max_capture_attempts, int)
+                    or isinstance(max_capture_attempts, bool)
+                    or max_capture_attempts < 1
+                ):
+                    raise ValueError("restored capture retries require a positive attempt budget")
+                failed_attempts = sum(
+                    _has_failed_capture_receipt(previous)
+                    for previous in sibling.attempts
+                )
+                if failed_attempts >= max_capture_attempts:
+                    raise RolloutRedispatchExhausted(
+                        f"logical rollout {record.logical_rollout_id(sibling.generation_index)!r} "
+                        f"exhausted its {max_capture_attempts} capture attempts"
+                    )
+            elif attempt.status is RolloutAttemptStatus.RESERVED:
                 continue
-            if attempt.status == RolloutAttemptStatus.RESERVED:
-                continue
-            if attempt.status not in {
+            elif attempt.status not in {
                 RolloutAttemptStatus.ABANDONED,
                 RolloutAttemptStatus.FAILED,
             }:
@@ -1238,7 +1289,14 @@ class RolloutRecoveryLedger:
                     f"{record.logical_rollout_id(sibling.generation_index)!r} "
                     f"from status {attempt.status.value!r}"
                 )
+            retry_indices.append(sibling.generation_index)
+
+        # Validate the whole retry cohort before changing any current attempt.
+        for generation_index in retry_indices:
+            sibling = record.siblings[generation_index]
+            previous = sibling.current_attempt
             sibling.attempts.append(_new_attempt())
+            self._restored_capture_failures.discard(previous.attempt_uuid)
         return self._copy_group(record)
 
     def mark_group_dispatched(
@@ -1703,6 +1761,10 @@ class RolloutRecoveryLedger:
         record = self._require_group(group_id)
         self._record_environment_retirements(record)
         del self._groups[group_id]
+        for sibling in record.siblings:
+            attempt_id = sibling.current_attempt.attempt_uuid
+            self._loaded_attempt_ids.discard(attempt_id)
+            self._restored_capture_failures.discard(attempt_id)
         self._emit("group_discarded", record)
 
     def discard_canonical_groups(
@@ -1716,6 +1778,10 @@ class RolloutRecoveryLedger:
         for group_id in list(self._groups):
             if group_id in group_ids:
                 record = self._groups.pop(group_id)
+                for sibling in record.siblings:
+                    attempt_id = sibling.current_attempt.attempt_uuid
+                    self._loaded_attempt_ids.discard(attempt_id)
+                    self._restored_capture_failures.discard(attempt_id)
                 discarded += 1
                 self._emit("group_discarded", record)
         return discarded
@@ -1857,6 +1923,11 @@ class RolloutRecoveryLedger:
                     "rollout recovery groups sharing admission_id="
                     f"{record.admission_id!r} disagree on phase or target_step"
                 )
+        ledger._loaded_attempt_ids = {
+            sibling.current_attempt.attempt_uuid
+            for record in ledger._groups.values()
+            for sibling in record.siblings
+        }
         return ledger
 
     def load_state_dict(
@@ -1872,6 +1943,8 @@ class RolloutRecoveryLedger:
             )
         restored = self.from_state_dict(state)
         self._groups = restored._groups
+        self._loaded_attempt_ids = restored._loaded_attempt_ids
+        self._restored_capture_failures.clear()
 
     @classmethod
     def _group_from_state(

@@ -149,6 +149,7 @@ from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -482,6 +483,8 @@ class GRPOSaveState:
     # SingleController only: exact last admitted dispatch batch. None preserves
     # compatibility with checkpoints that only recorded the trainer version.
     sampler_dispatch_index: Optional[int] = None
+    # Ready-first only: replacement admission batches, never optimizer updates.
+    sampler_empty_assembly_admission_credits: int = 0
     # adaptive-ppo-clip's upper-bound offset k. None when adaptive-ppo-clip is
     # off and on checkpoints that predate it.
     cur_adaptive_ppo_clip_k: Optional[float] = None
@@ -581,6 +584,8 @@ class MasterConfig(BaseModel, extra="allow"):
     data_plane: Optional[DataPlaneConfig] = None
     on_policy_distillation: Optional[OnPolicyDistillationConfig] = None
     telemetry: Optional[TelemetryConfig] = None
+    # Explicit opt-in to serving-owned capture for the synchronous TQ Gym path.
+    token_capture: Optional[dict[str, Any]] = None
 
 
 # ===============================================================================
@@ -776,6 +781,10 @@ def setup(
     """
     # Start timing the entire setup process
     setup_start_time = time.perf_counter()
+
+    from nemo_rl.experience.sync_token_capture import prepare_sync_capture
+
+    sync_capture = prepare_sync_capture(master_config)
 
     # Extract individual configs for easier access
     policy_config = master_config.policy
@@ -1097,6 +1106,7 @@ def setup(
             use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
             policy_api_key=policy_api_key,
             turn_checkpointing_enabled=False,
+            **({"token_capture": sync_capture} if sync_capture else {}),
         )
         train_splits = (
             {f"train[{name}]": split for name, split in dataset.items()}
@@ -1850,8 +1860,9 @@ def setup(
         configure_vllm_for_router_replay(policy_config)
         vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
 
-        ## make vllm hf overrides match the training policy
-        vllm_kwargs["hf_overrides"] = policy_config.get("hf_config_overrides", {})
+        ## make vllm hf overrides match the training policy while preserving
+        ## generation-only overrides (e.g. video_temporal_patch_size)
+        merge_vllm_hf_overrides(vllm_kwargs, policy_config.get("hf_config_overrides"))
 
         if enable_nemo_gym:
             # ---- NeMo Gym: reserve vLLM ports up-front so we can hand the
@@ -1995,6 +2006,11 @@ def setup(
 
     # Record when worker initialization completes (for calculating other setup time)
     worker_init_complete_time = time.perf_counter() - setup_start_time
+
+    if sync_capture:
+        from nemo_rl.experience.sync_token_capture import install_sync_capture
+
+        install_sync_capture(master_config, policy, policy_generation, processor)
 
     # print the node IP and GPU ID of the policy workers for debugging
     policy.print_node_ip_and_gpu_id()

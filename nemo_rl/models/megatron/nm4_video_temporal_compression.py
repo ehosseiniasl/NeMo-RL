@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
+from functools import wraps
 from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 import torch
@@ -550,3 +551,58 @@ def apply_video_temporal_compression_to_refit_bridge(bridge: Any, model_t: int) 
         bridge.hf_pretrained.config,
         VideoTemporalCompressionConfig(temporal_patch_size=model_t),
     )
+
+
+def enable_homogeneous_native_video() -> None:
+    """Reuse Bridge's trained tubelet encoder in its homogeneous N4 model.
+
+    The qualified Bridge already constructs the native encoder for T > 1,
+    but its homogeneous front end accepts images only. Keep that image path
+    intact and route video counts to the existing encoder with vision replicated
+    across language CP ranks. The frame-wise vision CP splitter cannot split
+    tubelets safely and remains explicitly unsupported for this video path.
+    """
+    from megatron.bridge.models.nemotron4.modeling_nemotron4_vl import (
+        Nemotron4MIMOVisionEncoder,
+        Nemotron4VLModel,
+    )
+
+    original = Nemotron4VLModel._encode_images
+    if getattr(original, "_nrl_native_video", False):
+        return
+
+    @wraps(original)
+    def encode(self, images, imgs_sizes, vision_packed_seq_params, num_frames=None):
+        temporal = getattr(self, "video_temporal_patch_size", 1)
+        frames = None if num_frames is None else torch.as_tensor(num_frames)
+        if temporal <= 1 or frames is None or not bool((frames > 1).any()):
+            return original(
+                self,
+                images,
+                imgs_sizes,
+                vision_packed_seq_params,
+                num_frames=num_frames,
+            )
+        if self.vision_dp_over_cp:
+            raise NotImplementedError(
+                "Homogeneous native video requires vision_dp_over_cp=False; "
+                "frame-wise vision CP splitting does not preserve tubelets"
+            )
+        if not isinstance(self.vision_model, Nemotron4MIMOVisionEncoder):
+            raise TypeError(
+                "Homogeneous native video requires the native N4 tubelet encoder"
+            )
+        if self.vision_projection is None:
+            raise RuntimeError("Native video was provided without its vision projector")
+        parameter = next(self.vision_model.parameters())
+        encoded = self.vision_model(
+            images.to(dtype=parameter.dtype),
+            imgs_sizes=imgs_sizes.cpu(),
+            packed_seq_params=vision_packed_seq_params,
+            num_frames=frames,
+        )
+        features = encoded.squeeze(0).unsqueeze(1)
+        return self.vision_projection(features).squeeze(1).contiguous()
+
+    encode._nrl_native_video = True
+    Nemotron4VLModel._encode_images = encode

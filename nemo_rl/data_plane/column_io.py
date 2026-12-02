@@ -41,11 +41,17 @@ from nemo_rl.data.multimodal_utils import (
     PACKED_MULTIMODAL_FIELDS,
     PER_TOKEN_MULTIMODAL_FIELDS,
     PackedTensor,
+    image_counts_by_row,
     reassemble_packed_multimodal,
     row_shapes_key,
 )
 from nemo_rl.data_plane.codec import materialize, pack_jagged_fields
-from nemo_rl.data_plane.interfaces import DataPlaneClient, KVBatchMeta
+from nemo_rl.data_plane.interfaces import (
+    MEDIA_TOKEN_VALIDITY_MASK_FIELD,
+    MEDIA_TOKEN_VALIDITY_PRESENT_TAG,
+    DataPlaneClient,
+    KVBatchMeta,
+)
 from nemo_rl.data_plane.schema import (
     GLOBAL_FORWARD_PAD_SEQLEN,
     INVALID_TOOL_CALL_MASK,
@@ -120,10 +126,25 @@ def fetch_columns(
     tags = meta.tags or []
     compact = any(MEDIA_OWNER_TAG in tag for tag in tags)
     all_rows = tuple(range(len(meta.sample_ids)))
+    mask_rows = None
+    if MEDIA_TOKEN_VALIDITY_MASK_FIELD in select_fields and any(
+        MEDIA_TOKEN_VALIDITY_PRESENT_TAG in tag for tag in tags
+    ):
+        if len(tags) != len(all_rows) or any(
+            type(tag.get(MEDIA_TOKEN_VALIDITY_PRESENT_TAG)) is not bool for tag in tags
+        ):
+            raise ValueError("media-token validity presence must describe every row")
+        mask_rows = tuple(
+            i for i, tag in enumerate(tags) if tag[MEDIA_TOKEN_VALIDITY_PRESENT_TAG]
+        )
+    authenticated_masks: dict[int, torch.Tensor] = {}
     groups: dict[tuple[tuple[int, ...], tuple[str, ...], bool], list[str]] = {}
     for key in select_fields:
         indices, sources = all_rows, tuple(meta.sample_ids)
         packed = key in PACKED_MULTIMODAL_FIELDS and meta.tags is not None
+        if key == MEDIA_TOKEN_VALIDITY_MASK_FIELD and mask_rows is not None:
+            indices = mask_rows
+            sources = tuple(meta.sample_ids[i] for i in indices)
         if packed:
             indices = tuple(
                 i
@@ -162,15 +183,70 @@ def fetch_columns(
             continue
         for key in fields:
             value = fetched[key]
+            if key == MEDIA_TOKEN_VALIDITY_MASK_FIELD and mask_rows != all_rows and mask_rows is not None:
+                if not isinstance(value, torch.Tensor) or value.dtype != torch.bool:
+                    raise ValueError("authenticated media-token validity masks must be bool tensors")
+                authenticated_masks.update(zip(indices, value.unbind(), strict=True))
+                continue
             if ids != list(meta.sample_ids):
-                if not isinstance(value, torch.Tensor) or not value.is_nested:
-                    raise ValueError(f"Sparse media field {key!r} must be nested")
-                parts = dict(zip(ids, value.unbind(), strict=True))
+                if not isinstance(value, torch.Tensor) or (
+                    not value.is_nested and value.ndim != 2
+                ):
+                    raise ValueError(
+                        f"Sparse media field {key!r} must have flattened 1D row payloads"
+                    )
+                fetched_rows = list(value.unbind())
+                if len(fetched_rows) != len(ids):
+                    raise ValueError(
+                        f"Sparse media field {key!r} returned {len(fetched_rows)} rows; "
+                        f"expected {len(ids)}"
+                    )
+                if any(row.ndim != 1 for row in fetched_rows):
+                    raise ValueError(
+                        f"Sparse media field {key!r} must have flattened 1D row payloads"
+                    )
+                # Both dense equal-sized rows and jagged rows preserve the
+                # same boundaries. Geometry validation still runs downstream.
+                parts = dict(zip(ids, fetched_rows, strict=True))
                 rows = [parts[ids[0]].new_empty(0) for _ in all_rows]
                 for i, source in zip(indices, sources, strict=True):
                     rows[i] = parts[source]
                 value = torch.nested.as_nested_tensor(rows, layout=torch.jagged)
             result[key] = value
+    if mask_rows and mask_rows != all_rows:
+        # Reconstruct geometry for both ordinary and compact/shared-owner media.
+        # No payload or stored metadata is written by this read-side view.
+        legacy_media: dict[str, Any] = dict(result.items())
+        legacy_media.update(media)
+        reassemble_packed_multimodal(legacy_media, meta.tags)
+        if not any(name in legacy_media for name in ("pixel_values", "imgs_sizes")) and any(
+            index not in authenticated_masks
+            and any(row_shapes_key(name) in tags[index] for name in ("pixel_values", "imgs_sizes"))
+            for index in all_rows
+        ):
+            raise ValueError("mixed media-mask schemas require fetching legacy image geometry")
+        counts = image_counts_by_row(legacy_media, len(all_rows))
+        lengths = meta.sequence_lengths
+        if counts is None or lengths is None or len(lengths) != len(all_rows):
+            raise ValueError("mixed media-mask schemas require readable per-row image geometry and lengths")
+        template = next(iter(authenticated_masks.values()))
+        rows = []
+        for index, length in enumerate(lengths):
+            if type(length) is not int or length < 0:
+                raise ValueError("media-token validity row lengths must be nonnegative ints")
+            if index in authenticated_masks:
+                row = authenticated_masks[index]
+                if row.ndim != 1 or row.numel() != length:
+                    raise ValueError("authenticated media-token validity mask must match its row length")
+            else:
+                # Exactly the legacy image-anchor predicate: media-bearing rows
+                # allow their placeholder tokens; empty rows allow none. Bits at
+                # other token IDs are irrelevant, for every model placeholder ID.
+                row = torch.full((length,), counts[index] > 0, dtype=torch.bool, device=template.device)
+            rows.append(row)
+        result[MEDIA_TOKEN_VALIDITY_MASK_FIELD] = torch.nested.as_nested_tensor(
+            rows, layout=torch.jagged
+        )
     return result, media
 
 

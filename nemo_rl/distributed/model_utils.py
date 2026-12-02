@@ -916,6 +916,7 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
         chunk_size: int,
         tp_group: torch.distributed.ProcessGroup,
         inference_only: bool = False,
+        reuse_logits_storage: bool = False,
     ) -> torch.Tensor:
         B, S, V_local = vocab_parallel_logits.shape
         num_chunks = (int(S) + chunk_size - 1) // chunk_size
@@ -949,6 +950,7 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
         if not inference_only:
             ctx.save_for_backward(vocab_parallel_logits, global_indices)
             ctx.chunk_size = int(chunk_size)
+            ctx.reuse_logits_storage = reuse_logits_storage
             ctx.tp_group = tp_group
             ctx.vocab_start_index = int(vocab_start_index)
             ctx.vocab_end_index = int(vocab_end_index)
@@ -958,7 +960,7 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor, None, None, None, None, None, None]:
+    ) -> tuple[Optional[torch.Tensor], ...]:
         grad_output = grad_outputs[0]  # [B, S, K]
         vocab_parallel_logits, global_indices = ctx.saved_tensors
         chunk_size: int = ctx.chunk_size
@@ -969,7 +971,14 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
         B, S, V_local = vocab_parallel_logits.shape
         num_chunks = (int(S) + chunk_size - 1) // chunk_size
 
-        grad_input = torch.empty_like(vocab_parallel_logits)
+        # The packed score-centering caller gathers target and head IDs in
+        # this one node, so no other backward consumer needs these logits.
+        # Keep leaf inputs intact, matching ChunkedDistributedLogprob's opt-in.
+        grad_input = (
+            vocab_parallel_logits
+            if ctx.reuse_logits_storage and not vocab_parallel_logits.is_leaf
+            else torch.empty_like(vocab_parallel_logits)
+        )
 
         for chunk_idx in range(num_chunks):
             s0 = chunk_idx * chunk_size
@@ -1005,7 +1014,9 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
                 go_masked,
             )
 
-        return grad_input, None, None, None, None, None, None
+        # Older direct callers omit the new optional argument to apply().
+        gradients = (grad_input, None, None, None, None, None, None, None)
+        return gradients[: len(ctx.needs_input_grad)]
 
 
 def _tp_target_logprobs(
@@ -2039,6 +2050,7 @@ def get_policy_logprobs_at_sampler_topk(
     sampling_params: Optional[TrainingSamplingParams] = None,
     *,
     cp_layout: str = "zigzag",
+    reuse_logits_storage: bool = False,
 ) -> torch.Tensor:
     """Next-token log-probs at each position's sampler top-k ids.
 
@@ -2072,6 +2084,8 @@ def get_policy_logprobs_at_sampler_topk(
             and the log-probs are renormalized over that support
             (:class:`SamplerSupportLogprob`).
         cp_layout: Context-parallel sequence order, 'zigzag' or 'contiguous'.
+        reuse_logits_storage: Reuse non-leaf logits for the chunked TP backward,
+            only when this gather is the logits' sole backward consumer.
 
     Returns:
         Log-probs ``[B, S - 1, k]``.
@@ -2158,6 +2172,7 @@ def get_policy_logprobs_at_sampler_topk(
             chunk_size,
             vocab_parallel_group,
             False,
+            reuse_logits_storage,
         )
     else:
         # CPU/reference path: sequence chunking bounds the temporary FP32 vocab.

@@ -15,19 +15,21 @@
 import copy
 import json
 import os
+import struct
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, BinaryIO, TypeVar, cast
 from urllib.parse import unquote, urlparse
 
 import torch
-from PIL import Image
+from PIL import ExifTags, Image
 
 from nemo_rl.data.interfaces import TaskDataSpec
 from nemo_rl.data.multimodal_utils import (
+    _VIDEO_EXT_TO_MIME,
     AUDIO_CONTENT_TYPES,
     IMAGE_CONTENT_TYPES,
     VIDEO_CONTENT_TYPES,
@@ -48,6 +50,7 @@ from nemo_rl.environments.nemo_gym_request import (
 )
 from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
 from nemo_rl.environments.nemotron_utils import (
+    NEMOTRON_NATIVE_VLLM_VIDEO_PROCESSOR_NAMES,
     NEMOTRON_VIDEO_PROCESSOR_NAMES,
     process_nemotron_video_frames,
 )
@@ -69,10 +72,16 @@ def _encode_single_image_source(source: str) -> str:
         return image_to_data_url(image)
 
 
+def _encode_single_video_source(source: str) -> str:
+    """Inline one local video source as a base64 data URL."""
+    return video_path_to_data_url(source)
+
+
 def normalize_media_in_examples(
     nemo_gym_examples: list[dict],
     *,
     image_encoder: Callable[[str], str] = _encode_single_image_source,
+    video_encoder: Callable[[str], str] = _encode_single_video_source,
 ) -> list[dict]:
     """Replace local media paths in NeMo Gym examples with data or file URLs."""
     local_image_sources: dict[str, None] = {}
@@ -166,12 +175,12 @@ def normalize_media_in_examples(
                 )
             )
 
-    # Encode each unique video once. A video shared by G generations then points
-    # every part at the same string, instead of G separate base64 copies of the
-    # same file. Kept sequential: these payloads are large enough that encoding
-    # several at once would spike driver memory.
+    # Normalize each unique video once. A video shared by G generations then
+    # points every part at the same string, instead of G separate base64 copies
+    # of the same file. Kept sequential: base64 payloads are large enough that
+    # encoding several at once would spike driver memory.
     encoded_video_by_source: dict[str, str] = {
-        source: video_path_to_data_url(source) for source in local_video_sources
+        source: video_encoder(source) for source in local_video_sources
     }
 
     # Apply mutations only after every local source was encoded successfully.
@@ -896,16 +905,17 @@ def nemo_gym_example_to_video_datum_spec(
     length = len(user_message["token_ids"])
     loss_multiplier = 1.0
     extra_env_info = copy.deepcopy(nemo_gym_example)
-    is_nemotron_video = type(processor).__name__ in NEMOTRON_VIDEO_PROCESSOR_NAMES
+    processor_name = type(processor).__name__
+    is_nemotron_video = processor_name in NEMOTRON_VIDEO_PROCESSOR_NAMES
     if is_nemotron_video and video_path is None:
         _replace_cached_video_frames_with_native_video(extra_env_info)
     _strip_local_media_metadata(extra_env_info)
-    # vLLM's native Nano-Nemotron processor consumes the video modality
-    # directly and reads its temporal/dynamic-resolution settings from the
-    # checkpoint config. Its constructor rejects the legacy ``video_as_images``
-    # kwarg. Keep that compatibility path only for processors that still expect
-    # frame-as-image grouping.
-    if is_nemotron_video:
+    # vLLM's native Nemotron video processors (Nano-V2, Omni-V3, Nemotron 4)
+    # consume the video modality directly and read temporal/dynamic-resolution
+    # settings from the checkpoint config. Their constructors reject the legacy
+    # ``video_as_images`` / ``max_num_tiles`` kwargs. Keep that compatibility
+    # path only for processors that still expect frame-as-image grouping.
+    if processor_name in NEMOTRON_NATIVE_VLLM_VIDEO_PROCESSOR_NAMES:
         _remove_vllm_mm_processor_kwargs(
             extra_env_info, {"max_num_tiles", "video_as_images"}
         )
@@ -941,31 +951,165 @@ def nemo_gym_example_to_video_datum_spec(
     }
 
 
+def _resolve_allowed_local_media_path(
+    source: str, *, allowed_local_media_path: str | None
+) -> Path | None:
+    """Resolve a local path or ``file://`` URL when it lies inside vLLM's media root."""
+    # resolve_to_image / video_path_to_data_url unquote percent-encoded file://
+    # sources; this path only emits clean, unescaped file:// URIs.
+    if not allowed_local_media_path or "%" in source:
+        return None
+    if source.startswith("file://"):
+        parsed = urlparse(source)
+        if (
+            parsed.scheme != "file"
+            or parsed.netloc
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        raw_path = parsed.path
+    else:
+        if urlparse(source).scheme:
+            return None
+        raw_path = source
+    if not raw_path:
+        return None
+
+    root = Path(allowed_local_media_path).expanduser().resolve()
+    path = Path(raw_path).expanduser().resolve()
+    if (
+        path.is_file()
+        and root in path.parents
+        and path.as_uri() == "file://" + str(path)
+    ):
+        return path
+    return None
+
+
+_FILE_URL_IMAGE_EXT_TO_FORMAT: dict[str, str] = {
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".png": "PNG",
+    ".webp": "WEBP",
+}
+_PLAIN_PNG_CHUNK_TYPES = frozenset({b"IHDR", b"IDAT", b"IEND"})
+# PNG chunks that neither PIL decode nor vLLM's ImageMediaIO turn into pixel
+# differences (excludes transparency/tRNS, EXIF/XMP eXIf/text chunks, and APNG).
+_SAFE_FILE_URL_PNG_CHUNK_TYPES = frozenset(
+    {b"IHDR", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"cHRM", b"iCCP", b"pHYs"}
+)
+
+
+def _png_has_only_chunks(stream: BinaryIO, allowed_chunks: frozenset[bytes]) -> bool:
+    """Walk PNG chunk headers without decoding IDAT; reject unknown or truncated framing."""
+    stream.seek(0)
+    if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+        return False
+    saw_idat = False
+    while header := stream.read(8):
+        if len(header) != 8:
+            return False
+        chunk_len = int.from_bytes(header[:4], "big")
+        chunk_type = header[4:]
+        if chunk_type not in allowed_chunks:
+            return False
+        if chunk_type == b"IDAT":
+            saw_idat = True
+        if chunk_type == b"IEND":
+            return saw_idat and chunk_len == 0 and len(stream.read(4)) == 4
+        stream.seek(chunk_len + 4, 1)
+    return False
+
+
+def _can_passthrough_file_url_image(path: Path) -> bool:
+    """Validate that an explicit ``file://`` image matches rollout and training decode.
+
+    Checked against vLLM's ``ImageMediaIO.load_file`` (``open_image`` ->
+    ``ImageOps.exif_transpose`` -> ``convert_image_mode(..., "RGB")``) and
+    ``resolve_to_image`` (``Image.open(...).convert("RGB")``):
+    - Both paths decode JPEG/PNG/WEBP with Pillow, so opaque single-frame RGB
+      images produce bit-identical pixels when EXIF/XMP orientation is 1 and
+      no transparency compositing occurs.
+    - vLLM applies EXIF/XMP orientation whereas ``resolve_to_image`` does not;
+      JPEG/WEBP orientation is read from parsed header metadata via
+      ``getexif()`` without pixel decode, while PNG chunk headers are walked
+      directly because ``PngImageFile.getexif()`` forces pixel decode and
+      ``eXIf``/text chunks may appear after ``IDAT``.
+    - vLLM alpha-composites transparent modes (RGBA/LA/PA or PNG ``tRNS``) onto
+      white whereas ``resolve_to_image`` drops alpha; restrict passthrough to
+      opaque ``RGB`` mode without ``transparency``.
+    - Unsupported extensions, format/extension mismatches, non-RGB modes, and
+      corrupt/truncated headers return False so ``_encode_single_image_source``
+      normalizes or raises early on the driver instead of failing in vLLM.
+    """
+    expected_format = _FILE_URL_IMAGE_EXT_TO_FORMAT.get(path.suffix.lower())
+    if expected_format is None:
+        return False
+    try:
+        with (
+            path.open("rb") as stream,
+            closing(Image.open(stream, formats=(expected_format,))) as image,
+        ):
+            if (
+                image.format != expected_format
+                or image.mode != "RGB"
+                or "transparency" in image.info
+                or getattr(image, "is_animated", False)
+            ):
+                return False
+            if expected_format == "PNG":
+                return _png_has_only_chunks(stream, _SAFE_FILE_URL_PNG_CHUNK_TYPES)
+            if image.getexif().get(ExifTags.Base.Orientation, 1) != 1:
+                return False
+            if expected_format == "JPEG":
+                stream.seek(0, os.SEEK_END)
+                if stream.tell() < 2:
+                    return False
+                stream.seek(-2, os.SEEK_END)
+                return stream.read(2) == b"\xff\xd9"
+            return True
+    except (OSError, SyntaxError, ValueError, struct.error):
+        return False
+
+
 def _initial_image_request_url(
     source: str, *, allowed_local_media_path: str | None
 ) -> str:
-    """Return a file URL for a plain RGB PNG under vLLM's media root, else a data URL."""
-    # resolve_to_image unquotes file:// sources; this path does not.
-    if not allowed_local_media_path or "%" in source:
-        return _encode_single_image_source(source)
-    path = Path(source.removeprefix("file://")).resolve()
-    in_root = path.is_relative_to(Path(allowed_local_media_path).resolve())
-    if in_root and path.as_uri() == "file://" + str(path):
-        with closing(Image.open(path)) as image:
-            plain_rgb_png = image.format == "PNG" and image.mode == "RGB"
-        if plain_rgb_png:
-            # vLLM applies EXIF/XMP orientation (eXIf or text chunks); the
-            # base64 path drops it.
-            with path.open("rb") as stream:
-                stream.seek(8)
-                while header := stream.read(8):
-                    if len(header) != 8 or header[4:] not in (
-                        b"IHDR",
-                        b"IDAT",
-                        b"IEND",
-                    ):
-                        break
-                    if header[4:] == b"IEND":
-                        return "file://" + str(path)
-                    stream.seek(int.from_bytes(header[:4], "big") + 4, 1)
+    """Return a file URL for validated allowlisted ``file://`` images or plain RGB PNGs, else a data URL."""
+    if source.startswith(("http://", "https://", "data:")):
+        return source
+    path = _resolve_allowed_local_media_path(
+        source, allowed_local_media_path=allowed_local_media_path
+    )
+    if path is not None:
+        if source.startswith("file://"):
+            if _can_passthrough_file_url_image(path):
+                return "file://" + str(path)
+        else:
+            with path.open("rb") as stream, closing(Image.open(stream)) as image:
+                plain_rgb_png = (
+                    image.format == "PNG"
+                    and image.mode == "RGB"
+                    and "transparency" not in image.info
+                )
+                if plain_rgb_png and _png_has_only_chunks(
+                    stream, _PLAIN_PNG_CHUNK_TYPES
+                ):
+                    return "file://" + str(path)
     return _encode_single_image_source(source)
+
+
+def _initial_video_request_url(
+    source: str, *, allowed_local_media_path: str | None
+) -> str:
+    """Return a file URL for a supported local video under vLLM's media root, else a data URL."""
+    if source.startswith(("http://", "https://", "data:")):
+        return source
+    path = _resolve_allowed_local_media_path(
+        source, allowed_local_media_path=allowed_local_media_path
+    )
+    if path is not None and path.suffix.lower() in _VIDEO_EXT_TO_MIME:
+        return "file://" + str(path)
+    return _encode_single_video_source(source)

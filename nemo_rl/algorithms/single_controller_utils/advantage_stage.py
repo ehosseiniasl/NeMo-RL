@@ -345,6 +345,11 @@ class AdvantageComputer:
         if self._train_data_dump is not None:
             self._train_data_dump.flush()
 
+    def discard_train_data_dump(self, step: int) -> None:
+        """Reset this shard's uncommitted dump before the same optimizer step retries."""
+        if self._train_data_dump is not None:
+            self._train_data_dump.discard_step(step)
+
     async def run(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one call's advantage stage and return its reduced results."""
         meta = request.meta

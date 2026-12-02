@@ -81,6 +81,7 @@ from nemo_rl.environments.nemo_gym_multimodal import (
     _has_image_before_first_trainable_output,
     _index_per_turn_images,
     _initial_image_request_url,
+    _initial_video_request_url,
     _is_trainable_output_item,
     _without_initial_media_sources,
     normalize_media_in_examples,
@@ -435,6 +436,13 @@ def _normalize_nemo_gym_episode_result(
     _require_nemo_gym_response_without_capture(
         row, result, token_capture_enabled=token_capture_enabled
     )
+    if response.harness_routing is not None:
+        routing = response.harness_routing.model_dump()
+        if result.get("harness_routing") not in (None, routing):
+            raise RolloutDataFailure(
+                "NeMo-Gym episode envelope and result have conflicting harness_routing"
+            )
+        result = {**result, "harness_routing": routing}
     return {
         **result,
         "_ng_episode_id": response.episode_id.model_dump(),
@@ -739,8 +747,9 @@ class NemoGymConfig(TypedDict):
     # Opt-in recovery for token-prefix discontinuities in multi-turn rollouts.
     # The default is supplied by NemoGymPostprocessConfig.
     truncate_noncontiguous_episodes: bool
-    # Plain RGB PNG prompt images under this path go to vLLM as file URLs instead
-    # of base64. Requires token capture with vLLM generation.
+    # Local media under this root (plain RGB PNGs, explicit file:// images, and
+    # supported local videos) go to vLLM as file URLs instead of base64.
+    # Requires token capture with vLLM generation.
     prompt_image_file_url_root: NotRequired[Optional[str]]
     # Ledger-authoritative token capture (token_capture.enabled): the dumped
     # TokenCaptureConfig. Turns on external staging in Gym's policy model
@@ -1881,11 +1890,16 @@ Depending on your data shape, you may want to change these values."""
         # Normalize local media before shipping requests to vLLM. Helper is a no-op
         # for text-only rows and already-qualified URLs.
         # Megatron's HTTP backend consumes the same normalized Responses payload.
+        allowed_local_media_path = self.cfg.get("prompt_image_file_url_root")
         normalize_media_in_examples(
             nemo_gym_examples,
             image_encoder=partial(
                 _initial_image_request_url,
-                allowed_local_media_path=self.cfg.get("prompt_image_file_url_root"),
+                allowed_local_media_path=allowed_local_media_path,
+            ),
+            video_encoder=partial(
+                _initial_video_request_url,
+                allowed_local_media_path=allowed_local_media_path,
             ),
         )
 
@@ -2314,7 +2328,7 @@ Depending on your data shape, you may want to change these values."""
             key: value
             for key, value in result.items()
             if isinstance(value, (str, int, float, bool))
-            or key in ("_ng_episode_id", "_ng_task_id")
+            or key in ("_ng_episode_id", "_ng_task_id", "harness_routing")
         }
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]

@@ -148,6 +148,7 @@ class EnergonTaskEncoderOptions(NemotronMultimodalTaskEncoderOptions):
     # nemotron4_processor budget.
     visual_geometry: Literal["hf", "dynamic"] | None = None
     dynamic_image_budget: EnergonDynamicImageBudget | None = None
+    video_frame_count_multiple: Annotated[int, Field(ge=1)] | None = None
 
     @model_validator(mode="after")
     def _validate_geometry(self) -> "EnergonTaskEncoderOptions":
@@ -166,6 +167,24 @@ class EnergonTaskEncoderOptions(NemotronMultimodalTaskEncoderOptions):
             raise ValueError("visual_geometry 'hf' requires processor_chat_template.")
         if self.visual_geometry == "hf" and self.dynamic_image_budget is not None:
             raise ValueError("dynamic_image_budget requires visual_geometry 'dynamic'.")
+        if self.video_frame_count_multiple is not None:
+            if (
+                self.video_frame_count_multiple < self.temporal_patch_size
+                or self.video_frame_count_multiple % self.temporal_patch_size != 0
+            ):
+                raise ValueError(
+                    "video_frame_count_multiple must be >= temporal_patch_size and "
+                    "divisible by it."
+                )
+            if self.video_min_num_frames < self.video_frame_count_multiple:
+                raise ValueError(
+                    "video_min_num_frames must be at least video_frame_count_multiple."
+                )
+            if self.video_max_num_frames % self.video_frame_count_multiple != 0:
+                raise ValueError(
+                    "video_max_num_frames must be divisible by "
+                    "video_frame_count_multiple."
+                )
         return self
 
     media_preprocessing_num_threads: Annotated[int, Field(ge=1)] | None = Field(

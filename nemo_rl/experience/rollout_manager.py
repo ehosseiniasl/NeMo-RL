@@ -3020,7 +3020,9 @@ class RolloutManager:
                     inflight_registry=inflight_registry,
                 )
             except Exception as error:
-                if isinstance(error, UnresolvedCaptureAcknowledgement):
+                if isinstance(
+                    error, (UnresolvedCaptureAcknowledgement, RolloutRedispatchExhausted)
+                ):
                     raise
                 reason = type(error).__name__
                 if classify_rollout_failure(error) is FailureClass.INFRA:
@@ -3096,7 +3098,9 @@ class RolloutManager:
             recovery_group = self._recovery_ledger.get_group(recovery_group_id)
             if recovery_group.status == PromptGroupStatus.GENERATING:
                 recovery_group = self._recovery_ledger.prepare_incomplete_retry(
-                    cut, recovery_group_id
+                    cut,
+                    recovery_group_id,
+                    max_capture_attempts=self._retry_policy.max_infra_attempts,
                 )
         pending_indices = [
             sibling.generation_index

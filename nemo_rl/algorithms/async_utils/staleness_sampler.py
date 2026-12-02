@@ -619,6 +619,28 @@ class ReadyFirstSampler(_GatedSampler):
     ) -> None:
         super().__init__(buffer, gate_window=max_staleness_versions)
         self.max_staleness_versions = max_staleness_versions
+        self._empty_assembly_admission_credits = 0
+
+    @property
+    def empty_assembly_admission_credits(self) -> int:
+        """Return replacement batches earned by discarded, fully filtered assemblies."""
+        return self._empty_assembly_admission_credits
+
+    def restore_empty_assembly_admission_credits(self, credits: int) -> None:
+        """Restore admission credits together with the durable dispatch cursor."""
+        if type(credits) is not int or credits < 0:
+            raise ValueError("empty assembly admission credits must be a non-negative integer")
+        self._empty_assembly_admission_credits = credits
+
+    def discard_empty_training_assembly(self, cut: DataPlaneMutationCut) -> None:
+        """Allow one replacement batch without advancing policy or reusing dispatch IDs."""
+        cut.require_live()
+        self._empty_assembly_admission_credits += 1
+
+    def can_admit(self, *, trainer_version: int) -> bool:
+        return super().can_admit(
+            trainer_version=trainer_version + self._empty_assembly_admission_credits
+        )
 
     async def select(
         self,

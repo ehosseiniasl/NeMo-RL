@@ -805,11 +805,15 @@ class PackedTensor:
     def logical_segment_counts_by_row(self) -> list[int]:
         """Return the number of non-empty media segments in each logical row."""
         if self._row_offsets is None:
-            return [int(tensor is not None) for tensor in self.tensors]
+            return [
+                int(tensor is not None and tensor.numel() > 0)
+                for tensor in self.tensors
+            ]
         assert self._segment_indices is not None
         return [
             sum(
-                self.tensors[physical_index] is not None
+                (tensor := self.tensors[physical_index]) is not None
+                and tensor.numel() > 0
                 for physical_index in self._segment_indices[
                     self._row_offsets[row] : self._row_offsets[row + 1]
                 ]

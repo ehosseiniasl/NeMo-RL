@@ -69,6 +69,10 @@ class AdvantageActor:  # pragma: no cover
         """Wait until this worker's dump chunks are written (before the merge)."""
         await asyncio.to_thread(self._computer.flush_train_data_dump)
 
+    async def discard_train_data_dump(self, step: int) -> None:
+        """Reap this shard's uncommitted dump and reset it for a same-step retry."""
+        await asyncio.to_thread(self._computer.discard_train_data_dump, step)
+
     def get_data_plane_snapshot(self) -> dict[str, Any] | None:
         if not is_metrics_client(self._dp_client):
             return None

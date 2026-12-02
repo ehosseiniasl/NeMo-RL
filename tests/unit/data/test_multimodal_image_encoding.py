@@ -25,6 +25,7 @@ from nemo_rl.data.multimodal_utils import (
     video_path_to_data_url,
 )
 from nemo_rl.environments.nemo_gym_multimodal import (
+    _initial_video_request_url,
     normalize_media_in_examples,
 )
 
@@ -242,6 +243,49 @@ def test_normalize_media_canonicalizes_local_video(tmp_path, monkeypatch):
     assert examples[0]["responses_create_params"]["input"][0]["content"][0] == {
         "type": "input_video",
         "video_url": encoded_url,
+    }
+
+
+def test_normalize_media_uses_video_encoder_and_deduplicates(tmp_path):
+    root = tmp_path / "media"
+    root.mkdir()
+    in_root = root / "clip.mp4"
+    outside = tmp_path / "outside.mp4"
+    in_root.write_bytes(b"inside")
+    outside.write_bytes(b"outside")
+
+    calls: Counter[str] = Counter()
+
+    def tracking_encoder(source: str) -> str:
+        calls[source] += 1
+        return _initial_video_request_url(source, allowed_local_media_path=str(root))
+
+    examples = [
+        _example({"type": "video", "url": str(in_root)}),
+        _example({"type": "input_video", "video_url": str(in_root)}),
+        _example({"type": "video_url", "video_url": {"url": str(outside)}}),
+        _example(
+            {"type": "input_video", "video_url": "https://example.com/remote.mp4"}
+        ),
+    ]
+
+    normalize_media_in_examples(examples, video_encoder=tracking_encoder)
+
+    assert calls == Counter({str(in_root): 1, str(outside): 1})
+    assert examples[0]["responses_create_params"]["input"][0]["content"][0] == {
+        "type": "input_video",
+        "video_url": in_root.resolve().as_uri(),
+    }
+    assert examples[1]["responses_create_params"]["input"][0]["content"][0] == {
+        "type": "input_video",
+        "video_url": in_root.resolve().as_uri(),
+    }
+    assert examples[2]["responses_create_params"]["input"][0]["content"][0][
+        "video_url"
+    ].startswith("data:video/mp4;base64,")
+    assert examples[3]["responses_create_params"]["input"][0]["content"][0] == {
+        "type": "input_video",
+        "video_url": "https://example.com/remote.mp4",
     }
 
 

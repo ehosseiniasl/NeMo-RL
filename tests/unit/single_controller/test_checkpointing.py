@@ -939,6 +939,7 @@ def _actor_master_config(
     metric_name: Optional[str] = None,
     save_optimizer: bool = True,
     checkpoint_must_save_by: Optional[str] = None,
+    max_steps_per_job: Optional[int] = None,
     ft_save_period: Optional[int] = None,
     num_prompts_per_step: int = 2,
     max_num_epochs: int = 1,
@@ -994,6 +995,7 @@ def _actor_master_config(
             save_data_plane=data_plane_checkpoint,
             load_replay_buffer=load_replay_buffer,
             checkpoint_must_save_by=checkpoint_must_save_by,
+            max_steps_per_job=max_steps_per_job,
             ft_save_period=ft_save_period,
         ),
         data_plane={
@@ -1747,6 +1749,96 @@ class TestSaveTrigger:
         assert actor._train_steps == 2
         assert trainer.save_calls == []
         assert _step_dir_names(tmp_path / "checkpoints") == set()
+
+    @pytest.mark.parametrize("defer_finalize", [False, True])
+    @pytest.mark.parametrize("skipped_step", [False, True])
+    @pytest.mark.parametrize(
+        ("restored_step", "budget", "target"),
+        [(0, 10, 10), (10, 10, 20), (7, 3, 10), (190, 10, 200)],
+    )
+    def test_per_job_budget_preserves_global_horizon_and_publishes_resume_state(
+        self, tmp_path, defer_finalize, skipped_step, restored_step, budget, target
+    ):
+        from nemo_rl.algorithms.single_controller_utils.setup import (
+            _maybe_inject_megatron_train_iters,
+        )
+
+        mc = _actor_master_config(
+            tmp_path,
+            max_num_steps=200,
+            max_steps_per_job=budget,
+            save_period=1000,
+            defer_finalize=defer_finalize,
+        )
+        mc.policy["megatron_cfg"] = {"enabled": True}
+        _maybe_inject_megatron_train_iters(mc)
+        state = _initial_grpo_save_state()
+        state.current_step = restored_step
+        state.trainer_version = restored_step
+        state.consumed_samples = restored_step * mc.grpo.num_prompts_per_step
+        trainer = _FakeTrainer()
+        published_at_snapshot: list[int] = []
+
+        def _seed(actor) -> None:
+            if skipped_step:
+                actor._rollout_runtime.steps_allowed_short.update(
+                    range(restored_step, target)
+                )
+                actor._rollout_runtime.batch_shortfall.update(
+                    dict.fromkeys(
+                        range(restored_step, target), mc.grpo.num_prompts_per_step
+                    )
+                )
+
+            async def _save_at_deadline() -> None:
+                checkpoint = tmp_path / "checkpoints" / f"step_{target}"
+                assert (checkpoint / "policy/weights").is_dir()
+                assert (checkpoint / "train_dataloader.pt").is_file()
+                published_at_snapshot.append(
+                    _training_info(tmp_path / "checkpoints", target)["current_step"]
+                )
+
+            actor._rollout_snapshots.save_at_deadline = _save_at_deadline
+
+        actor = _run_train_pump(
+            mc, _make_actor_args(trainer=trainer, save_state=state), seed=_seed
+        )
+
+        assert actor._restored_start_step == restored_step
+        assert actor._train_steps == target
+        assert mc.grpo.max_num_steps == mc.policy["megatron_cfg"]["train_iters"] == 200
+        assert len(trainer.save_calls) == 1
+        assert trainer.save_calls[0]["is_final_checkpoint"] is (target == 200)
+        assert published_at_snapshot == ([] if target == 200 else [target])
+        assert _step_dir_names(tmp_path / "checkpoints") == {f"step_{target}"}
+        info = _training_info(tmp_path / "checkpoints", target)
+        assert info["current_step"] == target
+        expected_consumed = restored_step * mc.grpo.num_prompts_per_step
+        if not skipped_step:
+            expected_consumed += (target - restored_step) * mc.grpo.num_prompts_per_step
+        assert info["consumed_samples"] == expected_consumed
+
+    def test_per_job_budget_requires_checkpointing(self, tmp_path):
+        with pytest.raises(ValueError, match="requires checkpointing.enabled=true"):
+            _actor_master_config(tmp_path, enabled=False, max_steps_per_job=10)
+
+    @pytest.mark.parametrize("budget", [0, -1, True, 1.5, "10"])
+    def test_per_job_budget_rejects_invalid_step_count(self, tmp_path, budget):
+        with pytest.raises(ValueError):
+            _actor_master_config(tmp_path, max_steps_per_job=budget)
+
+    def test_timeout_can_stop_before_per_job_target(self, tmp_path):
+        mc = _actor_master_config(
+            tmp_path,
+            max_num_steps=200,
+            max_steps_per_job=10,
+            save_period=1000,
+            checkpoint_must_save_by="00:00:00:00",
+        )
+        actor = _run_train_pump(mc, _make_actor_args())
+        assert actor._train_steps == 1
+        assert _training_info(tmp_path / "checkpoints", 1)["current_step"] == 1
+        assert mc.grpo.max_num_steps == 200
 
     @pytest.mark.parametrize("defer_finalize", [False, True])
     def test_timeout_saves_and_stops_training_early(self, tmp_path, defer_finalize):
