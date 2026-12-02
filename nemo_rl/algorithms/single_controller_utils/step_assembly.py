@@ -95,6 +95,41 @@ class StepAssembler:
         )
         self._step_assembly = None
 
+    def discard_step_for_retry(self, version: int) -> None:
+        """Discard one unstamped assembly and rebase future losses onto its retry.
+
+        Only ready-first uses this operation. A loss charged while the full
+        assembly awaited worker work belongs to the next assembly; without an
+        optimizer update that next assembly now retries this same version.
+        """
+        assembly = self._step_assembly
+        if (
+            assembly is None
+            or assembly.version != version
+            or assembly.selection_credits is not None
+        ):
+            raise RuntimeError("cannot discard an absent or actively selecting step assembly")
+        if self._runtime.shortfall_reconciliation_pending:
+            raise RuntimeError("cannot discard an assembly with unreconciled shortfall credits")
+        self._runtime.batch_shortfall = {
+            key - int(key > version): value
+            for key, value in self._runtime.batch_shortfall.items()
+            if key != version
+        }
+        self._runtime.steps_allowed_short = {
+            key - int(key > version)
+            for key in self._runtime.steps_allowed_short
+            if key != version
+        }
+        self._allow_short_charges = {
+            key - int(key > version): value
+            for key, value in self._allow_short_charges.items()
+            if key != version
+        }
+        self._assembling_version = version
+        self._step_assembly = None
+        self.advance_assembling_version()
+
     def accounting_step(self, target_step: Optional[int]) -> int:
         """The step a group counts toward: its own, or the one being assembled."""
         return self._assembling_version if target_step is None else target_step

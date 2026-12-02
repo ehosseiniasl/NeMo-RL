@@ -19,6 +19,7 @@ loss_fn:
     zero_outside_topk: false # zero out the teacher logits outside the top k when calculate forward KL loss
 
 checkpointing:
+    max_steps_per_job: null
     enabled: true
     checkpoint_dir: "checkpoints/distillation-${policy.model_name}"
     metric_name: "val:accuracy" # one of "val:" or "train:" followed by the metric name

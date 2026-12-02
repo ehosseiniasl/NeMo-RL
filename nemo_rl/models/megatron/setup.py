@@ -3442,6 +3442,14 @@ def freeze_moe_router_weights(megatron_model: Any) -> Any:
         for layer in model_module.decoder.modules():
             if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
                 layer.mlp.router.weight.requires_grad = False
+        # Freezing also stops expert-bias updates, MTP routers included: global-batch quantile
+        # balancing would otherwise re-derive the bias from every RL batch (ported from NeMo RL
+        # 75920da209, Run 4; requires_grad=False alone does not stop it).
+        mtp = getattr(model_module, "mtp", None)
+        mtp_modules = mtp.modules() if mtp is not None else ()
+        for module in (*model_module.decoder.modules(), *mtp_modules):
+            if hasattr(module, "frozen_expert_bias"):
+                module.frozen_expert_bias = True
 
     return original_model
 

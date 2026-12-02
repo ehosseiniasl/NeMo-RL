@@ -34,6 +34,7 @@ pre-publication ``route_assembly:<reason>`` rejection.
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from collections import Counter
@@ -93,6 +94,7 @@ from nemo_rl.experience.route_assembly import (
     RouteLayout,
     boundary_route_rows,
     execute_route_plan,
+    verify_route_fragment_integrity,
 )
 from nemo_rl.experience.route_plan import (
     ROUTE_PLAN_SCHEMA_VERSION,
@@ -134,6 +136,11 @@ class FinalizedRollout:
     # Gym validates the receipt chain; RL validates selected-call membership.
     model_call_ids: tuple[str, ...] = ()
     media: Optional[dict[str, PackedTensor]] = None
+    # Token spans ``(offset, length)`` in ``token_ids`` anchoring captured
+    # media: authenticated ``CapturedMediaItem.embedding_spans`` when staged,
+    # or the carried prompt range of a media call when a backend does not stage
+    # per-occurrence spans. Empty on text-only and rejected rows.
+    media_token_validity_spans: tuple[tuple[int, int], ...] = ()
     penalty_counts: dict[str, int] = field(default_factory=dict)
     reward_metrics: dict[str, float] = field(default_factory=dict)
     # Sampler top-k per token (policy.generation.top_logprobs): [len(token_ids), k]
@@ -416,6 +423,52 @@ def _media_fields_for_group(rows: list[FinalizedRollout]) -> dict[str, PackedTen
     return stacked
 
 
+def _extras_commitment_valid(call: FetchedStagedCall) -> bool:
+    """Return whether ``call.extras`` matches the receipt-committed digest."""
+    # Gym is optional outside captured-rollout paths.
+    from nemo_gym.token_id_capture.staging.digest import compute_extras_digest
+
+    snapshot = call.snapshot
+    if call.routed_len:
+        return (
+            call.fragment is not None
+            and verify_route_fragment_integrity(
+                call.fragment,
+                extras_digest_version=snapshot.extras_digest_version,
+                expected_extras_digest=snapshot.extras_digest,
+            )
+            and json.loads(call.fragment.extras_metadata_json) == call.extras
+        )
+    return compute_extras_digest(call.extras) == snapshot.extras_digest
+
+
+def _media_token_validity_mask(
+    rows: Sequence[FinalizedRollout], *, max_len: int
+) -> torch.Tensor:
+    """Build ``[N, max_len]`` validity mask marking captured media anchors.
+
+    Only token positions inside each valid media row's authenticated
+    ``media_token_validity_spans`` are True; literal placeholder tokens in
+    prompts, tool outputs, and model generations stay False (for
+    span-authenticated capture), and text-only or invalid placeholder rows are
+    all False.
+    """
+    mask = torch.zeros((len(rows), max_len), dtype=torch.bool)
+    for index, row in enumerate(rows):
+        if not row.valid or not row.media:
+            continue
+        length = len(row.token_ids)
+        for offset, span_len in row.media_token_validity_spans:
+            if offset < 0 or span_len < 0 or offset + span_len > length:
+                raise ValueError(
+                    "Media validity span lies outside row tokens: "
+                    f"span=({offset}, {span_len}), token_len={length}."
+                )
+            if span_len > 0:
+                mask[index, offset : offset + span_len] = True
+    return mask
+
+
 class RolloutReassembler:
     """Receipts -> verified rows -> N-row publish, off the generation hot path."""
 
@@ -547,7 +600,7 @@ class RolloutReassembler:
 
         fetch_fragments = (
             self._router_replay_enabled and not self._defer_routed_experts_to_policy
-        ) or (self._capture_media and forest_training)
+        ) or self._capture_media
         try:
             fetched = self._source.fetch_for_finalization(
                 staging_keys,
@@ -615,7 +668,7 @@ class RolloutReassembler:
         # Media: the presence flags fetched with the base columns say which
         # terminal-chain calls carry pixels; one batched read pulls them,
         # after token verification so a rejected rollout never moves pixels.
-        media, media_failure = self._resolve_media(
+        media, media_token_validity_spans, media_failure = self._resolve_media(
             row, fetched_by_call, verify_occurrences=forest_training
         )
         if media_failure is not None:
@@ -777,6 +830,7 @@ class RolloutReassembler:
             routed_experts=routed_experts,
             route_plan=route_plan,
             media=media,
+            media_token_validity_spans=media_token_validity_spans,
             model_call_ids=tuple(row.model_call_ids),
             output_masks=output_masks,
             penalty_counts=penalty_counts,
@@ -794,51 +848,106 @@ class RolloutReassembler:
         fetched_by_call: dict[str, FetchedStagedCall],
         *,
         verify_occurrences: bool = False,
-    ) -> tuple[Optional[dict[str, PackedTensor]], Optional[str]]:
+    ) -> tuple[
+        Optional[dict[str, PackedTensor]],
+        tuple[tuple[int, int], ...],
+        Optional[str],
+    ]:
         """Read and validate the media columns along the terminal chain.
 
         Each call row holds only the media new to that call (the worker
         slices at the parent chain's item count), so the chain's parts are
         concatenated in order, like the token deltas. Returns
-        ``(media, rejection_reason)``. Text-only partitions and text rollouts
-        return ``(None, None)`` without touching storage; media-carrying
-        rollouts cost exactly one batched tensor read. The media columns live
-        on the call rows themselves, so cleanup needs no extra key.
+        ``(media, validity_spans, rejection_reason)``. Text-only partitions
+        and text rollouts return ``(None, (), None)`` without touching
+        storage; media-carrying rollouts cost exactly one batched tensor read.
+        The media columns live on the call rows themselves, so cleanup needs
+        no extra key.
+
+        When a call carries staged ``media_spans`` (vLLM capture: Nemotron4,
+        Omni image/video, Pixtral), ``verified_media_items`` and
+        ``verify_media_geometry`` authenticate them and emit exact
+        ``embedding_spans`` in ``row.token_ids`` coordinates. When a non-Forest
+        call was staged by a backend without ``media_spans`` (for example MInf)
+        and its extras commitment is valid, ``validity_spans`` falls back to
+        that media call's carried prompt range so generated tokens stay masked
+        out.
         """
         if not self._capture_media:
-            return None, None
+            return None, (), None
+        # Gym is optional outside captured-rollout paths.
+        from nemo_gym.token_id_capture.adapters.vllm import MEDIA_SPANS_FIELD
+
         items: list[FetchedStagedCall] = []
-        descriptors = []
-        for call_id, _carry_len, _generation_len in row.link_spans:
+        item_spans: list[tuple[int, int]] = []
+        descriptors: list[Optional[tuple[Any, ...]]] = []
+        validity_spans: list[tuple[int, int]] = []
+        cursor = 0
+        for call_id, carry_len, generation_len in row.link_spans:
             item = fetched_by_call.get(call_id)
             if item is None:
-                return None, f"media_chain_identity:{call_id}"
+                return None, (), f"media_chain_identity:{call_id}"
             if verify_occurrences:
                 try:
                     occurrences = verified_media_items(item)
                 except (KeyError, TypeError, ValueError) as error:
-                    return None, f"invalid_media_evidence:{error}"
+                    return None, (), f"invalid_media_evidence:{error}"
                 if item.media_present:
                     descriptors.append(occurrences)
             if item.media_present:
                 items.append(item)
+                item_spans.append((cursor, carry_len))
+            cursor += carry_len + generation_len
         if not items:
-            return None, None
+            return None, (), None
         if len({item.media_has_frames for item in items}) != 1:
-            return None, "media_chain_incompatible:mixed image and video calls"
+            return None, (), "media_chain_incompatible:mixed image and video calls"
         try:
             parts = self._source.fetch_media(items)
-            if verify_occurrences:
-                for occurrences, part in zip(descriptors, parts, strict=True):
+        except (KeyError, TypeError, ValueError) as error:
+            return None, (), f"invalid_media_columns:{error}"
+        if not verify_occurrences:
+            for item in items:
+                has_media_spans = (
+                    isinstance(item.extras, dict) and MEDIA_SPANS_FIELD in item.extras
+                )
+                if has_media_spans:
+                    try:
+                        descriptors.append(verified_media_items(item))
+                    except (KeyError, TypeError, ValueError) as error:
+                        return None, (), f"invalid_media_evidence:{error}"
+                elif not _extras_commitment_valid(item):
+                    return (
+                        None,
+                        (),
+                        "invalid_media_evidence:Media extras commitment mismatch",
+                    )
+                else:
+                    descriptors.append(None)
+        try:
+            for occurrences, part in zip(descriptors, parts, strict=True):
+                if occurrences is not None:
                     verify_media_geometry(occurrences, part)
         except (KeyError, TypeError, ValueError) as error:
-            return None, f"invalid_media_columns:{error}"
+            return None, (), f"invalid_media_columns:{error}"
+        for item, (call_cursor, carry_len), occurrences in zip(
+            items, item_spans, descriptors, strict=True
+        ):
+            if occurrences is not None:
+                span_shift = call_cursor - item.snapshot.prev_len
+                for occ in occurrences:
+                    validity_spans.extend(
+                        (offset + span_shift, span_len)
+                        for offset, span_len in occ.embedding_spans
+                    )
+            else:
+                validity_spans.append((call_cursor, carry_len))
         try:
             combined = _concat_media(parts)
             media = _trainer_media(combined)
         except (TypeError, ValueError, RuntimeError) as error:
-            return None, f"media_chain_incompatible:{error}"
-        return media, None
+            return None, (), f"media_chain_incompatible:{error}"
+        return media, tuple(validity_spans), None
 
     def _execute_direct_plan(
         self,
@@ -1449,6 +1558,10 @@ class RolloutReassembler:
             assert self._media_columns is not None
             media_fields = _empty_trainer_media(self._media_columns, len(rows))
         train_batch.update(media_fields)
+        if media_fields:
+            train_batch["media_token_validity_mask"] = _media_token_validity_mask(
+                layouts, max_len=max_len
+            )
         sample_ids, fields, tags = pack_payload(
             train_batch,
             weight_version=group_min_wv,
@@ -1907,6 +2020,7 @@ class RolloutReassembler:
                         routed_experts=None,
                         route_plan=None,
                         media=None,
+                        media_token_validity_spans=(),
                         output_masks={},
                     )
                     for _ in segments

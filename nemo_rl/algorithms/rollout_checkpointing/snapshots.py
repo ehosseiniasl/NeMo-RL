@@ -714,6 +714,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
         state = CapturedRolloutState(
             dataloader_state=dataloader_state,
             sampler_dispatch_index=self._sampler.dispatch_index,
+            sampler_empty_assembly_admission_credits=getattr(
+                self._sampler, "empty_assembly_admission_credits", 0
+            ),
             next_nemo_gym_task_index=next_nemo_gym_task_index,
             replacement_reserve=replacement_reserve,
             replay_metadata=replay_metadata,
@@ -1067,6 +1070,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
                         trainer_version=expected_trainer_version,
                         current_epoch=snapshot_epoch,
                         sampler_dispatch_index=snapshot_cut.sampler_dispatch_index,
+                        sampler_empty_assembly_admission_credits=(
+                            snapshot_cut.sampler_empty_assembly_admission_credits
+                        ),
                         next_nemo_gym_task_index=snapshot_cut.next_nemo_gym_task_index,
                         mutation_version=snapshot_cut.mutation_version,
                         rolled_back_train_group_count=(
@@ -1360,23 +1366,29 @@ class RolloutSnapshotter(_UsesRolloutParts):
     async def save_at_deadline(self) -> None:
         """Save the environment state the deadline's trainer checkpoint lacks.
 
-        The run stops after this, so nothing later would snapshot it. A failure
-        that leaves checkpoint state consistent only warns: the trainer
-        checkpoint is durable, and a restore from it redoes the unfinished turns.
+        Before the first train step, require a durable bootstrap snapshot even
+        when the environment keeps no turn state. Later failures that leave
+        checkpoint state consistent only warn: the trainer checkpoint is
+        durable, and a restore from it redoes the unfinished turns.
         """
-        if not self._environment_checkpoint.holds_rollout_state:
+        pre_step = self._read_progress().train_steps == 0
+        if not pre_step and not self._environment_checkpoint.holds_rollout_state:
             return
         # The pump need not also answer the trainer checkpoint's wakeup.
         self._wakeup.clear()
-        # Runs while step_N's policy write is still landing; the snapshot is
-        # moved under step_N once it is published.
-        outcome = await self._attempt(force=True, staged=True)
+        # Only positive steps have a pending policy write to stage beside. At
+        # step zero, publish directly under the durable bootstrap identity.
+        outcome = await self._attempt(force=True, staged=not pre_step)
         if isinstance(outcome, Exception):
             problem = f"failed: {type(outcome).__name__}: {outcome}"
         elif not outcome.saved:
             problem = f"was skipped ({outcome.reason})"
         else:
             return
+        if pre_step:
+            raise RuntimeError(
+                f"required pre-step rollout checkpoint at the checkpoint deadline {problem}"
+            ) from (outcome if isinstance(outcome, Exception) else None)
         warnings.warn(
             f"rollout snapshot at the checkpoint deadline {problem}; a restore "
             "redoes the unfinished turns from the trainer checkpoint",

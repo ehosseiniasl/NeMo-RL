@@ -483,6 +483,8 @@ class GRPOSaveState:
     # SingleController only: exact last admitted dispatch batch. None preserves
     # compatibility with checkpoints that only recorded the trainer version.
     sampler_dispatch_index: Optional[int] = None
+    # Ready-first only: replacement admission batches, never optimizer updates.
+    sampler_empty_assembly_admission_credits: int = 0
     # adaptive-ppo-clip's upper-bound offset k. None when adaptive-ppo-clip is
     # off and on checkpoints that predate it.
     cur_adaptive_ppo_clip_k: Optional[float] = None

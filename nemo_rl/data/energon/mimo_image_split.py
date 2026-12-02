@@ -505,9 +505,11 @@ def select_encoder_shard_media(
     A pack with no media, or with fewer units than shards, gives empty rows.
 
     The placeholder check compares the whole pack: the sum of its output counts
-    with its image tokens. Each range is consistent by construction, because
-    the output count of every unit comes from the same visual plan that
-    expanded that unit's placeholders.
+    with its image tokens. When ``media_token_validity_mask`` is present in
+    ``batch``, only masked image-token positions count as placeholders, keeping
+    the check aligned with ``_mimo_media_anchors``. Each range is consistent by
+    construction, because the output count of every unit comes from the same
+    visual plan that expanded that unit's placeholders.
 
     With ``row_groups``, the media of each ``[start, end)`` group of rows is
     cut as one sequence, so the outputs of shards ``0..count-1`` joined in
@@ -530,6 +532,16 @@ def select_encoder_shard_media(
     frames = batch["num_frames"]
     counts = batch.get(MIMO_MEDIA_OUTPUT_COUNTS_KEY)
     input_ids = batch.get("input_ids")
+    validity = batch.get("media_token_validity_mask")
+    if (
+        isinstance(validity, torch.Tensor)
+        and isinstance(input_ids, torch.Tensor)
+        and tuple(validity.shape) != tuple(input_ids.shape)
+    ):
+        raise ValueError(
+            "media_token_validity_mask must align with input_ids: "
+            f"mask={tuple(validity.shape)}, input_ids={tuple(input_ids.shape)}."
+        )
     num_rows = len(pixels)
     if any(len(value) != num_rows for value in (sizes, frames)) or (
         counts is not None and len(counts) != num_rows
@@ -624,7 +636,10 @@ def select_encoder_shard_media(
                     f"{None if row_counts is None else row_counts.numel()}."
                 )
             if image_token_id is not None and isinstance(input_ids, torch.Tensor):
-                placeholders = int((input_ids[row] == image_token_id).sum())
+                anchors = input_ids[row] == image_token_id
+                if isinstance(validity, torch.Tensor):
+                    anchors &= validity[row].bool()
+                placeholders = int(anchors.sum())
                 if placeholders != int(row_counts.sum()):
                     raise ValueError(
                         "Media output counts disagree with the image placeholders: "

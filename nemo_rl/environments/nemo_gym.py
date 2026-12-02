@@ -436,6 +436,13 @@ def _normalize_nemo_gym_episode_result(
     _require_nemo_gym_response_without_capture(
         row, result, token_capture_enabled=token_capture_enabled
     )
+    if response.harness_routing is not None:
+        routing = response.harness_routing.model_dump()
+        if result.get("harness_routing") not in (None, routing):
+            raise RolloutDataFailure(
+                "NeMo-Gym episode envelope and result have conflicting harness_routing"
+            )
+        result = {**result, "harness_routing": routing}
     return {
         **result,
         "_ng_episode_id": response.episode_id.model_dump(),
@@ -2321,7 +2328,7 @@ Depending on your data shape, you may want to change these values."""
             key: value
             for key, value in result.items()
             if isinstance(value, (str, int, float, bool))
-            or key in ("_ng_episode_id", "_ng_task_id")
+            or key in ("_ng_episode_id", "_ng_task_id", "harness_routing")
         }
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]

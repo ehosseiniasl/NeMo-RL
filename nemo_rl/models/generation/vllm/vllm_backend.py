@@ -2467,23 +2467,31 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 coverage = self._new_model_update_coverage()
                 native_layerwise_refit = self._uses_native_layerwise_refit("collective")
                 with self._weight_update_lifecycle("collective") as finalize:
-                    load_weights = self._load_weights
-                    if coverage is not None:
-                        load_weights = lambda weights: self._load_weights(
-                            weights, coverage=coverage
-                        )
-                    packed_broadcast_consumer(
-                        iterator=iter(self.state_dict_info.items()),
-                        group=self.model_update_group,
-                        src=0,
-                        post_unpack_func=load_weights,
-                        # Double buffering (num_buffers > 1) causes a race condition
-                        # when using native_layerwise_refit: deferred weight_loader
-                        # replays may read a buffer while the other stream refills it.
-                        num_buffers=1 if native_layerwise_refit else None,
+                    validate_update = getattr(
+                        self.model_runner.model, "_nrl_weight_update_context", None
                     )
-                    if coverage is not None:
-                        coverage.require_complete()
+                    with (
+                        validate_update()
+                        if validate_update is not None
+                        else nullcontext()
+                    ):
+                        load_weights = self._load_weights
+                        if coverage is not None:
+                            load_weights = lambda weights: self._load_weights(
+                                weights, coverage=coverage
+                            )
+                        packed_broadcast_consumer(
+                            iterator=iter(self.state_dict_info.items()),
+                            group=self.model_update_group,
+                            src=0,
+                            post_unpack_func=load_weights,
+                            # Double buffering (num_buffers > 1) causes a race condition
+                            # when using native_layerwise_refit: deferred weight_loader
+                            # replays may read a buffer while the other stream refills it.
+                            num_buffers=1 if native_layerwise_refit else None,
+                        )
+                        if coverage is not None:
+                            coverage.require_complete()
                     finalize()
 
         except Exception as e:

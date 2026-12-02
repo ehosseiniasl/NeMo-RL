@@ -1829,9 +1829,19 @@ class TestSetup:
         validate_single_controller_config(mc)
 
     @pytest.mark.parametrize(
-        ("interval_s", "on_trainer_checkpoint", "must_save_by"),
-        [(1.0, True, None), (None, True, None), (None, False, "01:00:00:00")],
-        ids=["periodic", "every-trainer-checkpoint", "deadline-only"],
+        ("interval_s", "on_trainer_checkpoint", "must_save_by", "job_budget"),
+        [
+            (1.0, True, None, None),
+            (None, True, None, None),
+            (None, False, "01:00:00:00", None),
+            (None, False, None, 10),
+        ],
+        ids=[
+            "periodic",
+            "every-trainer-checkpoint",
+            "deadline-only",
+            "job-budget-only",
+        ],
     )
     def test_periodic_checkpointing_warns_without_per_step_trainer_anchors(
         self,
@@ -1840,6 +1850,7 @@ class TestSetup:
         interval_s,
         on_trainer_checkpoint,
         must_save_by,
+        job_budget,
     ):
         mc = _make_master_config(colocated=False, backend="vllm")
         mc.checkpointing.checkpoint_dir = str(tmp_path / "checkpoints")
@@ -1847,6 +1858,7 @@ class TestSetup:
         mc.checkpointing.save_data_plane = True
         mc.checkpointing.save_period = 2
         mc.checkpointing.checkpoint_must_save_by = must_save_by
+        mc.checkpointing.max_steps_per_job = job_budget
         mc.policy["generation"].update(
             {
                 "model_name": "test-model",

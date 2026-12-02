@@ -240,6 +240,8 @@ class RolloutSnapshotManifest:
     bootstrap_fingerprint: Optional[str]
     # None preserves the trainer counter when loading an older snapshot.
     next_nemo_gym_task_index: Optional[int] = None
+    # Absent on older manifests; no discarded-assembly admission was granted.
+    sampler_empty_assembly_admission_credits: int = 0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> RolloutSnapshotManifest:
@@ -273,6 +275,9 @@ class RolloutSnapshotManifest:
             raise ValueError(
                 "rollout snapshot next_nemo_gym_task_index must be a non-negative integer"
             )
+        empty_assembly_credits = raw.get("sampler_empty_assembly_admission_credits", 0)
+        if type(empty_assembly_credits) is not int or empty_assembly_credits < 0:
+            raise ValueError("rollout snapshot empty assembly admission credits must be a non-negative integer")
         manifest = cls(
             schema_version=raw["schema_version"],
             base_train_step=raw["base_train_step"],
@@ -283,6 +288,7 @@ class RolloutSnapshotManifest:
             rolled_back_train_group_count=raw["rolled_back_train_group_count"],
             bootstrap_fingerprint=fingerprint,
             next_nemo_gym_task_index=next_nemo_gym_task_index,
+            sampler_empty_assembly_admission_credits=empty_assembly_credits,
         )
         if manifest.schema_version != ROLLOUT_SNAPSHOT_SCHEMA_VERSION:
             raise ValueError(

@@ -1465,13 +1465,15 @@ def setup_single_controller(
             rollout_checkpoint_cfg.snapshot_attempt_interval_s is None
             and not rollout_checkpoint_cfg.snapshot_on_trainer_checkpoint
             and master_config.checkpointing.checkpoint_must_save_by is None
+            and master_config.checkpointing.max_steps_per_job is None
         ):
             raise ValueError(
                 f"rollout_recovery.target_level={recovery_target!r} would never save "
                 "environment state: set "
                 "rollout_checkpointing.snapshot_on_trainer_checkpoint=true, "
                 "rollout_checkpointing.snapshot_attempt_interval_s, or "
-                "checkpointing.checkpoint_must_save_by"
+                "checkpointing.checkpoint_must_save_by, or "
+                "checkpointing.max_steps_per_job"
             )
         if not master_config.token_capture.enabled:
             raise ValueError(
@@ -1853,6 +1855,9 @@ def setup_single_controller(
         save_state.current_epoch = resolved_snapshot.manifest.current_epoch
         save_state.sampler_dispatch_index = (
             resolved_snapshot.manifest.sampler_dispatch_index
+        )
+        save_state.sampler_empty_assembly_admission_credits = (
+            resolved_snapshot.manifest.sampler_empty_assembly_admission_credits
         )
         if resolved_snapshot.manifest.next_nemo_gym_task_index is not None:
             save_state.next_nemo_gym_task_index = (

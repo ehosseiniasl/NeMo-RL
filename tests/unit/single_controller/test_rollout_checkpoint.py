@@ -266,6 +266,27 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     )
 
 
+@pytest.mark.parametrize(("before", "after"), [(None, 10), (10, 3)])
+def test_per_job_budget_is_operational_for_resume_fingerprint(before, after) -> None:
+    base = {
+        "env": {},
+        "grpo": {"max_num_steps": 200},
+        "checkpointing": CheckpointingConfig.model_construct(
+            enabled=True, max_steps_per_job=before
+        ),
+    }
+    resumed = {
+        **base,
+        "checkpointing": CheckpointingConfig.model_construct(
+            enabled=True, max_steps_per_job=after
+        ),
+    }
+    fingerprint = bootstrap_fingerprint(cast(Any, _DumpedConfig(base)))
+    assert fingerprint == bootstrap_fingerprint(cast(Any, _DumpedConfig(resumed)))
+    resumed["grpo"] = {"max_num_steps": 201}
+    assert fingerprint != bootstrap_fingerprint(cast(Any, _DumpedConfig(resumed)))
+
+
 def test_bootstrap_fingerprint_includes_unknown_config_by_default() -> None:
     base = {"custom_algo": {"semantic_setting": "one"}}
     changed = {"custom_algo": {"semantic_setting": "two"}}

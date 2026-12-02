@@ -183,6 +183,16 @@ class DebugWriter(ABC):
         self.step = None
         self.rows = 0
 
+    def discard_step(self, step: int) -> None:
+        """Reap uncommitted writes and reset a retry without publishing a completed step."""
+        self.flush()
+        if self.step is not None and self.step > step:
+            raise ValueError("cannot discard before this writer's active training dump step")
+        # An idle pool shard can still name an older successfully merged step.
+        if self.step == step:
+            self.step = None
+            self.rows = 0
+
     def _submit(self, fn: Callable[..., None], *args: Any) -> None:
         """Run fn(*args) in the background process, with at most two pending."""
         if self._executor is None:
