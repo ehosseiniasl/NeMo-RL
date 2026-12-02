@@ -3442,6 +3442,102 @@ def test_nemotron4_worker_retains_mixed_media_and_rejects_changed_pixels(dp) -> 
         )
 
 
+def test_sync_capture_preserves_native_clip_crop_tokens_and_group_carry(
+    dp, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    from nemo_rl.data_plane.column_io import read_columns
+    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+    from nemo_rl.experience import sync_token_capture as sync
+
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=2,
+    )
+    kwargs = dict(
+        nemotron4=spec, patch_size=2, image_token_id=18, media_family="nemotron4"
+    )
+    results = []
+    for index in range(2):
+        owner = f"r{index}"
+        clip = append_nemotron4_observation(
+            None,
+            modality="video",
+            frames=[torch.full((3, 8, 12), 2.0)] * 2,
+            temporal_patch_size=2,
+        )
+        first, media = stage(dp, clip, rollout_id=owner, capture_kwargs=kwargs)
+        crop = append_nemotron4_observation(
+            clip,
+            modality="image",
+            frames=[torch.full((3, 12, 8), 3.0)],
+            temporal_patch_size=2,
+        )
+        second, _ = stage(
+            dp,
+            crop,
+            rollout_id=owner,
+            parent=first,
+            retained=media.items,
+            call_id="c2",
+            capture_kwargs=kwargs,
+        )
+        results.append(
+            {
+                "rollout_id": owner,
+                "receipt": receipt(first, second, rollout_id=owner),
+                "full_result": {
+                    "reward": float(index),
+                    "instance_config": {"mask_sample": False},
+                },
+            }
+        )
+    rows = [
+        {"agent_ref": {"type": "responses_api_agents", "name": "claweval_opencode"}}
+    ] * 2
+
+    async def collected(*args):
+        return [SimpleNamespace(group_index=0, rows=rows, results=results)]
+
+    monkeypatch.setattr(sync, "_collect_sync_receipts", collected)
+    generation = MagicMock()
+    generation._token_capture_media = MediaColumnSpec(torch.float32, 2)
+    config = SimpleNamespace(
+        token_capture={"enabled": True, "staging_partition": "staging"},
+        env={"nemo_gym": {}, "should_mask_flagged_samples": True},
+        policy={"max_total_sequence_length": 1000},
+        grpo=SimpleNamespace(length_penalty=None),
+        reward_penalties=None,
+    )
+    meta, carry, metrics, _ = sync.captured_sync_rollout_to_tq(
+        input_batch=BatchedDataDict({"loss_multiplier": torch.ones(2)}),
+        task_to_env={},
+        config=config,
+        generation=generation,
+        tokenizer=SimpleNamespace(pad_token_id=0),
+        dp_client=dp,
+        partition_id="train",
+        group_size=2,
+        finish_generation=True,
+        carry_keys=None,
+        weight_version=3,
+    )
+    assert carry["total_reward"].tolist() == [0.0, 1.0]
+    assert carry["response_token_lengths"].tolist() == [[2, 2], [2, 2]]
+    assert metrics["mean_gen_tokens_per_sample"] == 4.0
+    assert carry["loss_multiplier"].tolist() == [1.0, 1.0]
+    assert "pixel_values" not in carry and "generation_logprobs" not in carry
+    fields = read_columns(dp, meta, meta.fields)
+    assert fields["num_frames"].as_tensor().tolist() == [2, 1, 2, 1]
+    assert fields["token_mask"].sum(dim=1).tolist() == [4, 4]
+    assert dp.list_sample_ids("staging") == []
+    generation.set_rollout_weight_version.assert_called_once_with(3)
+    generation.finish_generation.assert_called_once_with()
+
+
 def test_vllm_worker_nemotron4_setup_reads_video_temporal_patch_size_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -136,6 +136,7 @@ class FinalizedRollout:
     # Gym validates the receipt chain; RL validates selected-call membership.
     model_call_ids: tuple[str, ...] = ()
     media: Optional[dict[str, PackedTensor]] = None
+    media_modalities: tuple[str, ...] = ()
     # Token spans ``(offset, length)`` in ``token_ids`` anchoring captured
     # media: authenticated ``CapturedMediaItem.embedding_spans`` when staged,
     # or the carried prompt range of a media call when a backend does not stage
@@ -219,6 +220,10 @@ class FinalizedGroup:
     reward_mask_sample: list[bool] = field(default_factory=list)
     reward_truncated: list[bool] = field(default_factory=list)
     reward_original: list[float] = field(default_factory=list)
+    # Exact per-call generation lengths in physical row order. The synchronous
+    # trainer uses these for its ordinary response-length carry without fetching
+    # full token payloads or reconstructing media from transcript text.
+    generation_lengths: list[tuple[int, ...]] = field(default_factory=list)
     loss_multiplier: float = 1.0
     # True when the finalizer rejected the whole group as a structural outcome
     # (see drop_reason); the caller aborts the slot instead of committing it.
@@ -796,6 +801,8 @@ class RolloutReassembler:
                     flags.malformed_thinking and call_id not in loss_excluded_call_ids
                 ] * generation_len
                 position = end
+        from nemo_gym.token_id_capture.adapters.vllm import MEDIA_SPANS_FIELD
+
         return FinalizedRollout(
             rollout_id=rollout_id,
             valid=True,
@@ -821,6 +828,15 @@ class RolloutReassembler:
             routed_experts=routed_experts,
             route_plan=route_plan,
             media=media,
+            media_modalities=tuple(
+                occurrence.modality
+                for call_id in row.model_call_ids
+                if fetched_by_call[call_id].media_present
+                and MEDIA_SPANS_FIELD in fetched_by_call[call_id].extras
+                for occurrence in verified_media_items(fetched_by_call[call_id])
+            )
+            if media is not None
+            else (),
             media_token_validity_spans=media_token_validity_spans,
             model_call_ids=tuple(row.model_call_ids),
             output_masks=output_masks,
@@ -1200,6 +1216,10 @@ class RolloutReassembler:
             witness_disagreements
         )
         rejection_reasons: Counter[str] = Counter()
+        for modality in ("image", "video"):
+            metrics[f"finalize/{modality}_occurrences"] = float(
+                sum(row.media_modalities.count(modality) for row in rows if row.valid)
+            )
         for row in rows:
             if not row.valid:
                 reason_bucket = (row.rejection_reason or "unknown").split(":", 1)[0]
@@ -1646,6 +1666,7 @@ class RolloutReassembler:
             canonical_output_tokens=sum(
                 int(mask) for row in valid_rows for mask in row.token_mask
             ),
+            generation_lengths=[row.generation_lengths for row in rows],
             metrics=metrics,
             reward_observations=reward_observations,
             reward_mask_sample=reward_mask_sample,

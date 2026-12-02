@@ -584,6 +584,8 @@ class MasterConfig(BaseModel, extra="allow"):
     data_plane: Optional[DataPlaneConfig] = None
     on_policy_distillation: Optional[OnPolicyDistillationConfig] = None
     telemetry: Optional[TelemetryConfig] = None
+    # Explicit opt-in to serving-owned capture for the synchronous TQ Gym path.
+    token_capture: Optional[dict[str, Any]] = None
 
 
 # ===============================================================================
@@ -779,6 +781,10 @@ def setup(
     """
     # Start timing the entire setup process
     setup_start_time = time.perf_counter()
+
+    from nemo_rl.experience.sync_token_capture import prepare_sync_capture
+
+    sync_capture = prepare_sync_capture(master_config)
 
     # Extract individual configs for easier access
     policy_config = master_config.policy
@@ -1100,6 +1106,7 @@ def setup(
             use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
             policy_api_key=policy_api_key,
             turn_checkpointing_enabled=False,
+            **({"token_capture": sync_capture} if sync_capture else {}),
         )
         train_splits = (
             {f"train[{name}]": split for name, split in dataset.items()}
@@ -1999,6 +2006,11 @@ def setup(
 
     # Record when worker initialization completes (for calculating other setup time)
     worker_init_complete_time = time.perf_counter() - setup_start_time
+
+    if sync_capture:
+        from nemo_rl.experience.sync_token_capture import install_sync_capture
+
+        install_sync_capture(master_config, policy, policy_generation, processor)
 
     # print the node IP and GPU ID of the policy workers for debugging
     policy.print_node_ip_and_gpu_id()

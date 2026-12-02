@@ -147,6 +147,7 @@ class SyncRolloutActor:
         task_to_env_override: Optional[dict[str, EnvironmentInterface]] = None,
         carry_keys: Optional[list[str]] = None,
         apply_length_penalty: bool = False,
+        weight_version: int | None = None,
     ) -> tuple[
         KVBatchMeta,
         dict[str, Any],
@@ -248,6 +249,25 @@ class SyncRolloutActor:
 
         # Rollout dispatch (mirrors grpo_sync.py:294-349).
         if should_use_nemo_gym(cfg):
+            from nemo_rl.experience.sync_token_capture import (
+                captured_sync_rollout_to_tq,
+                sync_capture_settings,
+            )
+
+            if sync_capture_settings(cfg) is not None:
+                return captured_sync_rollout_to_tq(
+                    input_batch=input_batch,
+                    task_to_env=task_to_env,
+                    config=cfg,
+                    generation=self.policy_generation,
+                    tokenizer=self.tokenizer,
+                    dp_client=self._dp_client,
+                    partition_id=partition_id,
+                    group_size=group_size,
+                    finish_generation=finish_generation,
+                    carry_keys=carry_keys,
+                    weight_version=weight_version,
+                )
             r = run_nemo_gym_rollout_sync(
                 **common,
                 max_seq_len=None,
