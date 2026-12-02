@@ -37,6 +37,7 @@ from nemo_rl.data.multimodal_utils import (
     MIMO_MEDIA_OUTPUT_COUNTS_KEY,
     PackedTensor,
     mimo_media_output_counts,
+    radio_token_count,
 )
 
 # Media fields that the split selects per range. Every other PackedTensor field
@@ -383,7 +384,11 @@ def apply_encoder_media_split(
     the ``[start, end)`` rows of each microbatch, so its media is cut as one
     sequence and the joined outputs follow its token order.
     """
-    attach_mimo_media_output_counts(batch, patch_dim=split.patch_dim)
+    attach_mimo_media_output_counts(
+        batch,
+        patch_dim=split.patch_dim,
+        temporal_patch_size=split.temporal_patch_size,
+    )
     batch.update(
         select_encoder_shard_media(
             batch,
@@ -398,7 +403,10 @@ def apply_encoder_media_split(
 
 
 def attach_mimo_media_output_counts(
-    batch: MutableMapping[str, Any], *, patch_dim: int
+    batch: MutableMapping[str, Any],
+    *,
+    patch_dim: int,
+    temporal_patch_size: int = 1,
 ) -> None:
     """Give a rollout batch the per-media output counts the encoder split needs.
 
@@ -406,8 +414,8 @@ def attach_mimo_media_output_counts(
     this is a no-op for them beyond an agreement check. GRPO batches never run
     that encoder, and ``select_encoder_shard_media`` treats missing counts as
     "unknown", which would leave encoder ranks unable to validate their media
-    rows. Rebuilding them from ``imgs_sizes`` keeps one row per pack, matching
-    the layout the split expects.
+    rows. Rebuilding them from ``imgs_sizes`` (and ``num_frames`` for videos)
+    keeps one row per pack, matching the layout the split expects.
     """
     pixels = batch.get("pixel_values")
     if pixels is None:
@@ -415,6 +423,11 @@ def attach_mimo_media_output_counts(
     sizes = batch.get("imgs_sizes")
     if not isinstance(sizes, PackedTensor):
         raise ValueError("MIMO media output counts require 'imgs_sizes'.")
+    frames = batch.get("num_frames")
+    if frames is not None and (
+        not isinstance(frames, PackedTensor) or len(frames) != len(sizes)
+    ):
+        raise ValueError("MIMO media output counts require matching 'num_frames'.")
 
     rows: list[Optional[torch.Tensor]] = []
     for row in range(len(sizes)):
@@ -422,7 +435,35 @@ def attach_mimo_media_output_counts(
         if row_sizes is None:
             rows.append(None)
             continue
-        rows.append(mimo_media_output_counts(row_sizes, patch_dim=patch_dim))
+        row_frames = _row_value(frames, row) if frames is not None else None
+        if row_frames is None:
+            rows.append(mimo_media_output_counts(row_sizes, patch_dim=patch_dim))
+            continue
+        frame_sizes = [
+            (int(height), int(width))
+            for height, width in torch.as_tensor(row_sizes).reshape(-1, 2).tolist()
+        ]
+        frame_counts = [int(value) for value in row_frames.reshape(-1).tolist()]
+        units = media_units(
+            frame_sizes,
+            frame_counts,
+            patch_dim=patch_dim,
+            temporal_patch_size=temporal_patch_size,
+            frame_weight=0,
+        )
+        rows.append(
+            torch.tensor(
+                [
+                    radio_token_count(
+                        height=frame_sizes[unit.frame_start][0],
+                        width=frame_sizes[unit.frame_start][1],
+                        patch_dim=patch_dim,
+                    )
+                    for unit in units
+                ],
+                dtype=torch.int32,
+            )
+        )
 
     existing = batch.get(MIMO_MEDIA_OUTPUT_COUNTS_KEY)
     if isinstance(existing, PackedTensor):

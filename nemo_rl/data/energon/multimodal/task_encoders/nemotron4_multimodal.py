@@ -455,6 +455,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
         video_min_num_frames: int = 8,
         video_max_num_frames: int = 32,
         video_default_fps: int = 2,
+        video_frame_count_multiple: int | None = None,
         video_frame_temporal_jitter: bool = False,
         video_aug_scale_frames_up: int | None = None,
         video_aug_scale_resolution_up: int | None = None,
@@ -489,6 +490,7 @@ class Nemotron4MultiModalProcessorAdapter(_NemotronVisualProcessorAdapter):
             video_min_num_frames=video_min_num_frames,
             video_max_num_frames=video_max_num_frames,
             video_default_fps=video_default_fps,
+            video_frame_count_multiple=video_frame_count_multiple,
             video_frame_temporal_jitter=video_frame_temporal_jitter,
             video_aug_scale_frames_up=video_aug_scale_frames_up,
             video_aug_scale_resolution_up=video_aug_scale_resolution_up,
@@ -994,6 +996,8 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
         options = (loader.get("task_encoder") or {}).get("options")
         if isinstance(options, dict):
             options.pop("tokenizer_backend", None)
+            if options.get("video_frame_count_multiple") is None:
+                options.pop("video_frame_count_multiple", None)
         if (
             isinstance(options, dict)
             and options.get("prompt_format") == "processor_chat_template"
@@ -1023,6 +1027,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
         video_min_num_frames: int = 8,
         video_max_num_frames: int = 32,
         video_default_fps: int = 2,
+        video_frame_count_multiple: int | None = None,
         video_frame_temporal_jitter: bool = False,
         video_aug_scale_frames_up: int | None = None,
         video_aug_scale_resolution_up: int | None = None,
@@ -1085,6 +1090,7 @@ class Nemotron4MultiModalTaskEncoder(GenericSFTTaskEncoder):
                 video_min_num_frames=video_min_num_frames,
                 video_max_num_frames=video_max_num_frames,
                 video_default_fps=video_default_fps,
+                video_frame_count_multiple=video_frame_count_multiple,
                 video_frame_temporal_jitter=video_frame_temporal_jitter,
                 video_aug_scale_frames_up=video_aug_scale_frames_up,
                 video_aug_scale_resolution_up=video_aug_scale_resolution_up,

@@ -3794,6 +3794,15 @@ class MegatronPolicyWorkerImpl(
                 f"tower's patch_dim, which {type(provider).__name__} does not "
                 "carry."
             )
+        provider_temporal_patch_size = getattr(
+            provider, "video_temporal_patch_size", None
+        )
+        temporal_patch_size = (
+            int(provider_temporal_patch_size)
+            if type(provider_temporal_patch_size) is int
+            and provider_temporal_patch_size > 0
+            else mimo_config.encoder_media_split_temporal_patch_size
+        )
         # image_token_id is deliberately left unresolved here. Only GRPO splits
         # media through this worker -- it is the one caller that passes
         # split_encoder_media=True -- while SFT arrives with the Energon task
@@ -3805,7 +3814,7 @@ class MegatronPolicyWorkerImpl(
         return EncoderMediaSplit(
             shard=shard,
             patch_dim=int(patch_dim),
-            temporal_patch_size=mimo_config.encoder_media_split_temporal_patch_size,
+            temporal_patch_size=temporal_patch_size,
             frame_weight=mimo_config.encoder_media_split_frame_weight,
         )
 

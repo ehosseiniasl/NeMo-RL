@@ -466,7 +466,7 @@ class VllmAsyncGenerationWorkerImpl(
         self._capture_patch_size: int | None = None
         self._capture_image_token_id: int | None = None
         # "omni" (Nemotron Omni dynamic tiler), "pixtral" (vLLM Mistral3) or
-        # "nemotron4" (native Nemotron4 images): the
+        # "nemotron4" (native Nemotron4 images and videos): the
         # family the driver picked, set by setup_token_capture with media.
         self._capture_media_family: str = "omni"
         self._capture_spatial_merge_size: int | None = None
@@ -995,6 +995,7 @@ class VllmAsyncGenerationWorkerImpl(
                     spatial_merge_size=processor.spatial_merge_size,
                     image_break_token_id=token_id(processor.image_break_token_id),
                     image_end_token_id=token_id(processor.image_end_token_id),
+                    temporal_patch_size=int(info.get_video_temporal_patch_size()),
                 )
             elif media_family == "pixtral":
                 if not isinstance(info, Mistral3ProcessingInfo):

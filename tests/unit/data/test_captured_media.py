@@ -805,7 +805,16 @@ def test_worker_restart_validates_retained_media(
         assert excinfo.value.code == "retained_media_changed"
 
 
-def _stage_media_prefix(dp, tokens, prompt):
+def _stage_media_prefix(
+    dp,
+    tokens,
+    prompt,
+    *,
+    media_family: str = "omni",
+    patch_size: int = 1,
+    nemotron4: Nemotron4CaptureSpec | None = None,
+    pixel_dtype: torch.dtype = torch.float32,
+):
     """Capture a media call with prefix cuts on and stage its first prefix row.
 
     Returns the worker, the captured media, and the row's staging key; the row
@@ -815,10 +824,11 @@ def _stage_media_prefix(dp, tokens, prompt):
         _capture_media=True,
         _hash_captured_media=True,
         _capture_image_token_id=18,
-        _capture_patch_size=1,
-        _capture_media_family="omni",
+        _capture_patch_size=patch_size,
+        _capture_media_family=media_family,
         _capture_spatial_merge_size=None,
         _capture_cast_pixel_dtype=None,
+        _capture_nemotron4=nemotron4,
     )
     admission = CaptureAdmission(
         rollout_id="r0", model_call_id="c1", prev_len=0, mode="text"
@@ -830,7 +840,7 @@ def _stage_media_prefix(dp, tokens, prompt):
         dp,
         staging_partition="staging",
         capture_media=True,
-        media_pixel_dtype=torch.float32,
+        media_pixel_dtype=pixel_dtype,
     )
     capture = RolloutTokenCapture(
         sink=sink, weight_version_fn=lambda: 3, adapter=VLLMCaptureAdapter()
@@ -2402,7 +2412,7 @@ def test_nemotron4_pack_and_row_embedding_spans():
         ("mask_missing", "image embedding mask disagrees with the merged grid"),
         ("geometry", "geometry does not match the merged grid"),
         ("dtype", "processed floating CHW pixels"),
-        ("video", "currently supports images only"),
+        ("video", "non-empty list of CHW frame tensors"),
     ],
 )
 def test_nemotron4_rejects_mismatched_media(corruption: str, message: str) -> None:
@@ -2666,3 +2676,625 @@ def test_native_nemotron4_retained_images_publish_no_duplicate_pixels(
     )
     assert delta.tensors is None
     assert not delta.items
+
+
+def n4_video_prompt(
+    videos,
+    *,
+    temporal_patch_size: int = 2,
+    prefix=(),
+    suffix=(),
+    include_timestamps: bool = True,
+    patch_size: int = 2,
+    spatial_merge_size: int = 2,
+):
+    """Build a Nemotron4 native-video prompt matching vLLM's Nemotron4MultiModalProcessor.
+
+    For T=1, each frame grid is joined by a newline text token (90).
+    For T=2, tubelets are wrapped with header/timestamp text tokens (91..95)
+    matching vLLM's ``tubelet_video_replacement`` + ``video_prompt_token_ids``.
+    """
+    spacing = patch_size * spatial_merge_size
+    tokens, spans, items = list(prefix), [], []
+    for video_idx, frames in enumerate(videos):
+        local: list[int] = []
+        if temporal_patch_size > 1:
+            # "This is a video:\n"
+            local.extend([91, 92])
+        for tubelet_idx, start in enumerate(range(0, len(frames), temporal_patch_size)):
+            height, width = frames[start].shape[-2:]
+            grid = ([18] * (width // spacing) + [20]) * (height // spacing)
+            grid[-1] = 19
+            if temporal_patch_size > 1:
+                # "Frame X sampled at ... and frame Y sampled at ...: "
+                local.extend([93, 200 + video_idx * 10 + tubelet_idx, 94])
+                local.extend(grid)
+                local.append(95)  # "\n"
+            else:
+                if tubelet_idx > 0:
+                    local.append(90)  # "\n"
+                local.extend(grid)
+        spans.append(
+            Span(
+                len(tokens),
+                len(local),
+                torch.tensor([t == 18 for t in local], dtype=torch.bool),
+            )
+        )
+        tokens.extend(local)
+        payload: dict[str, object] = {"pixel_values_videos": list(frames)}
+        if temporal_patch_size > 1 and include_timestamps:
+            payload["video_timestamps"] = torch.linspace(
+                0.25, 0.25 * len(frames), len(frames), dtype=torch.float64
+            )
+        items.append(SimpleNamespace(get_data=lambda payload=payload: payload))
+    tokens.extend(suffix)
+    return dict(
+        prompt_token_ids=tokens,
+        mm_placeholders={"video": spans},
+        mm_kwargs={"video": items},
+    )
+
+
+@pytest.mark.parametrize("temporal_patch_size", [0, -1, 2.0, True, False, None])
+def test_nemotron4_spec_rejects_invalid_temporal_patch_size(
+    temporal_patch_size: object,
+) -> None:
+    with pytest.raises(ValueError, match="positive temporal_patch_size"):
+        Nemotron4CaptureSpec(
+            spatial_merge_size=2,
+            image_break_token_id=20,
+            image_end_token_id=19,
+            temporal_patch_size=temporal_patch_size,
+        )
+
+
+@pytest.mark.parametrize(
+    ("temporal_patch_size", "num_frames", "height", "width", "dtype"),
+    [
+        (1, 1, 8, 12, torch.float32),
+        (1, 3, 4, 8, torch.bfloat16),
+        (1, 4, 12, 8, torch.float16),
+        (2, 2, 8, 12, torch.float32),
+        (2, 4, 8, 8, torch.bfloat16),
+        (2, 6, 12, 8, torch.float16),
+        (2, 8, 4, 8, torch.bfloat16),
+    ],
+)
+def test_nemotron4_video_capture_t1_and_t2_matches_bridge_patch_layout(
+    temporal_patch_size: int,
+    num_frames: int,
+    height: int,
+    width: int,
+    dtype: torch.dtype,
+) -> None:
+    from nemo_rl.data.multimodal_utils import _patchify_segments
+
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=temporal_patch_size,
+    )
+    frames = [
+        (
+            torch.arange(3 * height * width, dtype=torch.float32).reshape(
+                3, height, width
+            )
+            + idx * 100
+        ).to(dtype)
+        for idx in range(num_frames)
+    ]
+    prompt = n4_video_prompt(
+        [frames], temporal_patch_size=temporal_patch_size, prefix=[7], suffix=[11]
+    )
+    captured = capture_processed_media(
+        prompt,
+        prev_len=0,
+        image_token_id=18,
+        patch_size=2,
+        media_family="nemotron4",
+        nemotron4=spec,
+    )
+    assert len(captured.items) == 1
+    item = captured.items[0]
+    assert item.modality == "video"
+    assert item.imgs_sizes == tuple((height, width) for _ in range(num_frames))
+    num_tubelets = num_frames // temporal_patch_size
+    rows, cols = height // 4, width // 4
+    assert len(item.embedding_spans) == num_tubelets * rows
+    assert (
+        sum(length for _, length in item.embedding_spans) == num_tubelets * rows * cols
+    )
+    item.verify_tokens(prompt["prompt_token_ids"], origin=0)
+
+    assert captured.tensors is not None
+    assert captured.tensors["imgs"].dtype == dtype
+    assert captured.tensors["imgs_sizes"].dtype == torch.int32
+    assert captured.tensors["imgs_sizes"].tolist() == [[height, width]] * num_frames
+    assert captured.tensors["num_frames"].dtype == torch.int32
+    assert captured.tensors["num_frames"].tolist() == [num_frames]
+
+    # Bit-identical to Bridge's _patchify_segments contract (frame-major patch order).
+    expected = _patchify_segments(
+        [torch.stack(frames, dim=0)],
+        patch_dim=2,
+        imgs_sizes=torch.tensor([[height, width]] * num_frames, dtype=torch.int32),
+    )
+    assert torch.equal(captured.tensors["imgs"], expected)
+    # Captured tensor owns its storage (mutating source frames must not affect it).
+    for frame in frames:
+        frame.zero_()
+    assert torch.equal(captured.tensors["imgs"], expected)
+
+
+def test_nemotron4_video_capture_rejects_heterogeneous_tubelet_resolutions() -> None:
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=2,
+    )
+    tubelet_a = [
+        torch.arange(3 * 8 * 12, dtype=torch.bfloat16).reshape(3, 8, 12) + i
+        for i in range(2)
+    ]
+    tubelet_b = [
+        torch.arange(3 * 4 * 8, dtype=torch.bfloat16).reshape(3, 4, 8) + 50 + i
+        for i in range(2)
+    ]
+    frames = tubelet_a + tubelet_b
+    prompt = n4_video_prompt([frames], temporal_patch_size=2, prefix=[5])
+    with pytest.raises(
+        MediaCaptureRejected,
+        match="all frames to share height and width",
+    ):
+        capture_processed_media(
+            prompt,
+            prev_len=0,
+            image_token_id=18,
+            patch_size=2,
+            media_family="nemotron4",
+            nemotron4=spec,
+        )
+
+
+def test_nemotron4_video_capture_t1_supports_mixed_frame_resolutions() -> None:
+    from nemo_rl.data.multimodal_utils import _patchify_segments
+
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=1,
+    )
+    frames = [
+        torch.arange(3 * 8 * 12, dtype=torch.bfloat16).reshape(3, 8, 12),
+        torch.arange(3 * 4 * 8, dtype=torch.bfloat16).reshape(3, 4, 8) + 50,
+    ]
+    prompt = n4_video_prompt([frames], temporal_patch_size=1, prefix=[5])
+    captured = capture_processed_media(
+        prompt,
+        prev_len=0,
+        image_token_id=18,
+        patch_size=2,
+        media_family="nemotron4",
+        nemotron4=spec,
+    )
+    assert captured.tensors is not None
+    assert captured.tensors["imgs_sizes"].tolist() == [[8, 12], [4, 8]]
+    assert captured.tensors["num_frames"].tolist() == [2]
+    expected = torch.cat(
+        [_patchify_segments([frame.unsqueeze(0)], patch_dim=2) for frame in frames],
+        dim=1,
+    )
+    assert torch.equal(captured.tensors["imgs"], expected)
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("odd_frames", "must be divisible by temporal_patch_size=2"),
+        ("empty_frames", "non-empty list of CHW frame tensors"),
+        ("tensor_4d", "non-empty list of CHW frame tensors"),
+        ("bad_channels", "processed floating CHW frames"),
+        ("int_dtype", "processed floating CHW frames"),
+        ("mixed_dtypes", "must share one pixel dtype"),
+        ("missing_timestamps", "requires video_timestamps"),
+        ("bad_timestamps_len", "video_timestamps must be a finite 1D floating tensor"),
+        ("nan_timestamps", "video_timestamps must be a finite 1D floating tensor"),
+        ("intra_tubelet_size", "frames within a tubelet must share height and width"),
+        ("bad_geometry", "video geometry does not match the merged grid"),
+        ("corrupt_break", "placeholder tokens disagree with the merged tubelet grid"),
+        ("corrupt_end", "placeholder tokens disagree with the merged tubelet grid"),
+        (
+            "stray_image_marker",
+            "placeholder tokens disagree with the merged tubelet grid",
+        ),
+        ("trailing_marker", "unexpected visual marker tokens"),
+        ("too_many_tubelets", "unexpected visual marker tokens"),
+        ("too_few_tubelets", "tubelet count disagrees with frame count"),
+        ("mask_missing", "video embedding mask disagrees with the merged tubelet grid"),
+        (
+            "mask_extra_true",
+            "video embedding mask disagrees with the merged tubelet grid",
+        ),
+        (
+            "mask_wrong_dtype",
+            "video embedding mask disagrees with the merged tubelet grid",
+        ),
+        ("unsupported_audio", "images and native video only"),
+    ],
+)
+def test_nemotron4_video_rejects_invalid_inputs(case: str, message: str) -> None:
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=2,
+    )
+    frames = [torch.ones(3, 8, 12, dtype=torch.bfloat16) for _ in range(4)]
+    prompt = n4_video_prompt([frames], temporal_patch_size=2)
+    span = prompt["mm_placeholders"]["video"][0]
+    data = prompt["mm_kwargs"]["video"][0].get_data()
+
+    if case == "odd_frames":
+        data["pixel_values_videos"] = frames[:3]
+        data["video_timestamps"] = data["video_timestamps"][:3]
+    elif case == "empty_frames":
+        data["pixel_values_videos"] = []
+    elif case == "tensor_4d":
+        data["pixel_values_videos"] = torch.ones(4, 3, 8, 12, dtype=torch.bfloat16)
+    elif case == "bad_channels":
+        data["pixel_values_videos"][1] = torch.ones(4, 8, 12, dtype=torch.bfloat16)
+    elif case == "int_dtype":
+        data["pixel_values_videos"][0] = torch.ones(3, 8, 12, dtype=torch.int32)
+    elif case == "mixed_dtypes":
+        data["pixel_values_videos"][1] = torch.ones(3, 8, 12, dtype=torch.float32)
+    elif case == "missing_timestamps":
+        del data["video_timestamps"]
+    elif case == "bad_timestamps_len":
+        data["video_timestamps"] = torch.tensor([0.5, 1.0], dtype=torch.float64)
+    elif case == "nan_timestamps":
+        data["video_timestamps"] = torch.tensor(
+            [0.5, float("nan"), 1.5, 2.0], dtype=torch.float64
+        )
+    elif case == "intra_tubelet_size":
+        data["pixel_values_videos"][1] = torch.ones(3, 4, 8, dtype=torch.bfloat16)
+    elif case == "bad_geometry":
+        data["pixel_values_videos"] = [
+            torch.ones(3, 6, 12, dtype=torch.bfloat16) for _ in range(4)
+        ]
+    elif case == "corrupt_break":
+        idx = prompt["prompt_token_ids"].index(20)
+        prompt["prompt_token_ids"][idx] = 18
+    elif case == "corrupt_end":
+        idx = prompt["prompt_token_ids"].index(19)
+        prompt["prompt_token_ids"][idx] = 20
+    elif case == "stray_image_marker":
+        # Inject a stray image token into the timestamp text before the first grid.
+        prompt["prompt_token_ids"][0] = 18
+    elif case == "trailing_marker":
+        # Inject a stray break token after the final tubelet grid.
+        prompt["prompt_token_ids"][-1] = 20
+    elif case == "too_many_tubelets":
+        # Build a T=1 prompt (4 grids) for 4 frames, then pass it under T=2 (expects 2).
+        prompt = n4_video_prompt([frames], temporal_patch_size=1)
+        prompt["mm_kwargs"]["video"][0].get_data()["video_timestamps"] = torch.linspace(
+            0.25, 1.0, 4, dtype=torch.float64
+        )
+    elif case == "too_few_tubelets":
+        # Build a 2-frame (1 tubelet) prompt, then attach 4 frames expecting 2 tubelets.
+        prompt = n4_video_prompt([frames[:2]], temporal_patch_size=2)
+        prompt["mm_kwargs"]["video"][0].get_data()["pixel_values_videos"] = frames
+        prompt["mm_kwargs"]["video"][0].get_data()["video_timestamps"] = torch.linspace(
+            0.25, 1.0, 4, dtype=torch.float64
+        )
+    elif case == "mask_missing":
+        prompt["mm_placeholders"]["video"][0] = replace(span, is_embed=None)
+    elif case == "mask_extra_true":
+        span.is_embed[0] = True
+    elif case == "mask_wrong_dtype":
+        prompt["mm_placeholders"]["video"][0] = replace(
+            span, is_embed=span.is_embed.to(torch.int32)
+        )
+    elif case == "unsupported_audio":
+        prompt["mm_placeholders"]["audio"] = prompt["mm_placeholders"].pop("video")
+        prompt["mm_kwargs"]["audio"] = prompt["mm_kwargs"].pop("video")
+
+    with pytest.raises(MediaCaptureRejected, match=message):
+        capture_processed_media(
+            prompt,
+            prev_len=0,
+            image_token_id=18,
+            patch_size=2,
+            media_family="nemotron4",
+            nemotron4=spec,
+        )
+
+
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+def test_nemotron4_video_stage_and_reassemble_end_to_end(
+    dp, temporal_patch_size: int
+) -> None:
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=temporal_patch_size,
+    )
+    frames = [
+        (torch.arange(3 * 8 * 12, dtype=torch.float32).reshape(3, 8, 12) + i * 100)
+        for i in range(4)
+    ]
+    prompt = n4_video_prompt(
+        [frames], temporal_patch_size=temporal_patch_size, prefix=[10], suffix=[11]
+    )
+    capture_kwargs = dict(
+        nemotron4=spec,
+        patch_size=2,
+        image_token_id=18,
+        media_family="nemotron4",
+    )
+    root, media = stage(dp, prompt, capture_kwargs=capture_kwargs)
+    assert media.tensors is not None
+    assert media.tensors["num_frames"].tolist() == [4]
+
+    row = finalizer(
+        dp, media_columns=MediaColumnSpec(torch.float32, 2)
+    ).finalize_rollout("r0", receipt(root), reward=1.0)
+    assert row.valid, row.rejection_reason
+    assert row.token_ids == prompt["prompt_token_ids"] + [31, 2]
+    assert row.media["num_frames"].as_tensor().tolist() == [4]
+    assert row.media["imgs_sizes"].as_tensor().tolist() == [[8, 12]] * 4
+    expected = pack_images(
+        torch.stack(frames, dim=0),
+        torch.tensor([[8, 12]] * 4, dtype=torch.int32),
+        patch_size=2,
+    )[0]
+    assert torch.equal(row.media["pixel_values"].as_tensor(), expected)
+
+
+def test_nemotron4_video_retained_consistency_and_prefix_cut_digests(dp) -> None:
+    from nemo_rl.data.captured_media import CapturedMediaItem
+    from nemo_rl.data_plane.tq_token_sink import StagedMediaTensors
+
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=2,
+    )
+    frames = [
+        torch.arange(3 * 8 * 12, dtype=torch.float32).reshape(3, 8, 12) + i * 50
+        for i in range(4)
+    ]
+    first = n4_video_prompt([frames], temporal_patch_size=2, prefix=[10], suffix=[11])
+    capture_kwargs = dict(
+        nemotron4=spec,
+        patch_size=2,
+        image_token_id=18,
+        media_family="nemotron4",
+    )
+    media = capture_processed_media(first, prev_len=0, **capture_kwargs)
+    assert media.tensors is not None
+    retained_part = StagedMediaTensors(
+        imgs=media.tensors["imgs"],
+        imgs_sizes=media.tensors["imgs_sizes"],
+        num_frames=media.tensors["num_frames"],
+    )
+
+    # Unchanged retained video in a continuation succeeds with empty delta.
+    continuation = dict(first, prompt_token_ids=first["prompt_token_ids"] + [31, 2, 55])
+    delta = capture_processed_media(
+        continuation,
+        prev_len=len(first["prompt_token_ids"]) + 2,
+        retained=media.items,
+        retained_tensors=(retained_part,),
+        **capture_kwargs,
+    )
+    assert delta.items == ()
+    assert delta.tensors is None
+
+    # Mutating retained frame pixels fails closed with retained_media_changed.
+    mutated_frames = [f.clone() for f in frames]
+    mutated_frames[2][0, 0, 0] += 1.0
+    mutated_prompt = n4_video_prompt(
+        [mutated_frames],
+        temporal_patch_size=2,
+        prefix=[10],
+        suffix=[11, 31, 2, 55],
+    )
+    with pytest.raises(MediaCaptureRejected) as exc:
+        capture_processed_media(
+            mutated_prompt,
+            prev_len=len(first["prompt_token_ids"]) + 2,
+            retained=media.items,
+            retained_tensors=(retained_part,),
+            **capture_kwargs,
+        )
+    assert exc.value.code == "retained_media_changed"
+
+    # Mutating a timestamp token inside the retained video span also fails closed.
+    ts_changed = dict(
+        continuation, prompt_token_ids=list(continuation["prompt_token_ids"])
+    )
+    ts_changed["prompt_token_ids"][1] = 999
+    with pytest.raises(MediaCaptureRejected) as exc_ts:
+        capture_processed_media(
+            ts_changed,
+            prev_len=len(first["prompt_token_ids"]) + 2,
+            retained=media.items,
+            retained_tensors=(retained_part,),
+            **capture_kwargs,
+        )
+    assert exc_ts.value.code == "retained_media_changed"
+
+    # Generation-prefix cut digest verification for Nemotron4 T=2 video.
+    dp_cut = NoOpDataPlaneClient()
+    dp_cut.register_partition(
+        "staging",
+        fields=STAGING_FIELDS + list(MEDIA_STAGING_FIELDS),
+        num_samples=8,
+        consumer_tasks=["finalize"],
+    )
+    worker, staged_media, staging_key = _stage_media_prefix(
+        dp_cut,
+        first["prompt_token_ids"],
+        first,
+        media_family="nemotron4",
+        patch_size=2,
+        nemotron4=spec,
+        pixel_dtype=torch.float32,
+    )
+    source = TQTokenSource(dp_cut, staging_partition="staging", capture_media=True)
+    fetched = source.fetch_for_finalization([staging_key])[0]
+    restored = CapturedMedia(
+        items=tuple(
+            CapturedMediaItem.from_dict(item)
+            for item in fetched.extras[MEDIA_SPANS_FIELD]
+        ),
+        tensors=None,
+        tensor_digests=dict(fetched.extras[MEDIA_TENSOR_DIGESTS_FIELD]),
+    )
+    admission = CaptureAdmission(
+        rollout_id="r0", model_call_id="c1", prev_len=0, mode="text"
+    )
+    replayed = VllmAsyncGenerationWorkerImpl._capture_request_media(
+        worker, first, admission=admission, restored=restored
+    )
+    assert (
+        replayed is not None and replayed.tensor_digests == staged_media.tensor_digests
+    )
+
+    with pytest.raises(MediaCaptureRejected) as exc_cut:
+        VllmAsyncGenerationWorkerImpl._capture_request_media(
+            worker,
+            n4_video_prompt(
+                [mutated_frames], temporal_patch_size=2, prefix=[10], suffix=[11]
+            ),
+            admission=admission,
+            restored=restored,
+        )
+    assert exc_cut.value.code == "retained_media_changed"
+
+
+def test_nemotron4_rejects_mixed_image_and_video_conversation() -> None:
+    spec = Nemotron4CaptureSpec(
+        spatial_merge_size=2,
+        image_break_token_id=20,
+        image_end_token_id=19,
+        temporal_patch_size=2,
+    )
+    img_prompt = n4_prompt([torch.ones(3, 8, 12)])
+    vid_prompt = n4_video_prompt(
+        [[torch.ones(3, 8, 12) for _ in range(2)]],
+        temporal_patch_size=2,
+        prefix=img_prompt["prompt_token_ids"],
+    )
+    combined = {
+        "prompt_token_ids": vid_prompt["prompt_token_ids"],
+        "mm_placeholders": {
+            "image": img_prompt["mm_placeholders"]["image"],
+            "video": vid_prompt["mm_placeholders"]["video"],
+        },
+        "mm_kwargs": {
+            "image": img_prompt["mm_kwargs"]["image"],
+            "video": vid_prompt["mm_kwargs"]["video"],
+        },
+    }
+    with pytest.raises(MediaCaptureRejected, match="image-only or video-only"):
+        capture_processed_media(
+            combined,
+            prev_len=0,
+            image_token_id=18,
+            patch_size=2,
+            media_family="nemotron4",
+            nemotron4=spec,
+        )
+
+
+def test_vllm_worker_nemotron4_setup_reads_video_temporal_patch_size_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pure-CPU check that setup_token_capture propagates temporal_patch_size from vLLM."""
+    import asyncio
+    import sys
+    import types
+    from unittest.mock import MagicMock
+
+    class _FakeNemotron4Info:
+        def __init__(self, temporal_patch_size: int) -> None:
+            self._t = temporal_patch_size
+
+        def get_hf_processor(self):
+            return SimpleNamespace(
+                tokenizer=SimpleNamespace(unk_token_id=0),
+                image_token_id=101,
+                image_break_token_id=102,
+                image_end_token_id=103,
+                patch_size=14,
+                spatial_merge_size=2,
+            )
+
+        def get_video_temporal_patch_size(self) -> int:
+            return self._t
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_me = types.ModuleType("vllm.model_executor")
+    fake_models = types.ModuleType("vllm.model_executor.models")
+    fake_m3 = types.ModuleType("vllm.model_executor.models.mistral3")
+    fake_m3.Mistral3ProcessingInfo = type("Mistral3ProcessingInfo", (), {})
+    fake_omni = types.ModuleType("vllm.model_executor.models.nano_nemotron_vl")
+    fake_omni.NanoNemotronVLProcessingInfo = type(
+        "NanoNemotronVLProcessingInfo", (), {}
+    )
+    fake_n4 = types.ModuleType("vllm.model_executor.models.nemotron4_vl")
+    fake_n4.Nemotron4ProcessingInfo = _FakeNemotron4Info
+    for mod_name, mod in (
+        ("vllm", fake_vllm),
+        ("vllm.model_executor", fake_me),
+        ("vllm.model_executor.models", fake_models),
+        ("vllm.model_executor.models.mistral3", fake_m3),
+        ("vllm.model_executor.models.nano_nemotron_vl", fake_omni),
+        ("vllm.model_executor.models.nemotron4_vl", fake_n4),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.build_data_plane_client",
+        lambda *a, **kw: MagicMock(),
+    )
+
+    for expected_t in (1, 2):
+        worker = object.__new__(VllmAsyncGenerationWorkerImpl)
+        worker.is_model_owner = True
+        worker._rollout_weight_version = 0
+        worker._api_server_pool = None
+        worker._prefix_recovery = SimpleNamespace(shutdown=lambda: None)
+        worker._chain_prefix = ChainPrefixCache()
+        worker.install_token_capture = lambda capture: setattr(
+            worker, "token_capture", capture
+        )
+        info = _FakeNemotron4Info(expected_t)
+        worker.llm = SimpleNamespace(
+            renderer=SimpleNamespace(
+                get_mm_processor=lambda info=info: SimpleNamespace(info=info)
+            ),
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        )
+        columns = asyncio.run(
+            worker.setup_token_capture(
+                {},
+                staging_partition="staging",
+                capture_media=True,
+                media_family="nemotron4",
+            )
+        )
+        assert columns == MediaColumnSpec(pixel_dtype=torch.bfloat16, patch_size=14)
+        assert worker._capture_nemotron4 == Nemotron4CaptureSpec(
+            spatial_merge_size=2,
+            image_break_token_id=102,
+            image_end_token_id=103,
+            temporal_patch_size=expected_t,
+        )

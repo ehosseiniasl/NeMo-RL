@@ -39,8 +39,9 @@ class MIMOSFTConfig(BaseModel):
     # images and video tubelets into contiguous ranges of equal cost. Cost of one
     # unit = its patches per frame + this weight per frame.
     encoder_media_split_frame_weight: int = Field(default=165, ge=0)
-    # Frames per video tubelet, the smallest piece that split keeps whole. Match
-    # the task encoder's temporal_patch_size; it only affects video.
+    # Frames per video tubelet, the smallest piece that split keeps whole. Used only
+    # when the model provider declares no video_temporal_patch_size (Nemotron4
+    # providers always do, and GRPO uses the provider's T).
     encoder_media_split_temporal_patch_size: int = Field(default=2, gt=0)
     # Look-ahead balance (own-image decode only): plan the micro-batches of this
     # many updates at once over all LLM replicas. A block ends at each save; a

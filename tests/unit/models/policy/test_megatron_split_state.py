@@ -864,6 +864,43 @@ class TestMimoMediaTokenValidityMask:
         from_model.assert_not_called()
         assert split.image_token_id == 7
 
+    @pytest.mark.parametrize(
+        ("provider_t", "config_t", "expected_t"),
+        [
+            (1, 2, 1),
+            (2, 1, 2),
+            (None, 2, 2),
+        ],
+    )
+    def test_mimo_encoder_media_split_uses_provider_video_temporal_patch_size(
+        self, provider_t, config_t, expected_t
+    ):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.mimo_runtime = MagicMock()
+        w.mimo_runtime.active_module_name = "images"
+        w.mimo_runtime.local_pg_collection.dp.rank.return_value = 0
+        provider = SimpleNamespace(patch_dim=14)
+        if provider_t is not None:
+            provider.video_temporal_patch_size = provider_t
+        w.megatron_cfg = SimpleNamespace(
+            model=SimpleNamespace(standard_provider=provider)
+        )
+        mimo_cfg = SimpleNamespace(
+            encoder_media_split_temporal_patch_size=config_t,
+            encoder_media_split_frame_weight=165,
+        )
+        with patch(f"{WORKER_MOD}.resolve_mimo_sft_config", return_value=mimo_cfg):
+            split = w._build_mimo_encoder_media_split(
+                {},
+                active_data_parallel_size=2,
+                language_data_parallel_size=1,
+            )
+        assert split is not None
+        assert split.patch_dim == 14
+        assert split.temporal_patch_size == expected_t
+
 
 # ── MIMO router replay ───────────────────────────────────────────────────
 

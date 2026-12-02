@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import json
 import threading
@@ -729,6 +730,335 @@ def test_prompt_image_file_urls_reject_root_symlink_escape(tmp_path: Path) -> No
     }
     with pytest.raises(ValueError, match="must be under.*allowed_local_media_path"):
         validate_single_controller_config(mc)
+
+
+def _write_nm4_hf_config(
+    tmp_path: Path, name: str, temporal_patch_size: int | None = None
+) -> str:
+    model_dir = tmp_path / name
+    model_dir.mkdir()
+    payload: dict[str, Any] = {"model_type": "nemotron4"}
+    if temporal_patch_size is not None:
+        payload["video_temporal_patch_size"] = temporal_patch_size
+    (model_dir / "config.json").write_text(json.dumps(payload))
+    return str(model_dir)
+
+
+def _write_nm4_bridge_run_config(
+    tmp_path: Path, name: str, temporal_patch_size: int | None = None
+) -> str:
+    ckpt_dir = tmp_path / name
+    ckpt_dir.mkdir()
+    body = (
+        "model:\n  standard_provider: {}\n"
+        if temporal_patch_size is None
+        else f"model:\n  standard_provider:\n    video_temporal_patch_size: {temporal_patch_size}\n"
+    )
+    (ckpt_dir / "run_config.yaml").write_text(body)
+    return str(ckpt_dir)
+
+
+def test_nemotron4_video_capture_setup_validation(tmp_path: Path) -> None:
+    t1_hf = _write_nm4_hf_config(tmp_path, "nm4_t1")
+    mc = _make_master_config(
+        env={"should_use_nemo_gym": True},
+    )
+    mc.token_capture.enabled = True
+    mc.policy["model_name"] = t1_hf
+    mc.policy["megatron_cfg"] = {
+        "enabled": True,
+        "mimo": {"video_temporal_compression": {"temporal_patch_size": 2}},
+    }
+    mc.policy["generation"]["vllm_kwargs"] = {
+        "hf_overrides": {"video_temporal_patch_size": 2},
+        "media_io_kwargs": {
+            "video": {"video_backend": "nemotron4_t2", "temporal_patch_size": 2}
+        },
+    }
+    sc_setup_mod._validate_nemotron4_video_capture_config(
+        mc, mc.policy, mc.policy["generation"]
+    )
+
+    # Rejects Omni TorchCodec vllm_cfg.video block.
+    bad_vllm_video = copy.deepcopy(mc)
+    bad_vllm_video.policy["generation"]["vllm_cfg"]["video"] = {
+        "sampling_style": "nemotron_vl",
+        "num_frames": 32,
+    }
+    with pytest.raises(ValueError, match="policy.generation.vllm_cfg.video"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_vllm_video,
+            bad_vllm_video.policy,
+            bad_vllm_video.policy["generation"],
+        )
+
+    # Rejects pre-vLLM data.default.video_sampling_style.
+    bad_sampling = copy.deepcopy(mc)
+    bad_sampling.data = {"default": {"video_sampling_style": "nemotron_vl"}}
+    with pytest.raises(ValueError, match="data.default.video_sampling_style"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_sampling,
+            bad_sampling.policy,
+            bad_sampling.policy["generation"],
+        )
+
+    # Rejects model_overrides smuggling video_temporal_patch_size.
+    bad_override = copy.deepcopy(mc)
+    bad_override.policy["megatron_cfg"]["model_overrides"] = {
+        "video_temporal_patch_size": 2
+    }
+    with pytest.raises(ValueError, match="video_temporal_patch_size"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_override,
+            bad_override.policy,
+            bad_override.policy["generation"],
+        )
+
+    # Rejects invalid temporal_patch_size in video_temporal_compression via Pydantic.
+    bad_mimo_t = copy.deepcopy(mc)
+    bad_mimo_t.policy["megatron_cfg"]["mimo"]["video_temporal_compression"][
+        "temporal_patch_size"
+    ] = 3
+    with pytest.raises(ValueError, match="temporal_patch_size"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_mimo_t, bad_mimo_t.policy, bad_mimo_t.policy["generation"]
+        )
+
+    # Rejects temporal_patch_size mismatch between learner MIMO and vLLM hf_overrides.
+    bad_hf_t = copy.deepcopy(mc)
+    bad_hf_t.policy["generation"]["vllm_kwargs"]["hf_overrides"][
+        "video_temporal_patch_size"
+    ] = 1
+    with pytest.raises(ValueError, match="disagrees with"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_hf_t, bad_hf_t.policy, bad_hf_t.policy["generation"]
+        )
+
+    # Rejects temporal_patch_size mismatch between effective vLLM T=1 and nemotron4_t2 loader.
+    bad_loader_t = copy.deepcopy(mc)
+    bad_loader_t.policy["megatron_cfg"]["mimo"]["video_temporal_compression"][
+        "temporal_patch_size"
+    ] = 1
+    bad_loader_t.policy["generation"]["vllm_kwargs"]["hf_overrides"] = {}
+    with pytest.raises(ValueError, match="disagrees with"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_loader_t,
+            bad_loader_t.policy,
+            bad_loader_t.policy["generation"],
+        )
+
+    # Rejects nemotron4_t2 with temporal_patch_size != 2.
+    bad_t2_arg = copy.deepcopy(mc)
+    bad_t2_arg.policy["generation"]["vllm_kwargs"]["media_io_kwargs"]["video"][
+        "temporal_patch_size"
+    ] = 1
+    with pytest.raises(ValueError, match="requires temporal_patch_size=2"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_t2_arg, bad_t2_arg.policy, bad_t2_arg.policy["generation"]
+        )
+
+
+def test_nemotron4_video_capture_rejects_mimo_t_without_matching_vllm_t(
+    tmp_path: Path,
+) -> None:
+    # Learner sets T=2 on a T=1 checkpoint with no vLLM hf_overrides T
+    # and no nemotron4_t2 loader -> vLLM runs T=1 while learner runs T=2.
+    t1_hf = _write_nm4_hf_config(tmp_path, "nm4_t1")
+    mc = _make_master_config(env={"should_use_nemo_gym": True})
+    mc.token_capture.enabled = True
+    mc.policy["model_name"] = t1_hf
+    mc.policy["megatron_cfg"] = {
+        "enabled": True,
+        "mimo": {"video_temporal_compression": {"temporal_patch_size": 2}},
+    }
+    mc.policy["generation"]["vllm_kwargs"] = {}
+    with pytest.raises(
+        ValueError, match="video_temporal_patch_size=2.*disagrees with.*1"
+    ):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            mc, mc.policy, mc.policy["generation"]
+        )
+
+    # Setting T=1 on a T=1 checkpoint with no vLLM override agrees (both T=1).
+    mc.policy["megatron_cfg"]["mimo"]["video_temporal_compression"][
+        "temporal_patch_size"
+    ] = 1
+    sc_setup_mod._validate_nemotron4_video_capture_config(
+        mc, mc.policy, mc.policy["generation"]
+    )
+
+
+def test_nemotron4_video_capture_rejects_vllm_t_override_without_mimo_block(
+    tmp_path: Path,
+) -> None:
+    # hf_overrides T=2 drives vLLM, while learner has no mimo block
+    # and inherits T=1 from either an HF checkpoint or a Megatron Bridge checkpoint.
+    t1_hf = _write_nm4_hf_config(tmp_path, "nm4_t1_hf")
+    t1_bridge = _write_nm4_bridge_run_config(tmp_path, "nm4_t1_bridge")
+
+    mc_hf = _make_master_config(env={"should_use_nemo_gym": True})
+    mc_hf.token_capture.enabled = True
+    mc_hf.policy["model_name"] = t1_hf
+    mc_hf.policy["megatron_cfg"] = {"enabled": True}
+    mc_hf.policy["generation"]["vllm_kwargs"] = {
+        "hf_overrides": {"video_temporal_patch_size": 2},
+    }
+    with pytest.raises(
+        ValueError, match="video_temporal_patch_size=1.*disagrees with.*2"
+    ):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            mc_hf, mc_hf.policy, mc_hf.policy["generation"]
+        )
+
+    mc_bridge = copy.deepcopy(mc_hf)
+    mc_bridge.checkpointing.pretrained_checkpoint = {
+        "path": t1_bridge,
+        "format": "megatron_bridge",
+    }
+    with pytest.raises(
+        ValueError, match="video_temporal_patch_size=1.*disagrees with.*2"
+    ):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            mc_bridge, mc_bridge.policy, mc_bridge.policy["generation"]
+        )
+
+
+def test_nemotron4_video_capture_rejects_policy_hf_config_overrides_video_t(
+    tmp_path: Path,
+) -> None:
+    # policy.hf_config_overrides is dropped by transformers on the learner
+    # but merged into vLLM later during setup.
+    t1_hf = _write_nm4_hf_config(tmp_path, "nm4_t1")
+    mc = _make_master_config(env={"should_use_nemo_gym": True})
+    mc.token_capture.enabled = True
+    mc.policy["model_name"] = t1_hf
+    mc.policy["hf_config_overrides"] = {"video_temporal_patch_size": 2}
+    mc.policy["megatron_cfg"] = {"enabled": True}
+    mc.policy["generation"]["vllm_kwargs"] = {}
+    with pytest.raises(
+        ValueError,
+        match="policy.hf_config_overrides cannot carry video_temporal_patch_size",
+    ):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            mc, mc.policy, mc.policy["generation"]
+        )
+
+
+def test_nemotron4_video_capture_allows_native_t2_checkpoint_without_overrides(
+    tmp_path: Path,
+) -> None:
+    # A natively T=2 checkpoint with no video_temporal_compression block and no
+    # vLLM hf_overrides T has effective T=2 on both sides and must pass.
+    t2_hf = _write_nm4_hf_config(tmp_path, "nm4_t2_hf", temporal_patch_size=2)
+    t2_bridge = _write_nm4_bridge_run_config(
+        tmp_path, "nm4_t2_bridge", temporal_patch_size=2
+    )
+
+    mc = _make_master_config(env={"should_use_nemo_gym": True})
+    mc.token_capture.enabled = True
+    mc.policy["model_name"] = t2_hf
+    mc.policy["megatron_cfg"] = {"enabled": True}
+    mc.policy["generation"]["vllm_kwargs"] = {}
+    sc_setup_mod._validate_nemotron4_video_capture_config(
+        mc, mc.policy, mc.policy["generation"]
+    )
+
+    mc.policy["generation"]["vllm_kwargs"] = {
+        "media_io_kwargs": {
+            "video": {"video_backend": "nemotron4_t2", "temporal_patch_size": 2}
+        },
+    }
+    sc_setup_mod._validate_nemotron4_video_capture_config(
+        mc, mc.policy, mc.policy["generation"]
+    )
+
+    mc_bridge = copy.deepcopy(mc)
+    mc_bridge.checkpointing.pretrained_checkpoint = {
+        "path": t2_bridge,
+        "format": "megatron_bridge",
+    }
+    sc_setup_mod._validate_nemotron4_video_capture_config(
+        mc_bridge, mc_bridge.policy, mc_bridge.policy["generation"]
+    )
+
+
+def test_nemotron4_video_t2_example_config_validates() -> None:
+    from omegaconf import OmegaConf
+
+    from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
+
+    register_omegaconf_resolvers()
+    config_path = (
+        Path(__file__).resolve().parents[3]
+        / "examples"
+        / "nemo_gym"
+        / "vlm_grpo_nemotron4_video_t2_single_controller.yaml"
+    )
+    raw = OmegaConf.to_container(load_config(str(config_path)), resolve=True)
+    mc = sc_setup_mod.MasterConfig(**raw)
+    validate_single_controller_config(mc)
+    sc_setup_mod._validate_nemotron4_video_capture_config(
+        mc, mc.policy, mc.policy["generation"]
+    )
+    assert mc.token_capture.enabled is True
+    mimo_cfg = mc.policy["megatron_cfg"]["mimo"]
+    assert mimo_cfg.video_temporal_compression.temporal_patch_size == 2
+    assert mimo_cfg.video_temporal_compression.init_missing_video_embedder is True
+    assert (
+        mc.policy["generation"]["vllm_kwargs"]["media_io_kwargs"]["video"][
+            "video_backend"
+        ]
+        == "nemotron4_t2"
+    )
+
+    # Confirm the validator inspects Pydantic-parsed MIMOSFTConfig too.
+    bad_mc = copy.deepcopy(mc)
+    bad_mc.policy["megatron_cfg"][
+        "mimo"
+    ].video_temporal_compression.temporal_patch_size = 1
+    with pytest.raises(ValueError, match="disagrees with"):
+        sc_setup_mod._validate_nemotron4_video_capture_config(
+            bad_mc, bad_mc.policy, bad_mc.policy["generation"]
+        )
+
+
+def test_normalize_media_keeps_video_inline_even_with_image_file_url_root(
+    tmp_path: Path,
+) -> None:
+    from functools import partial
+
+    from nemo_rl.environments.nemo_gym_multimodal import (
+        _initial_image_request_url,
+        normalize_media_in_examples,
+    )
+
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"toy-mp4-bytes")
+    examples = [
+        {
+            "responses_create_params": {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_video", "video_url": str(clip)},
+                            {"type": "input_text", "text": "What happens?"},
+                        ],
+                    }
+                ]
+            }
+        }
+    ]
+    normalize_media_in_examples(
+        examples,
+        image_encoder=partial(
+            _initial_image_request_url, allowed_local_media_path=str(tmp_path)
+        ),
+    )
+    video_url = examples[0]["responses_create_params"]["input"][0]["content"][0][
+        "video_url"
+    ]
+    assert video_url.startswith("data:video/mp4;base64,")
 
 
 @pytest.mark.parametrize(
@@ -4282,6 +4612,44 @@ class TestAdaptiveLossRestore:
             actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert actor_args.loss_fn.cur_adaptive_ppo_clip_k == 0.5
+
+
+class TestVllmGenerationOverrides:
+    def test_vllm_generation_config_preserves_vllm_hf_overrides(self):
+        # Generation-only hf_overrides (e.g. video_temporal_patch_size=2 when
+        # initializing from a T=1 checkpoint) must survive empty or disjoint
+        # policy.hf_config_overrides across repeated idempotent applications.
+        mc = _make_master_config(backend="vllm")
+        mc.policy["model_name"] = "test-model"
+        mc.policy["generation"]["vllm_kwargs"] = {
+            "hf_overrides": {"video_temporal_patch_size": 2}
+        }
+
+        sc_setup_mod._apply_vllm_generation_config(mc)
+        sc_setup_mod._apply_vllm_generation_config(mc)
+        assert mc.policy["generation"]["vllm_kwargs"]["hf_overrides"] == {
+            "video_temporal_patch_size": 2
+        }
+
+        mc.policy["hf_config_overrides"] = {"rope_theta": 1.0}
+        sc_setup_mod._apply_vllm_generation_config(mc)
+        assert mc.policy["generation"]["vllm_kwargs"]["hf_overrides"] == {
+            "video_temporal_patch_size": 2,
+            "rope_theta": 1.0,
+        }
+
+        # Policy keys win on overlap; unmergeable non-mapping raises.
+        mc.policy["hf_config_overrides"] = {"rope_theta": 2.0}
+        sc_setup_mod._apply_vllm_generation_config(mc)
+        assert mc.policy["generation"]["vllm_kwargs"]["hf_overrides"] == {
+            "video_temporal_patch_size": 2,
+            "rope_theta": 2.0,
+        }
+
+        mc.policy["generation"]["vllm_kwargs"]["hf_overrides"] = lambda cfg: cfg
+        with pytest.raises(ValueError, match="Cannot merge"):
+            sc_setup_mod._apply_vllm_generation_config(mc)
+
 
 
 class TestNativeTQRecoverySetup:

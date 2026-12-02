@@ -345,15 +345,20 @@ class MediaColumnSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class Nemotron4CaptureSpec:
-    """Checkpoint metadata for row-separated, spatially merged image tokens."""
+    """Checkpoint metadata for row-separated, spatially merged visual tokens."""
 
     spatial_merge_size: int
     image_break_token_id: int
     image_end_token_id: int
+    temporal_patch_size: int = 1
 
     def __post_init__(self) -> None:
         if type(self.spatial_merge_size) is not int or self.spatial_merge_size <= 0:
             raise ValueError("Nemotron4 capture requires a positive spatial merge size")
+        if type(self.temporal_patch_size) is not int or self.temporal_patch_size <= 0:
+            raise ValueError(
+                "Nemotron4 capture requires a positive temporal_patch_size"
+            )
         ids = (self.image_break_token_id, self.image_end_token_id)
         if (
             any(type(value) is not int or value < 0 for value in ids)
@@ -362,22 +367,128 @@ class Nemotron4CaptureSpec:
             raise ValueError("Nemotron4 capture requires distinct break/end token IDs")
 
 
+def _nemotron4_grid_tokens(
+    height: int,
+    width: int,
+    *,
+    image_token_id: int,
+    patch_size: int,
+    spec: Nemotron4CaptureSpec,
+    modality: Literal["image", "video"],
+) -> list[int]:
+    spacing = patch_size * spec.spatial_merge_size
+    if height % spacing or width % spacing:
+        raise MediaCaptureRejected(
+            f"Nemotron4 {modality} geometry does not match the merged grid"
+        )
+    rows, columns = height // spacing, width // spacing
+    expected = ([image_token_id] * columns + [spec.image_break_token_id]) * rows
+    expected[-1] = spec.image_end_token_id
+    return expected
+
+
 def _processed_nemotron4_tensors(
-    data: dict[str, Any], modality: str, *, patch_size: int
+    data: dict[str, Any],
+    modality: str,
+    *,
+    patch_size: int,
+    spec: Nemotron4CaptureSpec,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if modality != "image":
-        raise MediaCaptureRejected("Nemotron4 capture currently supports images only")
-    pixels = data.get("pixel_values")
-    if (
-        not isinstance(pixels, torch.Tensor)
-        or pixels.ndim != 3
-        or pixels.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+    if modality == "image":
+        pixels = data.get("pixel_values")
+        if (
+            not isinstance(pixels, torch.Tensor)
+            or pixels.ndim != 3
+            or pixels.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        ):
+            raise MediaCaptureRejected(
+                "Nemotron4 capture requires processed floating CHW pixels"
+            )
+        sizes = _geometry_tensor(list(pixels.shape[-2:])).reshape(1, 2)
+        return pack_images(pixels.unsqueeze(0), sizes, patch_size=patch_size), sizes
+
+    if modality != "video":
+        raise MediaCaptureRejected("Nemotron4 capture supports images and videos only")
+
+    frames = data.get("pixel_values_videos")
+    if not isinstance(frames, (list, tuple)) or not frames:
+        raise MediaCaptureRejected(
+            "Nemotron4 video capture requires a non-empty list of CHW frame tensors"
+        )
+    if len(frames) % spec.temporal_patch_size:
+        raise MediaCaptureRejected(
+            f"Nemotron4 video frame count ({len(frames)}) must be divisible by "
+            f"temporal_patch_size={spec.temporal_patch_size}"
+        )
+
+    first_dtype: torch.dtype | None = None
+    frame_sizes: list[list[int]] = []
+    for frame in frames:
+        if (
+            not isinstance(frame, torch.Tensor)
+            or frame.ndim != 3
+            or frame.shape[0] != 3
+            or frame.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        ):
+            raise MediaCaptureRejected(
+                "Nemotron4 video capture requires processed floating CHW frames"
+            )
+        if first_dtype is None:
+            first_dtype = frame.dtype
+        elif frame.dtype != first_dtype:
+            raise MediaCaptureRejected(
+                "Nemotron4 video frames must share one pixel dtype"
+            )
+        frame_sizes.append([int(frame.shape[-2]), int(frame.shape[-1])])
+
+    timestamps = data.get("video_timestamps")
+    if spec.temporal_patch_size > 1 and timestamps is None:
+        raise MediaCaptureRejected(
+            "Nemotron4 tubelet video capture requires video_timestamps"
+        )
+    if timestamps is not None and (
+        not isinstance(timestamps, torch.Tensor)
+        or timestamps.ndim != 1
+        or not timestamps.is_floating_point()
+        or int(timestamps.shape[0]) != len(frames)
+        or not bool(torch.isfinite(timestamps).all())
     ):
         raise MediaCaptureRejected(
-            "Nemotron4 capture requires processed floating CHW pixels"
+            "Nemotron4 video_timestamps must be a finite 1D floating tensor matching frame count"
         )
-    sizes = _geometry_tensor(list(pixels.shape[-2:])).reshape(1, 2)
-    return pack_images(pixels.unsqueeze(0), sizes, patch_size=patch_size), sizes
+
+    sizes = _geometry_tensor(frame_sizes).reshape(-1, 2)
+    step = spec.temporal_patch_size
+    for start in range(0, len(frame_sizes), step):
+        tubelet = frame_sizes[start : start + step]
+        if any(size != tubelet[0] for size in tubelet[1:]):
+            raise MediaCaptureRejected(
+                "Nemotron4 video frames within a tubelet must share height and width"
+            )
+
+    if spec.temporal_patch_size > 1 and len({tuple(size) for size in frame_sizes}) != 1:
+        # The Megatron-Bridge learner requires one (H, W) per video at T>1.
+        raise MediaCaptureRejected(
+            "Nemotron4 tubelet video capture requires all frames to share height and width"
+        )
+
+    if len({tuple(size) for size in frame_sizes}) == 1:
+        packed = pack_images(
+            torch.stack(list(frames), dim=0), sizes, patch_size=patch_size
+        )
+    else:
+        packed = torch.cat(
+            [
+                pack_images(
+                    frame.unsqueeze(0),
+                    sizes[index : index + 1],
+                    patch_size=patch_size,
+                )
+                for index, frame in enumerate(frames)
+            ],
+            dim=1,
+        )
+    return packed, sizes
 
 
 def _nemotron4_embedding_positions(
@@ -385,6 +496,7 @@ def _nemotron4_embedding_positions(
     span: Any,
     sizes: torch.Tensor,
     *,
+    modality: Literal["image", "video"],
     image_token_id: int | None,
     patch_size: int,
     spec: Nemotron4CaptureSpec,
@@ -396,29 +508,90 @@ def _nemotron4_embedding_positions(
         raise MediaCaptureRejected(
             "Nemotron4 capture requires distinct image token IDs"
         )
-    height, width = sizes[0].tolist()
-    spacing = patch_size * spec.spatial_merge_size
-    if height % spacing or width % spacing:
-        raise MediaCaptureRejected(
-            "Nemotron4 image geometry does not match the merged grid"
+    if modality == "image":
+        height, width = sizes[0].tolist()
+        expected = _nemotron4_grid_tokens(
+            height,
+            width,
+            image_token_id=image_token_id,
+            patch_size=patch_size,
+            spec=spec,
+            modality="image",
         )
-    rows, columns = height // spacing, width // spacing
-    expected = ([image_token_id] * columns + [spec.image_break_token_id]) * rows
-    expected[-1] = spec.image_end_token_id
-    if tokens != expected:
-        raise MediaCaptureRejected(
-            "Nemotron4 placeholder tokens disagree with the merged image grid"
+        if tokens != expected:
+            raise MediaCaptureRejected(
+                "Nemotron4 placeholder tokens disagree with the merged image grid"
+            )
+        mask = span.is_embed
+        expected_mask = torch.tensor(
+            [token == image_token_id for token in expected], dtype=torch.bool
         )
+        if (
+            not isinstance(mask, torch.Tensor)
+            or mask.dtype != torch.bool
+            or tuple(mask.shape) != (len(expected),)
+            or not torch.equal(mask.cpu(), expected_mask)
+        ):
+            raise MediaCaptureRejected(
+                "Nemotron4 image embedding mask disagrees with the merged grid"
+            )
+        return expected_mask.nonzero().flatten().tolist()
+
+    expected_grids: list[list[int]] = []
+    # _processed_nemotron4_tensors already checked the frame count and tubelet sizes.
+    for height, width in sizes.tolist()[:: spec.temporal_patch_size]:
+        expected_grids.append(
+            _nemotron4_grid_tokens(
+                height,
+                width,
+                image_token_id=image_token_id,
+                patch_size=patch_size,
+                spec=spec,
+                modality="video",
+            )
+        )
+
+    # Video placeholder spans wrap each frame or tubelet grid with separator or
+    # timestamp text tokens (e.g. "\n" for T=1, "This is a video:\nFrame 1..."
+    # for T=2). Walk the span and require the visual marker tokens to match the
+    # expected tubelet grids in order with no stray markers anywhere else.
+    markers = {image_token_id, spec.image_break_token_id, spec.image_end_token_id}
+    pos = 0
+    grid_idx = 0
+    num_tokens = len(tokens)
+    while pos < num_tokens:
+        if tokens[pos] not in markers:
+            pos += 1
+            continue
+        if grid_idx >= len(expected_grids):
+            raise MediaCaptureRejected(
+                "Nemotron4 video placeholder has unexpected visual marker tokens"
+            )
+        expected_grid = expected_grids[grid_idx]
+        end = pos + len(expected_grid)
+        if tokens[pos:end] != expected_grid:
+            raise MediaCaptureRejected(
+                "Nemotron4 video placeholder tokens disagree with the merged tubelet grid"
+            )
+        pos = end
+        grid_idx += 1
+    if grid_idx != len(expected_grids):
+        raise MediaCaptureRejected(
+            "Nemotron4 video placeholder tubelet count disagrees with frame count"
+        )
+
     mask = span.is_embed
-    expected_mask = torch.tensor([token == image_token_id for token in expected])
+    expected_mask = torch.tensor(
+        [token == image_token_id for token in tokens], dtype=torch.bool
+    )
     if (
         not isinstance(mask, torch.Tensor)
         or mask.dtype != torch.bool
-        or tuple(mask.shape) != (len(expected),)
+        or tuple(mask.shape) != (num_tokens,)
         or not torch.equal(mask.cpu(), expected_mask)
     ):
         raise MediaCaptureRejected(
-            "Nemotron4 image embedding mask disagrees with the merged grid"
+            "Nemotron4 video embedding mask disagrees with the merged tubelet grid"
         )
     return expected_mask.nonzero().flatten().tolist()
 
@@ -553,8 +726,10 @@ def capture_processed_media(
     Framework-owned continuations also compare processed tensors with their
     staged predecessors before reusing them in a shared training segment.
 
-    ``media_family`` is ``"omni"`` (Nemotron Omni dynamic tiler) or
-    ``"pixtral"`` (vLLM's Mistral3 / Pixtral processor). Pixtral images are
+    ``media_family`` is ``"omni"`` (Nemotron Omni dynamic tiler),
+    ``"nemotron4"`` (native Nemotron4 images and tubelet videos via
+    ``Nemotron4CaptureSpec``), or ``"pixtral"`` (vLLM's Mistral3 / Pixtral
+    processor). Pixtral images are
     rows of image tokens, each row ended by a break token and the last by an
     end token, so an image has one embedding run per row;
     ``spatial_merge_size`` lets the embedding count be checked against the
@@ -614,7 +789,7 @@ def capture_processed_media(
         assert patch_size is not None
         if nemotron4 is not None:
             patches, sizes = _processed_nemotron4_tensors(
-                data, modality, patch_size=patch_size
+                data, modality, patch_size=patch_size, spec=nemotron4
             )
         elif media_family == "pixtral":
             patches, sizes = _processed_pixtral_tensors(
@@ -636,6 +811,7 @@ def capture_processed_media(
                 local_tokens,
                 span,
                 sizes,
+                modality=modality,
                 image_token_id=image_token_id,
                 patch_size=patch_size,
                 spec=nemotron4,

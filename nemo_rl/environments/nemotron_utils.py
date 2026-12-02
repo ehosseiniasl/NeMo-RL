@@ -30,12 +30,26 @@ from nemo_rl.data.multimodal_utils import (
     uses_image_placeholder,
 )
 
+# Processors using the Nano-V2 / Omni-V3 ``process_nemotron_video_frames``
+# contract (top-level patch_size / downsample_ratio / norm_mean / norm_std and
+# ``<img><image>*N</img>`` expansion).
 NEMOTRON_VIDEO_PROCESSOR_NAMES = frozenset(
     {
         "NemotronNanoVLV2Processor",
         "NemotronH_Nano_Omni_Reasoning_V3Processor",
         "NemotronH_Omni_Reasoning_V3Processor",
         "NemotronH_Super_Omni_Reasoning_V3Processor",
+    }
+)
+
+# Nemotron processors whose vLLM backends consume the native video modality
+# directly and reject legacy ``video_as_images`` / ``max_num_tiles``
+# ``mm_processor_kwargs`` (HTTP 400 on vLLM 0.33+). ``Nemotron4Processor``
+# belongs here rather than ``NEMOTRON_VIDEO_PROCESSOR_NAMES`` because it does
+# not use the Omni ``process_nemotron_video_frames`` or cached-frames path.
+NEMOTRON_NATIVE_VLLM_VIDEO_PROCESSOR_NAMES = NEMOTRON_VIDEO_PROCESSOR_NAMES | frozenset(
+    {
+        "Nemotron4Processor",
     }
 )
 

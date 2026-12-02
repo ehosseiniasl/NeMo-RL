@@ -1290,6 +1290,93 @@ def test_nemotron_cached_video_uses_native_lossless_manifest(
     assert extra_body == {"chat_template_kwargs": {"enable_thinking": True}}
 
 
+@pytest.mark.parametrize("with_stale_kwargs", [True, False])
+def test_nemotron4_video_datum_strips_legacy_vllm_mm_processor_kwargs(
+    monkeypatch, tmp_path, with_stale_kwargs
+):
+    video_path = tmp_path / "clip.mp4"
+    video_path.write_bytes(b"video")
+    extra_body_payload: dict[str, object] = {
+        "chat_template_kwargs": {"enable_thinking": True}
+    }
+    if with_stale_kwargs:
+        extra_body_payload["mm_processor_kwargs"] = {
+            "max_num_tiles": 1,
+            "video_as_images": True,
+            "fps": 2,
+        }
+    example = {
+        "responses_create_params": {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_video", "video_url": str(video_path)},
+                        {"type": "input_text", "text": "Describe the clip."},
+                    ],
+                }
+            ],
+            "metadata": {"extra_body": json.dumps(extra_body_payload)},
+        }
+    }
+    monkeypatch.setattr(
+        "nemo_rl.environments.nemo_gym_multimodal._video_to_image_content",
+        lambda *args, **kwargs: [
+            {"type": "image", "image": Image.new("RGB", (8, 8))},
+            {"type": "image", "image": Image.new("RGB", (8, 8))},
+        ],
+    )
+    monkeypatch.setattr(
+        "nemo_rl.environments.nemo_gym_multimodal.process_nemotron_video_frames",
+        lambda *args, **kwargs: pytest.fail(
+            "Nemotron4Processor must not dispatch to Omni process_nemotron_video_frames"
+        ),
+    )
+
+    class _Tokenizer:
+        model_input_names = ["input_ids"]
+
+    class Nemotron4Processor:
+        model_input_names = ["input_ids", "pixel_values", "imgs_sizes"]
+        tokenizer = _Tokenizer()
+
+        def apply_chat_template(self, messages, *, tokenize, **kwargs):
+            assert tokenize is True
+            assert kwargs["enable_thinking"] is True
+            return {
+                "input_ids": torch.tensor([[7, 18, 18, 9]]),
+                "pixel_values": torch.ones(2, 3, 8, 8),
+                "imgs_sizes": torch.tensor([[8, 8]] * 2),
+            }
+
+    datum = nemo_gym_example_to_video_datum_spec(
+        example,
+        processor=Nemotron4Processor(),
+        max_seq_length=None,
+        idx=0,
+        task_name="nemo_gym",
+        data_config=TaskDataSpec(
+            task_name="nemo_gym",
+            num_frames=2,
+            video_sampling_style="nemotron_vl",
+            video_temporal_patch_size=2,
+            video_target_num_patches=64,
+            video_maintain_aspect_ratio=True,
+            min_generation_tokens=16,
+        ),
+    )
+
+    assert datum is not None
+    outbound = datum["extra_env_info"]["responses_create_params"]
+    extra_body = json.loads(outbound["metadata"]["extra_body"])
+    expected_extra_body: dict[str, object] = {
+        "chat_template_kwargs": {"enable_thinking": True}
+    }
+    if with_stale_kwargs:
+        expected_extra_body["mm_processor_kwargs"] = {"fps": 2}
+    assert extra_body == expected_extra_body
+
+
 def test_extract_reward_components():
     """The GDPO multi-reward bridge helper: None for single-reward, normalized dict otherwise."""
     # Single-reward result (no reward_components) -> None, so callers use scalar reward.
@@ -2299,6 +2386,80 @@ def test_nemo_gym_capture_rollouts_send_png_file_urls(tmp_path):
             pass
 
         async def _postprocess_receipt_mode(self, row, result):
+            return {"message_log": []}
+
+    async def _run():
+        return [
+            item
+            async for item in NemoGym.__ray_metadata__.modified_class.run_rollouts(
+                _MockSelf(), [row], "test"
+            )
+        ]
+
+    assert len(asyncio.run(_run())) == 1
+
+
+def test_nemo_gym_streams_rollouts_with_file_url_root_for_file_images_and_videos(
+    tmp_path,
+):
+    root = tmp_path / "media"
+    root.mkdir()
+    jpeg_path = root / "frame.jpg"
+    Image.new("RGB", (2, 2), color="blue").save(jpeg_path)
+    video_in_root = root / "clip.mp4"
+    video_in_root.write_bytes(b"in-root-video")
+    video_outside = tmp_path / "outside.mp4"
+    video_outside.write_bytes(b"outside-video")
+
+    row = {
+        "_rowidx": 0,
+        "task_source": "test",
+        "agent_ref": {"name": "a"},
+        "responses_create_params": {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": "file://" + str(jpeg_path),
+                        },
+                        {"type": "input_video", "video_url": str(video_in_root)},
+                        {"type": "input_video", "video_url": str(video_outside)},
+                    ],
+                }
+            ]
+        },
+    }
+
+    class _RolloutCollectionHelper:
+        def run_examples(
+            self, examples, head_server_config, route_failures_to_sidecar=False
+        ):
+            del head_server_config, route_failures_to_sidecar
+            parts = examples[0]["responses_create_params"]["input"][0]["content"]
+            assert parts[0]["image_url"] == jpeg_path.resolve().as_uri()
+            assert parts[1]["video_url"] == video_in_root.resolve().as_uri()
+            assert parts[2]["video_url"].startswith("data:video/mp4;base64,")
+
+            async def _completed_result(r):
+                return r, {"reward": 1.0}
+
+            return [_completed_result(r) for r in examples]
+
+    class _MockSelf:
+        cfg = {"prompt_image_file_url_root": str(root)}
+        rch = _RolloutCollectionHelper()
+        head_server_config = object()
+        _token_capture_enabled = True
+        _forest_training = False
+        _tokenizer = object()
+        _stream_rollouts = NemoGym.__ray_metadata__.modified_class._stream_rollouts
+
+        def _require_spinup(self):
+            pass
+
+        async def _postprocess_receipt_mode(self, r, result):
             return {"message_log": []}
 
     async def _run():

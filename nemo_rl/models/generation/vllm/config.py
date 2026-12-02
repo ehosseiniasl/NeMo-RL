@@ -742,3 +742,48 @@ def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:
         VllmCheckpointEnginePluginConfig.model_validate(plugin_config)
     config["refit_cfg"] = refit_config
     return refit_config
+
+
+def merge_vllm_hf_overrides(
+    vllm_kwargs: dict[str, Any], policy_hf_overrides: Any
+) -> Any:
+    """Merge ``policy.hf_config_overrides`` onto ``vllm_kwargs['hf_overrides']``.
+
+    Preserves generation-only overrides (e.g. ``video_temporal_patch_size=2`` when
+    initializing from a T=1 checkpoint) while letting policy keys win on overlap.
+    A callable ``hf_overrides`` passes through when the other side is empty (or
+    the same callable on idempotent re-application); raises when both sides are
+    non-empty and cannot be merged.
+    """
+    existing = vllm_kwargs.get("hf_overrides")
+    existing_empty = existing is None or (
+        isinstance(existing, Mapping) and len(existing) == 0
+    )
+    policy_empty = policy_hf_overrides is None or (
+        isinstance(policy_hf_overrides, Mapping) and len(policy_hf_overrides) == 0
+    )
+
+    if existing_empty and policy_empty:
+        merged: Any = {}
+    elif existing_empty:
+        merged = (
+            dict(policy_hf_overrides)
+            if isinstance(policy_hf_overrides, Mapping)
+            else policy_hf_overrides
+        )
+    elif policy_empty:
+        merged = dict(existing) if isinstance(existing, Mapping) else existing
+    elif isinstance(existing, Mapping) and isinstance(policy_hf_overrides, Mapping):
+        merged = {**existing, **policy_hf_overrides}
+    elif existing is policy_hf_overrides:
+        merged = existing
+    else:
+        raise ValueError(
+            "Cannot merge policy.generation.vllm_kwargs.hf_overrides "
+            f"({type(existing).__name__}) with policy.hf_config_overrides "
+            f"({type(policy_hf_overrides).__name__}): both are non-empty and at least "
+            "one is not a mapping."
+        )
+
+    vllm_kwargs["hf_overrides"] = merged
+    return merged
